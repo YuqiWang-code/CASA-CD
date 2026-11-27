@@ -16,6 +16,8 @@
 - 门限：`LOCAL vs CTRL`、`H32 vs LOCAL`、`E32 vs LOCAL` 用 0.59；`E32_HV vs E32` 用 0.36；`H224 vs H32` 用 −0.36（noise 0.39）。`H32 vs E32` 只记录、不作门限。
 - 预检（服务器）：`[READY] Run11 audit and smoke tests passed: 12 arms, 24 jobs on GPUs (0,)`；折叠 maxdiff ≤2.682e-07、二值差 0；参数 CTRL 2,072,404/2,025,795、LOCAL 2,077,204/2,030,595、四个 hra 臂 2,090,099/2,043,490。
 - 队列 2026-11-27 13:15 起跑于 GPU0（GPU1 被外部 `/home/bqwang/.../train_sdf.py` 占满，不碰）；日志 `outputs/CASA-CD/CASA-MinorGoal/Run11/pipeline.log`；实测 ≈106 s/epoch（375 步 + val）⇒ 约 3.2 h/条，24 项两槽约 40–46 h。
+- 进度 2026-11-27 16:34：首个 SYSU 对完成并开始 `LOCAL`。`CTRL-2334` SYSU test F1 **82.2096**（Recall 78.05 / Precision 86.83，best epoch 45，11,590 s）；`CTRL-2335` **83.0125**（80.39 / 85.81，epoch 34，11,731.5 s）；fold maxdiff 2.980e-07 / 4.768e-07、二值差 0；GPU0 峰值 9,850 / 9,848 MiB。
+- 口径：`selection_split=val`，test 只在最后评估一次（阈值 0.5），不是独立盲测；与 Run10 `D_CTRL`（同为 cg、val 选模，但 guide 读 `T_s`）只能作方向参考。
 
 # 2026-11-24 · CASA-MinorGoal / Run10 起跑（精简主干：128² 主输出 + 竞争门 + 三档检索减法）
 
