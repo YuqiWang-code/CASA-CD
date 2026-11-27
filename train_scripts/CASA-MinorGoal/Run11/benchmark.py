@@ -25,13 +25,9 @@ def main():
     b = torch.randn(1, 3, 256, 256, device=device)
     payload = {}
     for arm in C.ARM_ORDER:
-        spec = C.ARMS[arm]
-        model = CASANet(None, module=spec["module"], tar_variant=spec["tar"],
-                        decoder_variant="reparam", support=spec["support"],
-                        detail_head=spec["detail"],
-                        edge_supervision=spec["edge_weight"] > 0,
-                    prototype_pooling=spec.get("prototype_pooling", "euclidean"),
-                    aggregate_mode=spec.get("aggregate", "lorentz")).to(device).eval().switch_to_deploy()
+        # the same constructor options prepare/validate use, so the three HRA
+        # axes and the LOCAL control are benchmarked in their real form
+        model = CASANet(None, **C.context_kwargs(arm)).to(device).eval().switch_to_deploy()
         with torch.no_grad():
             for _ in range(WARMUP):
                 model.predict(a, b)
