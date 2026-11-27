@@ -18,6 +18,8 @@
 - 队列 2026-11-27 13:15 起跑于 GPU0（GPU1 被外部 `/home/bqwang/.../train_sdf.py` 占满，不碰）；日志 `outputs/CASA-CD/CASA-MinorGoal/Run11/pipeline.log`；实测 ≈106 s/epoch（375 步 + val）⇒ 约 3.2 h/条，24 项两槽约 40–46 h。
 - 进度 2026-11-27 16:34：首个 SYSU 对完成并开始 `LOCAL`。`CTRL-2334` SYSU test F1 **82.2096**（Recall 78.05 / Precision 86.83，best epoch 45，11,590 s）；`CTRL-2335` **83.0125**（80.39 / 85.81，epoch 34，11,731.5 s）；fold maxdiff 2.980e-07 / 4.768e-07、二值差 0；GPU0 峰值 9,850 / 9,848 MiB。
 - 口径：`selection_split=val`，test 只在最后评估一次（阈值 0.5），不是独立盲测；与 Run10 `D_CTRL`（同为 cg、val 选模，但 guide 读 `T_s`）只能作方向参考。
+- 进度 2026-11-27 19:41：`LOCAL` 对完成并接续 `H32`。`LOCAL-2334` SYSU test F1 **82.3558**（78.74 / 86.32，best 33，10,761.5 s）；`LOCAL-2335` **82.4180**（79.02 / 86.12，best 40，11,309.3 s）；fold 4.172e-07 / 3.576e-07，二值差 0，GPU0 峰值 10,094 / 10,096 MiB。
+- `LOCAL vs CTRL`（seed 配对）：+0.146 / −0.595 pp，均值 **−0.224 pp**，落在 noise（0.39）内、未过 +0.59 门 ⇒ 局部细节残差+guide 源变化在 SYSU 上没有可测收益。
 
 # 2026-11-24 · CASA-MinorGoal / Run10 起跑（精简主干：128² 主输出 + 竞争门 + 三档检索减法）
 
