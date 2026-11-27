@@ -20,6 +20,9 @@
 - 口径：`selection_split=val`，test 只在最后评估一次（阈值 0.5），不是独立盲测；与 Run10 `D_CTRL`（同为 cg、val 选模，但 guide 读 `T_s`）只能作方向参考。
 - 进度 2026-11-27 19:41：`LOCAL` 对完成并接续 `H32`。`LOCAL-2334` SYSU test F1 **82.3558**（78.74 / 86.32，best 33，10,761.5 s）；`LOCAL-2335` **82.4180**（79.02 / 86.12，best 40，11,309.3 s）；fold 4.172e-07 / 3.576e-07，二值差 0，GPU0 峰值 10,094 / 10,096 MiB。
 - `LOCAL vs CTRL`（seed 配对）：+0.146 / −0.595 pp，均值 **−0.224 pp**，落在 noise（0.39）内、未过 +0.59 门 ⇒ 局部细节残差+guide 源变化在 SYSU 上没有可测收益。
+- 进度 2026-11-27 22:52：`H32-2335` SYSU test F1 **82.4082**（best 20）；`H32-2334` 在 epoch 96 / step 36300 崩于 **`torch.AcceleratorError: CUDA error: the launch timed out and was terminated`（CUDA_ERROR_LAUNCH_TIMEOUT）**，不是代码/数据问题（同配置的 2335 正常收尾；LOCAL/H32 其余任务同机正常）。`last.pth` 已存（epoch≈96），日志 96 个 epoch 段、363 个 step 段；failed 记入 `pipeline_status.json`，`best_model.pth`/`last.pth` 均保留。
+- 处置：不在当前 2 槽满载（GPU0 已用 23.1 GB / 32.6 GB，H32 峰值需 ~10.1 GB）时硬挤第三个进程；等队列跑完（24 项，约 2026-11-29 05:00）后用 `run_one.py H32-2334 SYSU-CD-256 --gpu 0 --resume` 从 `last.pth` 续训到 107 epoch 并补 TEST，协议不变，届时在 STATE 注明“中断后续训”。
+- 进度 2026-11-27 22:52：`E32-2334/2335` 已接续（epoch 17 / 0，val F1 0.807 / 0.781）。
 
 # 2026-11-24 · CASA-MinorGoal / Run10 起跑（精简主干：128² 主输出 + 竞争门 + 三档检索减法）
 
