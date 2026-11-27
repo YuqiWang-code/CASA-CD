@@ -37,7 +37,9 @@ guide、类条件压缩、learned-share 先验、gamma 残差回写、DCR/FineRe
   同轮结论只用 `CTRL`/`LOCAL`/`H32`/`E32` 配对比较。
 * 32 原型 = `(2,2,2,2)`，224 = `(8,4,4,4)`；四级查询尺度全部保留，`retrieval_scales=0,1,2,3`。
 * support 固定 learned share（`mass`）；Run10 的 `confidence`（`|2p−1|`）在 `p=0.5`
-  梯度阻断，本轮不再使用。
+  梯度阻断，本轮不再使用。2026-11-27 的修正版复算确认：`R_COMPACT-*` 训练 40k 步后
+  仍是 `share≡0.5`、`support≡1e-6`、`support_head` 梯度 0 —— 旧 `confidence` 臂实际是
+  常数先验，不是可学习的可靠性先验（见 `docs/simulation/hyperbolic_v6/final_addendum/`）。
 * 种子 2334 / 2335，`--selection-split val`，主阈值 0.5，bs 32，40k step，
   SYSU 先、LEVIR 后；只使用物理 GPU0，两槽（`MINOR_GPUS=0 MINOR_SLOTS=2`）。
 * 门限（预登记，跑前写死）：`LOCAL vs CTRL`、`H32 vs LOCAL`、`E32 vs LOCAL` 用
