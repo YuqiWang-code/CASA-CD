@@ -23,6 +23,8 @@
 - 进度 2026-11-27 22:52：`H32-2335` SYSU test F1 **82.4082**（best 20）；`H32-2334` 在 epoch 96 / step 36300 崩于 **`torch.AcceleratorError: CUDA error: the launch timed out and was terminated`（CUDA_ERROR_LAUNCH_TIMEOUT）**，不是代码/数据问题（同配置的 2335 正常收尾；LOCAL/H32 其余任务同机正常）。`last.pth` 已存（epoch≈96），日志 96 个 epoch 段、363 个 step 段；failed 记入 `pipeline_status.json`，`best_model.pth`/`last.pth` 均保留。
 - 处置：不在当前 2 槽满载（GPU0 已用 23.1 GB / 32.6 GB，H32 峰值需 ~10.1 GB）时硬挤第三个进程；等队列跑完（24 项，约 2026-11-29 05:00）后用 `run_one.py H32-2334 SYSU-CD-256 --gpu 0 --resume` 从 `last.pth` 续训到 107 epoch 并补 TEST，协议不变，届时在 STATE 注明“中断后续训”。
 - 进度 2026-11-27 22:52：`E32-2334/2335` 已接续（epoch 17 / 0，val F1 0.807 / 0.781）。
+- 进度 2026-11-28 02:03：`E32` 对完成。`E32-2334` SYSU test F1 **82.5605**（best 6）；`E32-2335` **81.9721**（best 50）；均值 82.266；与 `LOCAL` 的 seed 配对差 +0.205 / −0.446 → **−0.121 pp**，落 noise 内、未过 +0.59 门 ⇒ 纯欧氏三轴在 SYSU 上相对仅局部残差没有可测收益。
+- 当前：`E32_HV-2334/2335` 已接续（epoch 20 / 3，val F1 0.801 / 0.807）；`H32-2335` 82.4082 对 `E32-2335` 81.9721 为 +0.436 pp（单 seed，within noise）。
 
 # 2026-11-24 · CASA-MinorGoal / Run10 起跑（精简主干：128² 主输出 + 竞争门 + 三档检索减法）
 
