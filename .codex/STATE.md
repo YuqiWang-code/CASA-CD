@@ -10,6 +10,7 @@
 - 预检（服务器，runtime `f1aa258`）：`[READY] Run12 audit and smoke tests passed: 8 arms, 16 jobs on GPUs (0,)`；`CTRL` 与 `H_REL` 各做一次真机短跑（375 步 / 1 epoch）通过：manifest 正常、`[MODULE-DIAG]` 显示 γ 已离开 0（γ_rms 2.6e-3）、`[DEPLOY-CHECK]` 1.788e-07、二值差 0。
 - 队列 2026-11-29 17:31 起跑于 GPU0（GPU1 仍被外部任务占用，不碰）；日志 `outputs/CASA-CD/CASA-MinorGoal/Run12/pipeline.log`；SYSU 8 项后 LEVIR 8 项，预计约 17 h（两槽）。
 - 口径：`selection_split=val`，test 只在最后评估一次（阈值 0.5），不是独立盲测；不与 Run11 混门限（Run11 仅历史参考）。
+- 进度 2026-11-29 21:00：SYSU `CTRL` 对完成并接续 `POINT`。`CTRL-2334` test F1 **82.3457**（R 78.50 / P 86.59，best 22，11,370.6 s）；`CTRL-2335` **82.8560**（79.79 / 86.17，best 34，11,610.3 s）；均值 **82.6009**；fold 3.576e-07 / 5.364e-07，二值差 0，峰值 9,804 / 9,806 MiB。与 Run11 CTRL 均值 82.6111 只差 −0.010 pp，说明新单层 LN guide 与重训流程在同一噪声内复现了旧 CTRL（Run11 CTRL 经两层 LN，仅作方向参考）。
 
 # 2026-11-27 · V6 仿真纠错与最终附录（S9a / S8b / S13 修正版）
 
