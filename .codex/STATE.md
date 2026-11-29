@@ -1,3 +1,16 @@
+# 2026-11-29 · CASA-MinorGoal / Run12 起跑（局部时相关系差分，HRA-R）
+
+- 用户 m01432：按 `docs/temporary/CASA-CD_Run11结果复盘_HRA局部几何重构与Run12执行方案.md` 开始 Run12；Run11 的结论是旧全局原型检索的三条几何轴都没有可重复收益，本轮不再给旧 HRA 加算子，改为**融合前**取双时相原生 `s0`（24ch，64²）做逐位置关系差分，解码后按位置写回 DCR 最细层 `d1`。
+- 代码（提交 `498cdfd` + `f1aa258`）：`models/model/layers/relational_change.py`（`DiffGuide` / `RelationalChangeResidual` / `RelationalContext` / `DiffGuideContext`）、`lorentz_ops.point_sq_distance`（逐点稳定式，不做 N×N pairwise）、`casa_net` 新增 `--module rel|guide` 与 `rel_width/rel_geometry/rel_relations`、`train_CASA` 新增 `--rel-width/--rel-geometry/--rel-center-only`、manifest 与 `evaluate_auxiliary` 适配；单测 `models/test_relational_change.py` 7 项全过。
+- 证据 `R=[|zA−zB|(16), log1p(d²(zA,zB))(1), 四邻域 |log1p(d²A)−log1p(d²B)|(4)]∈R²¹`；`d1←d1+γ⊙W_o R`，`W_o:21→64` 普通初始化、`γ` 零初始化（开局恒等、非死支路）。Lorentz 与欧氏只换距离，参数逐键相同。四臂共用**单层 LN** 的 `DiffGuide`（Run11 的 CTRL 经两层 LN，故本轮 CTRL 必须重训）。
+- 臂：`CTRL`(guide)、`POINT`(中心证据，关系四列恒零)、`E_REL`(中心+关系，欧氏)、`H_REL`(中心+关系，Lorentz) × seed 2334/2335 × SYSU/LEVIR = 16 项；bs32、40k step、val 选模、test 0.5；仅 GPU0 两槽（reservation CTRL 9,800 / rel 10,400 MiB）。
+- 门限（Run11 trunk noise 0.39）：`POINT−CTRL` 0.59；`E_REL−POINT` 0.36；`H_REL−E_REL` 0.36；两 seed 反向或临界补 seed 2336，仍不稳选欧氏并结束双曲精度线。
+- 参数（实测）：CTRL 2,072,276 / 2,025,667；POINT/E_REL/H_REL 2,074,116 / 2,027,507（+1,840）；折叠 maxdiff ≤2.086e-07、二值差 0；四臂同 seed 初始主输出逐位相同（γ=0），打开 γ 后各轴均改变输出。
+- 首次 staging（`498cdfd`）在真机短跑暴露 `train_CASA` manifest 的 `context_values` 缺 `rel/guide` 键，16 项全部瞬间失败（无 checkpoint、无权重）；已补键（`f1aa258`）、归档日志到 `Run12/failed_498cdfd_logs.tar.gz`、删除旧 runtime 与 readiness 后**重新冻结**并重跑预检（原因记此）。
+- 预检（服务器，runtime `f1aa258`）：`[READY] Run12 audit and smoke tests passed: 8 arms, 16 jobs on GPUs (0,)`；`CTRL` 与 `H_REL` 各做一次真机短跑（375 步 / 1 epoch）通过：manifest 正常、`[MODULE-DIAG]` 显示 γ 已离开 0（γ_rms 2.6e-3）、`[DEPLOY-CHECK]` 1.788e-07、二值差 0。
+- 队列 2026-11-29 17:31 起跑于 GPU0（GPU1 仍被外部任务占用，不碰）；日志 `outputs/CASA-CD/CASA-MinorGoal/Run12/pipeline.log`；SYSU 8 项后 LEVIR 8 项，预计约 17 h（两槽）。
+- 口径：`selection_split=val`，test 只在最后评估一次（阈值 0.5），不是独立盲测；不与 Run11 混门限（Run11 仅历史参考）。
+
 # 2026-11-27 · V6 仿真纠错与最终附录（S9a / S8b / S13 修正版）
 
 - 用户 m00500 逐条点名 8 个仿真脚本缺陷；处理方式为**新写修正脚本**（`tools/simulation/{s9a_fix.py,s8b_fix.py,s13_fix.py,finalize_fix.py}` + `run_finalclosure.sh`），历史脚本/CSV/报告全部保留，旧报告顶部加 "Addendum 2026-11-27" 横幅。
