@@ -49,6 +49,21 @@ Run7 的 `TAR_HRA` 把"双曲几何"当成一个整块，只回答了"整块好�
 
 [实验协议与结果](train_scripts/CASA-MinorGoal/Run11/PROTOCOL.md) · [指标表](docs/experiment_metrics.xlsx) · [冻结快照](docs/temporary/models_and_metrics_CASA-MinorGoal_Run11.txt) · [对比表](outputs/CASA-MinorGoal/Run11/comparison.md)。
 
+## 局部时相关系差分：CASA-MinorGoal / Run12R（HRA-R2）
+
+Run11 的结论是**位置错了**而不是"某个几何轴选错了"：几何建在融合后的 `T_s` 上，每个区域先被压成两个类原型，目标身份与空间对应在检索之前就丢了。Run12 把证据移到融合前，但取的是 `s0`（24ch，64²）并写回 DCR 的 `d1`，停训前只跑完 SYSU CTRL 对。Run12R 把三处改动合成一个模块一次验证：
+
+- **证据位置**：编码器 stem（16ch，128²），不经 TAR/DCR 下采样，保留完整空间位置。
+- **中心位移**：不再用 `|zA−zB|` 当"位置"，而用双曲中点 `M` 处的 `Log` 再平行移动到原点，得到切空间位移 `v`；欧氏臂 `v=zB−zA`。
+- **关系项**：八邻域（轴+对角）的 `|log1p(d²_A)−log1p(d²_B)|`，与中心位移、中心距离拼成 25 通道。
+- **写回**：`1×1(25→16) → SiLU → DW3×3 → SiLU → γ⊙ → 1×1(16→1)` 直接加到 `FineRefine` 产出的 128² 主 logits 上；γ 零初始化，`out` 普通初始化，因此开局恒等但不是死支路。
+
+四个 arm：`CTRL`（单层 LN 差分 guide，主通路恒等）、`POINT`（只保留中心证据，关系 8 列精确 0）、`E_REL`（中心+八关系，欧氏）、`H_REL`（同 E_REL，双曲中点 Log/PT）。每臂新增 864 个参数（CTRL 2,072,276/2,025,667；三臂 2,073,140/2,026,531）。SYSU CTRL 复用 Run12 已完成的两 seed（只读引用），LEVIR CTRL 与本轮全部 rel 臂重新训练；val 选模、test 0.5、只 GPU0。
+
+预注册门限：`POINT−CTRL ≥ +0.59 pp`、`E_REL−POINT ≥ +0.36 pp`、`H_REL−E_REL ≥ +0.36 pp`，均要求两 seed 同号；稳定平手选欧氏并结束双曲精度线。
+
+[预注册协议](train_scripts/CASA-MinorGoal/Run12R/PROTOCOL.md)。
+
 ## 小目标改进：CASA-MinorGoal / Run1：多尺度差分池化与差分条件检索
 
 前几轮把几何与检索的对照做完后，问题落在两处结构而不是距离函数：**双曲侧的 KV 来自融合特征，回答不了"这里变没变"**，检索在信息不足时退化成去均值恒等；**TAR 只有一个 1×1 的时相混合**，看不到小目标需要的多尺度上下文。Run1 针对这两点各改一处，其余（骨干、四尺度拓扑、DCR、损失、增广、40K 预算、验证集选模）全部不动。

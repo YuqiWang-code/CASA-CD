@@ -566,6 +566,7 @@ def main():
     local_module = args.module == "local"
     rel_module = args.module == "rel"
     hra_lift = hra_module and "lorentz" in (model.context.member_pool, model.context.distance_mode)
+    rel_axis = model.context.axis_report() if rel_module else {}
     manifest = dict(protocol=PROTOCOL, module=args.module, seed=args.seed,
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
                     context_seed=args.context_seed,
@@ -648,9 +649,20 @@ def main():
                     hyperbolic_key="lift_of_pooled_temporal_difference_content" if args.module in ("difference", "manifold")
                     else ("pooled_change_evidence_class_prototypes_with_configurable_member_geometry" if hra_module
                           else ("lift_of_shared_pooled_content" if args.module in ("hyperbolic", "matched")
-                                else ("pointwise_relational_change_on_lifted_s0" if rel_module else None))),
-                    context_gamma_shape=[4, 64], local_gamma_shape=[2, 64],
-                    local_scales=[1, 2], local_detail="depthwise3x3 + pointwise on X - avg3(X)",
+                                else ("midpoint_log_plus_parallel_transport_on_highres_stem" if rel_module else None))),
+                    context_gamma_shape=(list(model.context.residual.gamma.shape) if rel_module else [4, 64]),
+                    local_gamma_shape=(None if rel_module else [2, 64]),
+                    local_scales=([] if rel_module else [1, 2]),
+                    local_detail=("PW25->16 + SiLU + DW3x3 + SiLU + gamma + PW16->1 on post-FineRefine 128 logits"
+                                  if rel_module else "depthwise3x3 + pointwise on X - avg3(X)"),
+                    rel_input_stem=rel_axis.get("input_stem"), rel_input_channels=rel_axis.get("input_channels"),
+                    rel_evidence_channels=rel_axis.get("evidence_channels"),
+                    rel_displacement=(("midpoint_log_plus_parallel_transport" if rel_axis.get("geometry") == "lorentz"
+                                       else "euclidean_difference") if rel_module else None),
+                    rel_neighbourhood=rel_axis.get("neighbourhood"),
+                    rel_writeback=rel_axis.get("writeback"),
+                    rel_local_mix=rel_axis.get("local"),
+                    rel_prototypes=rel_axis.get("prototypes"),
                     source_files=identity,
                     warmup_steps=200, evaluation_split=args.selection_split,
                     precision=dict(input="float32", amp=False, cudnn_tf32=True,

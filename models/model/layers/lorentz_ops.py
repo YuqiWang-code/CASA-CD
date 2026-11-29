@@ -71,3 +71,42 @@ def point_sq_distance(a, b, geometry="euclidean", ta=None, tb=None):
     # clamp_min only absorbs rounding of the identity; the values are >= 0 in exact
     # arithmetic because the geodesic distance is non-negative.
     return acosh1p_squared(xi.clamp_min(0.0))
+
+
+def point_displacement_and_sq_distance(a, b, geometry="euclidean", ta=None, tb=None):
+    """Centre displacement and squared geodesic distance between point maps.
+
+    For the Lorentz branch the displacement is the midpoint-Log difference
+
+        V_M = log_M(Y) - log_M(X) = d_H / (2 sinh(d_H / 2)) * (Y - X)
+
+    parallel transported to the origin, whose spatial part is
+
+        v_H = d_H / sqrt(2 (c - 1)) * (dz - dt * (a + b) / (sqrt(4 + 2 xi) + t_a + t_b))
+
+    with ``xi = c - 1``, ``dz = z_b - z_a`` and ``dt = t_b - t_a``.  The ratio
+    ``d_H / sqrt(2 xi)`` is continuous at ``xi = 0`` (limit 1); the small-``xi``
+    branch uses the ``acosh(1+xi)/sqrt(2 xi)`` expansion.  ``||v||^2 == d^2`` up
+    to rounding.  Euclidean returns the plain difference and its squared norm.
+    """
+    dz = b - a
+    chord2 = dz.square().sum(dim=1, keepdim=True)
+    if geometry == "euclidean":
+        return dz, chord2
+    if geometry != "lorentz":
+        raise ValueError(f"unknown distance geometry: {geometry!r}")
+    if ta is None:
+        ta = (1 + a.square().sum(dim=1, keepdim=True)).sqrt()
+    if tb is None:
+        tb = (1 + b.square().sum(dim=1, keepdim=True)).sqrt()
+    # (t_b^2 - t_a^2) / (t_a + t_b) = t_b - t_a without subtracting close roots
+    dt = (dz * (a + b)).sum(dim=1, keepdim=True) / (ta + tb)
+    xi = (0.5 * (chord2 - dt.square())).clamp_min(0.0)
+    squared = acosh1p_squared(xi)
+    safe = xi.clamp_min(1e-3)
+    regular = (acosh1p_squared(safe) / (2 * safe)).sqrt()
+    # acosh(1+x)/sqrt(2x) = 1 - x/12 + 3 x^2 / 160 + O(x^3)
+    factor = torch.where(xi < 1e-3, 1 - xi / 12 + 3 * xi.square() / 160, regular)
+    denom = (4 + 2 * xi).sqrt() + ta + tb
+    displacement = factor * (dz - dt * (a + b) / denom)
+    return displacement, squared

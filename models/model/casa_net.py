@@ -113,7 +113,8 @@ class CASANet(nn.Module):
             if module == "guide":
                 options = {}
             elif module == "rel":
-                options = dict(in_ch=24, width=rel_width, geometry=rel_geometry,
+                # Run12R reads the 16-channel stem at 128x128, not s0 at 64x64.
+                options = dict(in_ch=16, width=rel_width, geometry=rel_geometry,
                                relations=rel_relations)
             elif module in ("hra", "local"):
                 if module == "hra":
@@ -164,11 +165,15 @@ class CASANet(nn.Module):
             tar, difference = result
         else:
             tar = result
+        # Run12R: the guide is training-only.  A pure prediction path and an eval
+        # forward that does not ask for auxiliary values never run DiffGuide; the
+        # parameters stay registered for the auxiliary re-measurement.
+        needs_auxiliary = self.training or return_aux
         if self.module == "rel":
             enhanced = list(tar)
-            auxiliary = self.context.make_guide(difference)
+            auxiliary = self.context.make_guide(difference) if needs_auxiliary else None
         elif self.module == "guide":
-            enhanced, auxiliary = self.context(tar, difference)
+            enhanced, auxiliary = self.context(tar, difference, return_aux=needs_auxiliary)
         elif self.module in ("difference", "manifold", "hra", "local"):
             enhanced, auxiliary = self.context(tar, difference,
                                                return_aux=return_aux and self.training)
@@ -185,12 +190,8 @@ class CASANet(nn.Module):
         stem = torch.cat((features_a[0], features_b[0]), 1)
         detail = self.detail(stem) if self.detail is not None else None
         pyramid = self.decoder.forward_pyramid(enhanced)
-        if self.module == "rel":
-            # the relational evidence is s0 (64x64); the DCR finest level is the
-            # first pyramid map, so the write-back is position aligned by design
-            pyramid = list(pyramid)
-            pyramid[0] = self.context.refine(features_a[1], features_b[1], pyramid[0])
-        return pyramid, auxiliary, detail, stem
+        # the raw stems are kept for the post-FineRefine Run12R write-back
+        return pyramid, auxiliary, detail, stem, features_a[0], features_b[0]
 
     @staticmethod
     def _resize(logits, size):
@@ -203,8 +204,11 @@ class CASANet(nn.Module):
 
     def forward(self, a, b, return_aux=False):
         """Return four probabilities, or raw logits and change-guide supervision."""
-        pyramid, auxiliary, detail, stem = self._decode(a, b, return_aux=return_aux)
+        pyramid, auxiliary, detail, stem, stem_a, stem_b = self._decode(a, b, return_aux=return_aux)
         refined = self._primary(self.head(pyramid[0]), stem, detail)
+        if self.module == "rel":
+            # 128x128 main logits -> local relational correction -> 256x256
+            refined = self.context.refine(stem_a, stem_b, refined)
         primary = self._resize(refined, a.shape[-2:])
         if detail is not None and return_aux:
             auxiliary["detail_logits"] = refined
@@ -214,9 +218,11 @@ class CASANet(nn.Module):
 
     def predict(self, a, b):
         """Return the final change probability without auxiliary prediction heads."""
-        pyramid, _, detail, stem = self._decode(a, b)
-        logits = self._resize(self._primary(self.head(pyramid[0]), stem, detail), a.shape[-2:])
-        return logits.sigmoid()
+        pyramid, _, detail, stem, stem_a, stem_b = self._decode(a, b)
+        refined = self._primary(self.head(pyramid[0]), stem, detail)
+        if self.module == "rel":
+            refined = self.context.refine(stem_a, stem_b, refined)
+        return self._resize(refined, a.shape[-2:]).sigmoid()
 
     def switch_to_deploy(self):
         self.tar.switch_to_deploy()
