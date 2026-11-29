@@ -662,7 +662,9 @@ def main():
                                     "difference": "class_keys_from_temporal_difference_and_gated_euclidean_values",
                                     "manifold": "class_keys_from_change_evidence_averaged_on_the_lorentz_barycenter",
                                     "hra": "class_keys_from_change_evidence_with_per_axis_member_distance_and_value_geometry",
-                                    "local": "highpass_detail_on_the_fused_feature"}[args.module],
+                                    "local": "highpass_detail_on_the_fused_feature",
+                                    "rel": "position_aligned_relational_change_evidence",
+                                    "guide": "not_used"}[args.module],
                     source_archive=str(args.output_dir.parents[1] / "source_code.tar.gz"),
                     dataset=str(args.dataset_root), pretrained=args.pretrained,
                     deploy_verification=DEPLOY_POLICY)
