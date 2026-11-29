@@ -86,7 +86,7 @@ MINOR_GPUS=0 python pipeline.py
 
 ## 结果（2026-11-29，24/24 完成）
 
-队列 2026-11-27 16:20 起跑（GPU0 两槽），2026-11-29 15:05 收尾。`H32-2334/SYSU`
+队列 2026-11-27 约 13:10 起跑（GPU0 两槽），2026-11-29 15:05 收尾。`H32-2334/SYSU`
 在 epoch 96 遇 `CUDA_ERROR_LAUNCH_TIMEOUT`（驱动/抢占层瞬时错误，同配置另一 seed
 正常），从 `last.pth` 续训到 107 epoch 后补出 TEST；其 val 最优仍是中断前的 epoch 25。
 
