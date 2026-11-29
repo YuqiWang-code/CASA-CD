@@ -256,7 +256,18 @@ def evaluate_auxiliary(model, loader, device):
     samples = 0
     for image, target in loader:
         image, target = image.to(device).float(), target.to(device).float()
-        if model.module in ("difference", "manifold", "hra", "local") or model.guide_source == "diff":
+        if model.module == "rel":
+            # the relational context takes s0 from the encoder and writes back after
+            # the DCR, so the guide has no standalone context call
+            _, auxiliary = model(image[:, :3], image[:, 3:], return_aux=True)
+            count = len(image)
+            for name, value in guide_terms(auxiliary, target).items():
+                metric = name + "_bce"
+                sums[metric] = sums.get(metric, 0.) + float(value) * count
+            samples += count
+            continue
+        if (model.module in ("difference", "manifold", "hra", "local") or model.module == "guide"
+                or model.guide_source == "diff"):
             tar, difference = model.tar(model.encoder(image[:, :3])[1:], model.encoder(image[:, 3:])[1:])
             if model.module in ("difference", "manifold", "hra", "local"):
                 _, auxiliary = model.context(tar, difference, return_aux=True)
@@ -405,7 +416,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--pretrained", required=True)
-    parser.add_argument("--module", choices=["none", "hyperbolic", "qkv", "matched", "difference", "manifold", "hra", "local"],
+    parser.add_argument("--module", choices=["none", "hyperbolic", "qkv", "matched", "difference",
+                                             "manifold", "hra", "local", "rel", "guide"],
                         required=True)
     parser.add_argument("--max-steps", type=int, default=40000)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -466,6 +478,13 @@ def main():
     parser.add_argument("--hra-grids", default="8,4,4,4",
                         help="HRA prototype grid per scale; '2,2,2,2' is the 32-KV budget, "
                              "'8,4,4,4' the 224-KV historical reference")
+    parser.add_argument("--rel-width", type=int, default=16,
+                        help="Run12 local relation channel width after the shared 1x1 projection")
+    parser.add_argument("--rel-geometry", choices=("euclidean", "lorentz"), default="euclidean",
+                        help="Run12 local relation distance: squared chord or squared Lorentz geodesic")
+    parser.add_argument("--rel-center-only", action="store_true",
+                        help="keep only the centre displacement/distance (POINT); the four "
+                             "neighbour-relation columns stay zero")
     parser.add_argument("--guide-source", choices=("tar", "diff"), default="tar",
                         help="for --module none: compute the guide head on T (historical) or on "
                              "the temporal difference stream (matched control for HRA)")
@@ -476,8 +495,8 @@ def main():
         parser.error("edge weight must be non-negative")
     if args.edge_weight > 0 and args.tar_variant not in ("cg",) and args.module not in ("manifold", "difference"):
         parser.error("edge supervision needs an edge head: use --tar-variant cg or --module manifold")
-    if args.edge_weight > 0 and args.module in ("hra", "local"):
-        parser.error("HRA and LOCAL do not expose an edge head; use --edge-weight 0")
+    if args.edge_weight > 0 and args.module in ("hra", "local", "rel", "guide"):
+        parser.error("HRA, LOCAL, REL and GUIDE do not expose an edge head; use --edge-weight 0")
     if args.guide_source == "diff" and args.module != "none":
         parser.error("--guide-source diff only applies to --module none; HRA reads D already")
     weights = auxiliary_weights(args.module, args.guide_weight, args.retrieval_weight)
@@ -492,10 +511,12 @@ def main():
         parser.error("retrieval supervision requires the matched H/E or difference context")
     if args.context_heads != 1 and args.module not in ("hyperbolic", "matched", "difference", "manifold", "hra"):
         parser.error("multihead ablation requires the matched H/E or difference context")
-    if args.module in ("difference", "manifold", "hra", "local") and args.tar_variant not in ("spp", "spp1", "diff", "cg"):
+    if args.module in ("difference", "manifold", "hra", "local", "rel", "guide") and args.tar_variant not in ("spp", "spp1", "diff", "cg"):
         parser.error("the difference context needs --tar-variant spp")
-    if args.module == "local" and args.context_heads != 1:
-        parser.error("LOCAL has no retrieval heads; keep --context-heads 1")
+    if args.module in ("local", "rel", "guide") and args.context_heads != 1:
+        parser.error("LOCAL and REL have no retrieval heads; keep --context-heads 1")
+    if args.rel_width < 1:
+        parser.error("relational width must be positive")
     torch.set_num_threads(4)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -532,7 +553,9 @@ def main():
         retrieval_scales=parse_scales(args.retrieval_scales),
         compact_prototypes=args.compact_prototypes,
         hra_pool=args.hra_pool, hra_distance=args.hra_distance, hra_value=args.hra_value,
-        hra_grids=args.hra_grids, guide_source=args.guide_source).to(device)
+        hra_grids=args.hra_grids, guide_source=args.guide_source,
+        rel_width=args.rel_width, rel_geometry=args.rel_geometry,
+        rel_relations=not args.rel_center_only).to(device)
     optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
@@ -541,6 +564,7 @@ def main():
     projected_context = context_qk is not None
     hra_module = args.module == "hra"
     local_module = args.module == "local"
+    rel_module = args.module == "rel"
     hra_lift = hra_module and "lorentz" in (model.context.member_pool, model.context.distance_mode)
     manifest = dict(protocol=PROTOCOL, module=args.module, seed=args.seed,
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
@@ -580,7 +604,7 @@ def main():
                                           objective="sobel_edge_map_bce_plus_dice",
                                           source=("tar_cg_change_evidence" if args.tar_variant == "cg"
                                                   else "retrieval_writback")),
-                    guide_objective=GUIDE_OBJECTIVE if args.module in ("hyperbolic", "matched", "difference", "manifold", "hra", "local") else "raw_area_bce",
+                    guide_objective=GUIDE_OBJECTIVE if args.module in ("hyperbolic", "matched", "difference", "manifold", "hra", "local", "rel", "guide") else "raw_area_bce",
                     guide_effective_coefficients=guide_effective_coefficients(args.module, weights["guide"]),
                     query_key_head_dim=context_qk.out_channels // model.context.heads if projected_context else 0,
                     value_head_dim=context_v.out_channels // model.context.heads if (projected_context and context_v is not None) else 0,
@@ -592,10 +616,10 @@ def main():
                     interior_weighting=dict(output=0, gt_boundary_radius=2,
                                            normalization="sum_weighted_bce/sum_pixel_weights"),
                     support_power=model.context.support_power,
-                    support=("mass" if hra_module else ("none" if local_module else args.support)),
+                    support=("mass" if hra_module else ("none" if (local_module or rel_module or args.module == "guide") else args.support)),
                     kv_hierarchy=args.kv_hierarchy,
                     freeze_tau=args.freeze_tau,
-                    prototype_pooling=("lorentz" if hra_module else ("none" if local_module else args.prototype_pooling)),
+                    prototype_pooling=("lorentz" if hra_module else ("none" if (local_module or rel_module or args.module == "guide") else args.prototype_pooling)),
                     aggregate=(args.aggregate if args.module == "manifold"
                                else (model.context.aggregate_mode if hra_module else "not_used")),
                     kv_tokens=sum(model.context.tokens_per_scale),
@@ -606,20 +630,25 @@ def main():
                                        "difference": "temporal-difference class occupancy; no entropy penalty",
                                        "manifold": "temporal-difference class occupancy; no entropy penalty",
                                        "hra": "temporal-difference class occupancy share; no entropy penalty",
-                                       "local": "not_used"}[args.module],
+                                       "local": "not_used",
+                                       "rel": "not_used",
+                                       "guide": "not_used"}[args.module],
                     context_readout={"none": "identity", "qkv": "self-referenced conditional value difference",
                                      "hyperbolic": "learned gate on spatially centered retrieved context",
                                      "matched": "learned gate on spatially centered retrieved context",
                                      "difference": "learned gate on spatially centered retrieved context",
                                      "manifold": "lorentz barycenter with level path and position-aware gate",
                                      "hra": "axis-configurable barycenter with level path and position-aware gate",
-                                     "local": "local depthwise detail residual on the fused feature"}[args.module],
+                                     "local": "local depthwise detail residual on the fused feature",
+                                     "rel": "zero-initialised gated local relation residual on the DCR finest level",
+                                     "guide": "identity"}[args.module],
                     hyperbolic_radius=("asinh(norm(projected_features) / sqrt(head_dim))"
                                        if args.module in ("hyperbolic", "matched", "difference", "manifold") or hra_lift
                                        else None),
                     hyperbolic_key="lift_of_pooled_temporal_difference_content" if args.module in ("difference", "manifold")
                     else ("pooled_change_evidence_class_prototypes_with_configurable_member_geometry" if hra_module
-                          else ("lift_of_shared_pooled_content" if args.module in ("hyperbolic", "matched") else None)),
+                          else ("lift_of_shared_pooled_content" if args.module in ("hyperbolic", "matched")
+                                else ("pointwise_relational_change_on_lifted_s0" if rel_module else None))),
                     context_gamma_shape=[4, 64], local_gamma_shape=[2, 64],
                     local_scales=[1, 2], local_detail="depthwise3x3 + pointwise on X - avg3(X)",
                     source_files=identity,

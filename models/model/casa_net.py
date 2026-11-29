@@ -14,6 +14,7 @@ from model.layers.hyperbolic_context import (COMPACT_GRIDS, HyperbolicContext,
 from model.layers.manifold_context import ManifoldContext
 from model.layers.difference_context import DifferenceContext
 from model.layers.hra_context import HRAContext, LocalContext
+from model.layers.relational_change import DiffGuideContext, RelationalContext
 
 
 class FineRefine(nn.Module):
@@ -74,18 +75,22 @@ class CASANet(nn.Module):
                  prototype_pooling="euclidean", retrieval_scales=(0, 1, 2, 3),
                  compact_prototypes=False, hra_pool="lorentz",
                  hra_distance="lorentz", hra_value="lorentz",
-                 hra_grids=(2, 2, 2, 2), guide_source="tar"):
+                 hra_grids=(2, 2, 2, 2), guide_source="tar",
+                 rel_width=16, rel_geometry="euclidean", rel_relations=True):
         super().__init__()
         context_type = {"none": AuxiliaryContext, "hyperbolic": HyperbolicContext,
                         "manifold": ManifoldContext,
                         "qkv": EuclideanContext, "matched": MatchedEuclideanContext,
                         "difference": DifferenceContext, "hra": HRAContext,
-                        "local": LocalContext}[module]
-        if module in ("difference", "manifold", "hra", "local") and tar_variant not in ("spp", "spp1", "diff", "cg"):
+                        "local": LocalContext, "rel": RelationalContext,
+                        "guide": DiffGuideContext}[module]
+        if module in ("difference", "manifold", "hra", "local", "rel", "guide") and tar_variant not in ("spp", "spp1", "diff", "cg"):
             raise ValueError("the difference-hungry context needs a temporal difference stream "
                              "(--tar-variant spp, spp1, diff or cg)")
-        if module in ("hra", "local") and edge_supervision:
-            raise ValueError("HRA does not expose an edge head; use --edge-weight 0")
+        if module in ("hra", "local", "rel", "guide") and edge_supervision:
+            raise ValueError("this context does not expose an edge head; use --edge-weight 0")
+        if module in ("rel", "guide") and context_heads != 1:
+            raise ValueError("the local relational context has no retrieval heads")
         self.module = module
         self.guide_source = guide_source
         self.tar_variant = tar_variant
@@ -94,7 +99,7 @@ class CASANet(nn.Module):
         self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
                                  variant=tar_variant,
-                                 return_difference=(module in ("difference", "manifold", "hra", "local")
+                                 return_difference=(module in ("difference", "manifold", "hra", "local", "rel", "guide")
                                                     or guide_source == "diff"),
                                  edge_supervision=edge_supervision and tar_variant == "cg")
         self.decoder = build_decoder(dim=64, use_aux=True, use_residual=True,
@@ -105,7 +110,12 @@ class CASANet(nn.Module):
         with torch.random.fork_rng():
             torch.manual_seed(context_seed)
             options = dict(heads=context_heads, head_dim=16) if context_heads != 1 else {}
-            if module in ("hra", "local"):
+            if module == "guide":
+                options = {}
+            elif module == "rel":
+                options = dict(in_ch=24, width=rel_width, geometry=rel_geometry,
+                               relations=rel_relations)
+            elif module in ("hra", "local"):
                 if module == "hra":
                     options.update(dict(grid_sizes=tuple(hra_grids),
                                         member_pool=hra_pool, distance=hra_distance,
@@ -154,7 +164,12 @@ class CASANet(nn.Module):
             tar, difference = result
         else:
             tar = result
-        if self.module in ("difference", "manifold", "hra", "local"):
+        if self.module == "rel":
+            enhanced = list(tar)
+            auxiliary = self.context.make_guide(difference)
+        elif self.module == "guide":
+            enhanced, auxiliary = self.context(tar, difference)
+        elif self.module in ("difference", "manifold", "hra", "local"):
             enhanced, auxiliary = self.context(tar, difference,
                                                return_aux=return_aux and self.training)
         elif self.module in ("hyperbolic", "matched"):
@@ -169,7 +184,13 @@ class CASANet(nn.Module):
             auxiliary["edge_logits"] = tuple(list(tar_edges) + merged)
         stem = torch.cat((features_a[0], features_b[0]), 1)
         detail = self.detail(stem) if self.detail is not None else None
-        return self.decoder.forward_pyramid(enhanced), auxiliary, detail, stem
+        pyramid = self.decoder.forward_pyramid(enhanced)
+        if self.module == "rel":
+            # the relational evidence is s0 (64x64); the DCR finest level is the
+            # first pyramid map, so the write-back is position aligned by design
+            pyramid = list(pyramid)
+            pyramid[0] = self.context.refine(features_a[1], features_b[1], pyramid[0])
+        return pyramid, auxiliary, detail, stem
 
     @staticmethod
     def _resize(logits, size):

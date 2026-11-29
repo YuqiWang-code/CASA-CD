@@ -2,12 +2,13 @@
 
 共享 MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ 四级 TAR（64 通道）→ 跨尺度检索/上下文 → DCR → 共享 1×1 预测头。检索始终保留**完整 Q（5,440 个位置）**，只把 KV 压缩成**224 个类条件原型**（128/32/32/32）。
 
-**本树对应 CASA-MinorGoal / Run10 的精简主干**（协议 `casa_minor_run10_lean_v1`），并带着 Run11 的 HRA 三轴改造（协议 `casa_minor_run11_hra_v1`，见下）。Run10 相对 Run7 只改三处、不改拓扑：
+**本树对应 CASA-MinorGoal / Run10 的精简主干**（协议 `casa_minor_run10_lean_v1`），带着 Run11 的 HRA 三轴改造（协议 `casa_minor_run11_hra_v1`）与 Run12 的局部时相关系差分（协议 `casa_minor_run12_relational_v1`，见下）。Run10 相对 Run7 只改三处、不改拓扑：
 
 - **DCR**：主输出从 64² 提到 **128²**——`FineRefine` 在 128² 上用编码器 stem（32 通道）融合 `1×1(1+32→64) → BN → SiLU → DW3×3(replicate) → BN → SiLU → 1×1(零初始化)`，再 ×2 到 256²；64² 的 `DCRDecoder.refine` 随之删除。深监督四级权重改 `1 / .5 / .25 / .125`（`--ds-weights`）。
 - **TAR（`cg`）**：门从"增强"改成"竞争"——`g=σ(1×1(positive−negative))`、`fused=block(g·n(content)+(1−g)·n(delta))`，`n` 是逐像素跨通道归一，门零初始化（开局 0.5 对 0.5）；局部对比核随尺度 `(3,5,7,7)`。
 - **HRA（`manifold`）**：`−mean` 变成可学习 `mean_gate`（零初始化），检索可用 `--retrieval-scales` 只在粗两级跑，原型可用 `--compact-prototypes` 压到 32（每尺度 2×2 格 ×2 类），support 先验可换 `--support confidence`（`|2p−1|`）。
-- **HRA 三轴（Run11，`hra`）**：`HRAContext` 在 `ManifoldContext` 上把几何拆成 `--hra-pool`（成员池化）/`--hra-distance`（距离）/`--hra-value`（V 聚合）三个独立开关，数据流、guide、先验、回写与 DCR 不变；全部 `lorentz` 且 `--hra-grids 8,4,4,4` 时与 `manifold` 224 原型逐 logit 一致。另有 `--module local`（只有 guide + 局部细节支路，无检索）与 `--guide-source diff`（CTRL 的 guide 改由 `D` 计算）。
+- **HRA 三轴（Run11，`hra`）**：`HRAContext` 在 `ManifoldContext` 上把几何拆成 `--hra-pool`（成员池化）/`--hra-distance`（距离）/`--hra-value`（V 聚合）三个独立开关，数据流、guide、先验、回写与 DCR 不变；全部 `lorentz` 且 `--hra-grids 8,4,4,4` 时与 `manifold` 224 原型逐 logit 一致。另有 `--module local`（只有 guide + 局部细节支路，无检索）与 `--guide-source diff`（CTRL 的 guide 改由 `D` 计算）。Run11 结论：三轴均无可重复精度收益，旧全局原型检索不再作为主线。
+- **局部关系差分（Run12，`rel`）**：`RelationalContext` 不走原型检索。它取共享编码器 `s0`（24ch，64²）的两个时相，经共享 `LayerNorm + 1×1(24→16)` 投影，逐位置构造 21 维证据：中心位移 `|zA−zB|`、中心距离 `log1p(d²)`、四邻域关系差 `|log1p(d²(zA,zA_δ))−log1p(d²(zB,zB_δ))|`，再经 `1×1(21→64)` 与零初始化 64 维 `γ` 写回 DCR 最细层 `d1`；无全局 QK、无原型、无 support/温度/level/gate。`--rel-geometry` 只换中心与关系的距离（欧氏/Lorentz），两个变体参数完全相同。`--module guide` 是本轮 CTRL：单层 LN 的差分 guide，主通路恒等。
 
 更早的 `spp` / `difference`（Run1–Run3）、H/E 几何对照（CASA-Pyramid Run12–Run16）与 `qkv` 遗留臂都还在这棵树里、可复现。Run8 的尺寸无损分解（CD²-TAR）、Run9 的换骨干、以及 Run10 之前的双曲层次原型（`--prototype-tree`）**不在本树**，只留在 `train_scripts/`、`docs/` 与 git 历史。
 
@@ -37,6 +38,8 @@
 | `manifold` | `ManifoldContext` | 同 H，聚合轴可切 `--aggregate {lorentz,euclidean}` | 网格原型，KV 内容跟随 TAR 变体（`cg`/`diff` 时是 `D_s`），另有独立 support 头与 level 通路；`--retrieval-scales` 可只在粗两级检索，`--compact-prototypes` 把原型压到 32，`--support confidence` 换成置信先验，`mean_gate` 零初始化（开局仍去均值） | 见速查表（整网） |
 | `hra` | `HRAContext` | 三轴可切：Lorentz / 欧氏池化、测地 / 欧氏平方距离、Lorentz / 欧氏 V 聚合 | `D_s` 的类条件原型；`--hra-grids` 定原型预算（`2,2,2,2`=32，`8,4,4,4`=224） | 2.090099 / 2.043490 M（同 `manifold`，几何不增参数） |
 | `local` | `LocalContext` | — | 无检索：guide（来自 `D_s`）+ 最细两层 DW 局部残差 | 2.077204 / 2.030595 M |
+| `rel` | `RelationalContext` | 逐位置欧氏 / Lorentz 距离（`--rel-geometry`） | 无检索：`s0` 双时相中心+四邻域关系证据，写回 `d1` | 2.074116 / 2.027507 M |
+| `guide` | `DiffGuideContext` | — | 无检索：单层 LN 差分 guide，主通路恒等（Run12 CTRL） | 2.072276 / 2.025667 M |
 | `qkv` | `EuclideanContext` | 欧氏 | Run5 遗留：压缩方式、读出、门控都不同 | 11,477 |
 
 共同实现（`pyramid_context.py` / `hyperbolic_context.py`）：`X=LN(T_s)`，`p=σ(guide(X))`；按 `p`、`1−p` 分别归一化池化得到 `P⁺/P⁻`；`K=L(W_qk P/√d)`、`V=W_v P`（K、V 共用同一内容统计，`V` 留在欧氏空间），`Q=L(W_qk X/√d)`。打分 `−d²/(2τ²)+log(support)+scale_bias−log(M)`，τ 可学习（初值 0.5）。读出 `U=W_out[gate·(AV−mean_hw(AV))]`，残差 `T'_s=T_s+γ_s·U_s+local_s`（`local` 只在最细两层）。`γ` 零初始化，因此**推理时模块与 CTRL 等价**；训练开始后自行打开。
@@ -50,6 +53,7 @@
 - `--context-heads {1,2,4}`：1 头 32 维（默认）；多头时 `head_dim=16`。
 - `--hra-pool {euclidean,lorentz}` / `--hra-distance {euclidean,lorentz}` / `--hra-value {euclidean,lorentz}`（默认全 `lorentz`）：`HRAContext` 的三个独立几何轴；只改坐标图与打分/聚合，不改参数。`--hra-grids 2,2,2,2`（32 KV，Run11 主档）或 `8,4,4,4`（224 KV，参照）。
 - `--guide-source {tar,diff}`（默认 `tar`）：`--module none` 时 guide 头读 `T_s` 还是 `D_s`；Run11 的 `CTRL` 用 `diff`，与 HRA/LOCAL 的 guide 监督匹配。
+- `--rel-width 16` / `--rel-geometry {euclidean,lorentz}` / `--rel-center-only`：Run12 `rel` 的证据宽度、中心与关系的距离、以及只保留中心证据（关系四列恒零，用于 `POINT` 臂）。
 
 ### 解码器与预测头（`model/str_dcr.py`、`model/casa_net.py`）
 
@@ -76,5 +80,7 @@
 | hra | cg | reparam | 2.090099 / 2.043490 |
 | local | cg | reparam | 2.077204 / 2.030595 |
 | none + `--guide-source diff` | cg | reparam | 2.072404 / 2.025795 |
+| rel（POINT/E_REL/H_REL） | cg | reparam | 2.074116 / 2.027507 |
+| guide（Run12 CTRL） | cg | reparam | 2.072276 / 2.025667 |
 
-部署保留 `FineRefine` 的两个 BN（折它们会把死通道的 1e7 放大带进 FP32，见 `casa_net.FineRefine.switch_to_deploy` 的注释），因此 deploy 比 Run7 同臂多 128 个参数。`decoder=none`（单级解码）与 `manifold`+`diff` 的组合随 Run10 主干变化，本轮未重测，读数以 `train_scripts/CASA-MinorGoal/Run10/` 的 smoke 为准。Run11 各 `hra` 臂（H32/E32/E32-HV/H224）共享同一参数张量，只有几何开关不同；`CTRL`/`local` 的读数来自 `train_scripts/CASA-MinorGoal/Run11/validate.py`。`--prototype-pooling`、`--retrieval-scales`、`--compact-prototypes`、`--support` 只改缓冲与打分形状，不改参数量。
+部署保留 `FineRefine` 的两个 BN（折它们会把死通道的 1e7 放大带进 FP32，见 `casa_net.FineRefine.switch_to_deploy` 的注释），因此 deploy 比 Run7 同臂多 128 个参数。`decoder=none`（单级解码）与 `manifold`+`diff` 的组合随 Run10 主干变化，本轮未重测，读数以 `train_scripts/CASA-MinorGoal/Run10/` 的 smoke 为准。Run11 各 `hra` 臂（H32/E32/E32-HV/H224）共享同一参数张量，只有几何开关不同；`CTRL`/`local` 的读数来自 `train_scripts/CASA-MinorGoal/Run11/validate.py`。`--prototype-pooling`、`--retrieval-scales`、`--compact-prototypes`、`--support` 只改缓冲与打分形状，不改参数量。Run12 三臂只差几何与关系开关，参数完全相同；CTRL 少 1840 个（无 relation 残差）。
