@@ -32,6 +32,8 @@
 - 进度 2026-11-29 14:35：队列于 11-29 00:39 自行结束（status failed，completed 23/24，唯一失败 `H32-2334/SYSU`）。LEVIR 12 项全部完成，test F1：CTRL 90.9837/90.9636（均值 90.974）、LOCAL 91.0824/90.9858（91.034）、H32 90.7570/91.1338（90.945）、E32 91.0605/90.6895（90.875）、E32_HV 91.1184/90.8912（91.005）、H224 90.9508/90.9689（90.960）。
 - 门限初判（pooled F1，两库）：LOCAL−CTRL 为 −0.22 / +0.06；H32−LOCAL 为 −0.01（仅 2335）/ −0.09；E32−LOCAL 为 −0.12 / −0.16；E32_HV−E32 为 +0.63 / +0.13；H224−H32 为 +0.43（仅 2335）/ +0.01；H32−E32（归因对照）为 +0.44（仅 2335）/ +0.07。除 SYSU 的 E32_HV 外全部落在 ±0.39 噪声内，且 E32_HV 的 SYSU 优势由单个 seed（+1.60）造成、另一 seed 为 −0.33，故不作稳健结论。
 - 2026-11-29 14:38：GPU0 空闲（GPU1 仍被外部任务占 24 GB），已用 `pipeline.py --resume` 从 `last.pth`（epoch 96 / step 36300）续训 `H32-2334/SYSU` 补 TEST；日志 `Run11/pipeline_resume.log`，预计约 25 min。
+- 2026-11-29 15:05：`H32-2334/SYSU` 续训补齐，TEST F1 **81.9459**（best 25，deploy maxdiff 5.364e-07，峰值 10,727 MiB），队列 `[QUEUE-END] 24 complete, 0 failed`。Run11 全部完成，指标表新增 24 行，冻结快照 `docs/temporary/models_and_metrics_CASA-MinorGoal_Run11.txt`。
+- Run11 最终裁决（pooled F1，SYSU / LEVIR）：LOCAL−CTRL −0.224 / +0.061；H32−LOCAL −0.210 / −0.089；E32−LOCAL −0.121 / −0.159；E32_HV−E32 +0.634 / +0.130（SYSU 由 seed 2335 单点 +1.60 撑起，另一 seed −0.33）；H224−H32 +0.341 / +0.014；H32−E32 −0.089 / +0.070。结论：三轴均无可重复精度收益，三轴彼此不可分，32 KV 预算够用，HRA 的开销是纯成本；实现与 Run10 `ManifoldContext` 同权重逐位一致（max|d|=0）。
 
 # 2026-11-24 · CASA-MinorGoal / Run10 起跑（精简主干：128² 主输出 + 竞争门 + 三档检索减法）
 
