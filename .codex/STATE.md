@@ -1,3 +1,18 @@
+# 2026-11-29 · CASA-MinorGoal / Run12R 起跑（高分辨率局部关系差分，HRA-R2）
+
+- 用户 m01821：停训 Run12，按 `docs/temporary/CASA-CD_Run12R_HRA重构与停训后重训执行方案.md` 改代码，重跑除已完成 CTRL 外的全部 Run12 训练，并推送 GitHub。
+- 停训：`kill -TERM 932326`（Run12 pipeline）后再 `kill -TERM 966254 967170`（POINT-2334/2335）。Run12 最终 completed 2/16（仅 SYSU CTRL 对），POINT 中断于 ~epoch 15，LEVIR 全未开始；旧权重/日志/runtime 原样保留。
+- 三处结构调整合成一个模块 HRA-R2（不拆分归因）：① 证据从 `s0`(24ch,64²) 上移到编码器 stem(16ch,128²)；② 中心位移改为真实双曲中点 Log + 平行移到原点（欧氏臂 `zB−zA`）；③ 邻域从 4 扩到 8（轴+对角），写回前加 PW→DW3×3→PW。
+- 证据 `R=[|v|(16), log1p(d²)(1), 八邻域 |log1p(d²A)−log1p(d²B)|(8)]∈R²⁵`；写回 `FineRefine` 之后的 128² 主 logits：`1×1(25→16)→SiLU→DW3×3→SiLU→γ⊙→1×1(16→1)`，γ 零初始化、out 普通初始化（864 参数，开局恒等但非死支路）。无原型、无全局 QK、无 support/温度/level/gate。
+- 双曲闭式：`c=t_A t_B−z_A·z_B`、`xi=c−1`、`v=factor[dz−(t_B−t_A)(z_A+z_B)/(√(2+2c)+t_A+t_B)]`、`factor=d/√(2(c−1))`（近零 `1−xi/12+3xi²/160`）；`‖v‖²=d²`、A/B 反号。FP64 显式 lift/内积/中点 Log/PT 校验误差 8.9e-16。
+- 代码（提交 `71396c6`）：`lorentz_ops.point_displacement_and_sq_distance`、`relational_change.py` 重写（`HighResolutionRelationalResidual` / `RelationalContext` / `DiffGuide` / `DiffGuideContext`，旧 64² 算子保留为 `LegacyRelationalChangeResidual`）、`casa_net` 在 `_primary` 之后回写并让 forward/predict 共用、guide 只在 training/return_aux 计算、`train_CASA` manifest 记录 stem/16ch/128²/25ch/八邻域/864，删旧 `context_gamma_shape=[4,64]` 等误导字段；单测 `models/test_relational_change.py` 10 项全过（FP64 参考、八邻域 replicate、POINT 零列、γ=0 恒等、predict 不跑 guide、真实损失梯度、折叠一致）。
+- 臂：`CTRL`(guide，主通路恒等)、`POINT`(中心证据，关系 8 列精确 0)、`E_REL`(中心+八关系，欧氏)、`H_REL`(同 E_REL，Lorentz)；SYSU CTRL 复用 Run12 已完成两 seed（只读，`REFERENCE` 记录 82.3457/82.8560），其余 12 项 + LEVIR CTRL 2 项 = **14 项**。
+- 参数（实测 256²）：CTRL 2,072,276/2,025,667；三臂 2,073,140/2,026,531（+864）；折叠 maxdiff ≤2.086e-07、二值差 0；γ=0 四臂初始主输出逐位相同。
+- 门限（val `result.json.best_selection_f1`，TEST 只描述）：`POINT−CTRL ≥+0.59`、`E_REL−POINT ≥+0.36`、`H_REL−E_REL ≥+0.36`，均两 seed 同号；两 seed 反向/临界补 seed 2336；稳定平手选欧氏并结束双曲精度线。
+- 预检（服务器 runtime `71396c6`）：`[VALIDATE] Run12R audit passed`、`[PREPARE] fold ... maxdiff=1.490e-07...2.086e-07 binary=0`、`[READY] Run12R audit and smoke tests passed: 8 arms, 14 jobs on GPUs (0,)`。
+- 队列 2026-11-29 21:45 起跑于 GPU0（GPU1 仍被外部 `train_sdf.py` 占用，不碰）：`[START] POINT-2334/SYSU` 与 `POINT-2335/SYSU` 两槽，GPU0 21,823 MiB / 55%；日志 `outputs/CASA-CD/CASA-MinorGoal/Run12R/pipeline.log`；SYSU 6 项 → LEVIR 8 项，预计约 20–22 h。
+- 口径：`selection_split=val`，test 只评估一次（阈值 0.5），不是独立盲测；Run12 已完成 CTRL 作只读复用，不与 Run11 混门限。
+
 # 2026-11-29 · CASA-MinorGoal / Run12 起跑（局部时相关系差分，HRA-R）
 
 - 用户 m01432：按 `docs/temporary/CASA-CD_Run11结果复盘_HRA局部几何重构与Run12执行方案.md` 开始 Run12；Run11 的结论是旧全局原型检索的三条几何轴都没有可重复收益，本轮不再给旧 HRA 加算子，改为**融合前**取双时相原生 `s0`（24ch，64²）做逐位置关系差分，解码后按位置写回 DCR 最细层 `d1`。
