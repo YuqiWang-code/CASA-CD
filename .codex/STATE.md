@@ -1,5 +1,11 @@
 # 2026-11-29 · CASA-MinorGoal / Run12R 起跑（高分辨率局部关系差分，HRA-R2）
 
+- 进度 2026-11-30 10:00（SYSU 四臂完成，LEVIR 进行中）：val 裁决 POINT−CTRL **−0.6194**（两 seed 同负，worse）、E_REL−POINT **+0.5918**（两 seed 同正，pass）、H_REL−E_REL **−0.0755**（噪声内）；E_REL−CTRL −0.0276、H_REL−CTRL −0.1030。TEST 两 seed 均值 CTRL 82.6008 / POINT 81.8857 / E_REL 82.2511 / H_REL 81.9562。
+- 结论：stem 中心位移单独回写有害（best epoch 8/10）；八邻域关系项有效但只把精度修回 CTRL 水平；双曲中点 Log/PT 无独立贡献（两 seed 反向），按预注册选欧氏。功能门在 SYSU 未过，待 LEVIR 四臂完成给最终裁决。
+- 已推送：`docs/experiment_metrics.xlsx`（`Run=Run12R` 6 条）、`docs/temporary/models_and_metrics_CASA-MinorGoal_Run12R.txt`、`docs/temporary/run12r_logs/`（SYSU 6 份 train_log）、阶段结果 md、PROTOCOL §9；另修 `tools/extract_metrics_to_excel.py` 的 run 正则以识别 `Run12R` 这类无下划线后缀。
+
+
+
 - 用户 m01821：停训 Run12，按 `docs/temporary/CASA-CD_Run12R_HRA重构与停训后重训执行方案.md` 改代码，重跑除已完成 CTRL 外的全部 Run12 训练，并推送 GitHub。
 - 停训：`kill -TERM 932326`（Run12 pipeline）后再 `kill -TERM 966254 967170`（POINT-2334/2335）。Run12 最终 completed 2/16（仅 SYSU CTRL 对），POINT 中断于 ~epoch 15，LEVIR 全未开始；旧权重/日志/runtime 原样保留。
 - 三处结构调整合成一个模块 HRA-R2（不拆分归因）：① 证据从 `s0`(24ch,64²) 上移到编码器 stem(16ch,128²)；② 中心位移改为真实双曲中点 Log + 平行移到原点（欧氏臂 `zB−zA`）；③ 邻域从 4 扩到 8（轴+对角），写回前加 PW→DW3×3→PW。

@@ -147,3 +147,19 @@ LEVIR 是细长小目标库，报告两库分别给出，不合并。
 - 不做锚点/双曲卷积/原型压缩/粗层全局臂（留作 Wave B/C 的条件项）。
 - 不通过 loss、阈值或挑 seed 制造优势；不在 test 上选结构。
 - 不覆盖 Run11/Run12 的冻结 runtime 与权重。
+
+## 9. 阶段结果（2026-11-30 10:00，SYSU 四臂完成）
+
+| SYSU | val F1 (%) | 对 CTRL | 对 POINT | verdict |
+|---|---:|---:|---:|---|
+| CTRL（Run12 复用） | 81.5757 | — | — | reference |
+| POINT | 80.9563 | −0.6194 | — | worse（两 seed 同负，越过 −0.59） |
+| E_REL | 81.5481 | −0.0276 | +0.5918 | 对 POINT pass；对 CTRL 打平（噪声内） |
+| H_REL | 81.4727 | −0.1030 | — | 对 E_REL inside noise（−0.396 / +0.245） |
+
+- TEST（仅描述，两 seed 均值）：CTRL 82.6008、POINT 81.8857、E_REL 82.2511、H_REL 81.9562。
+- POINT 的 best epoch 只有 8/10（CTRL 22/34）：高分辨率中心位移单独回写会让训练更早过拟合。
+- E_REL 把 POINT 的损失修回（关系项有效），但净收益为零；H_REL 与 E_REL 不可分，按预注册选欧氏。
+- 功能门（任意候选−CTRL ≥ +0.59 且两 seed 同正）在 SYSU 未过；LEVIR 完成后给最终裁决。
+
+详细表与逐 seed 数值：[阶段结果](../../../docs/temporary/CASA-MinorGoal_Run12R_partial_results.md)；日志：[run12r_logs](../../../docs/temporary/run12r_logs/)。
