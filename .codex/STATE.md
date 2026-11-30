@@ -2,8 +2,8 @@
 
 - 15:25 `E_LOW-2334/SYSU` 因 CUDA OOM 失败：GPU0 上外部进程占 8,178 MiB，我们两条 LSD 各约 12.3 GiB，合计 31.2/31.35 GiB，`dw_norm` 的 BN 再要 128 MiB 即崩（不是代码或数据问题）。
 - 16:38 外部又在 GPU0 起了 15,336 MiB 的任务（`sywang` ChangeGCC），外部合计 23.5 GiB，空闲仅约 8.5 GiB，连一条 LSD（约 11–15 GiB）都放不下。
-- 处置：不再抢并发，队列改为 `MINOR_SLOTS=1` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，`pipeline.py --resume` 常驻，等 GPU0 释放到足够显存后自动起跑；已完成 CTRL SYSU 两项保留，`E_LOW-2334/SYSU` 重试，`E_LOW-2335`、`CTRL-2334/LEVIR` 从 `last.pth` 续训。
-- GPU1 当前空闲但按“GPU0 优先、GPU1 不干扰”未使用；若 GPU0 长期被占，可与用户确认是否借用 GPU1。
+- 处置：用户确认改用 GPU1（当时空闲 15 MiB）。队列以 `MINOR_GPUS=1 MINOR_SLOTS=2` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 重启，`pipeline.py --resume`；GPU0 上他人任务不动。预检的 `scheduling.json` 只写 GPU0 预算，已补 `gpu_budget_mib["1"]=31583`（生成物，非源码）。
+- GPU1 两槽实测：两条 LSD 各 11,034 MiB，合计 22,068/32,607 MiB，余量约 10 GB。已完成 CTRL SYSU 两项保留，`E_LOW-2334/2335` 从 `last.pth` 续训，其余按序接续。
 - SYSU CTRL 已完成结果：`CTRL-2334` TEST F1 0.816688（best 6）、`CTRL-2335` 0.810525（best 36）。
 
 # 2026-11-30 · CASA-MinorGoal / Run13 v2 起跑（写回前移 + d=16 + 中心加权质心）
