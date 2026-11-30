@@ -1,3 +1,10 @@
+# 2026-11-30 · CASA-MinorGoal / Run13 v2 起跑（写回前移 + d=16 + 中心加权质心）
+
+- 用户 m03135 审阅通过：上服务器重跑 Run13。`bootstrap.py` 冻结 runtime `911b740`（30 文件，149 KB），远端旧局部产物已归档并清空。
+- 服务器预检（`prepare.py --fold-device cuda`）：单测 21 项 + `[VALIDATE] Run13 audit passed`；8 臂 smoke（CTRL loss 0.7371/0.7695）；`[PREPARE] fold ... maxdiff=1.192e-07...2.086e-07 binary=0`；`[READY] Run13 audit and smoke tests passed: 8 arms, 16 jobs on GPUs (0,)`；参数 CTRL 2,072,276/2,025,667、E_LOW/E_FULL/H_FULL 2,075,860/2,029,251。
+- 队列 12:12 起跑（GPU0，`MINOR_GPUS=0 MINOR_SLOTS=2`，日志 `outputs/CASA-CD/CASA-MinorGoal/Run13/pipeline.log`）：`[START] CTRL-2334/SYSU`、`CTRL-2335/SYSU`；GPU0 29,576 MiB / 88%，GPU1 外部 `train_sdf.py` 32 GB 未碰。顺序 SYSU 4 臂 → LEVIR 4 臂，共 16 项。
+- 口径：val 选模、TEST 只描述；最终裁决 = F1 门 + 小目标门；不手动开 γ、不中途改协议；三处结构改动按 bundle 归因。
+
 # 2026-11-30 · CASA-MinorGoal / Run13 停训与 v2 结构修订（写回位置/d=16/中心加权质心）
 
 - 用户 m02981：先停训；指出三处结构不足——(1) 写回位置仍偏晚：`ΔF` 加在 FineRefine 最后一个 SiLU 之后，其后只有线性 `1×1→1`，故 `W(F+ΔF)+b = WF+b+WΔF`，实际等价于 logits 残差；(2) 小目标识别不足：128² 浅层语义弱、均匀 3×3 质心稀释孤立目标、16→8 压缩丢信息、单一尺度；(3) `H` 是局部残差而非定向边缘算子，可能同时放大背景纹理，语义门能否抑制要在 Run13 验证。
