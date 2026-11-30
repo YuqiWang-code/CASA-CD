@@ -110,3 +110,80 @@ def point_displacement_and_sq_distance(a, b, geometry="euclidean", ta=None, tb=N
     denom = (4 + 2 * xi).sqrt() + ta + tb
     displacement = factor * (dz - dt * (a + b) / denom)
     return displacement, squared
+
+
+# ---------------------------------------------------------------------------
+# NCHW helpers for the Run13 local spatial decomposition.
+#
+# Time is channel 0 and space is channels 1:.  The inner product convention is
+# ``<X, Y>_L = t_X t_Y - x . y`` with ``[X, X]_L = 1`` on the unit hyperboloid.
+# These helpers only implement closed forms for convex (non-negative, sum-to-one)
+# neighbourhood weights; they are not a general Lorentz convolution.
+# ---------------------------------------------------------------------------
+
+
+def lift_map(z):
+    """Lift ``(B, d, H, W)`` spatial maps to ``(B, d+1, H, W)`` unit points."""
+    return torch.cat(((1 + z.square().sum(1, keepdim=True)).sqrt(), z), 1)
+
+
+def centroid_map(point):
+    """Normalise a convex NCHW average of unit points back to the hyperboloid.
+
+    ``point`` is the (possibly unnormalised) sum of unit Lorentz points with
+    non-negative weights that sum to one.  In exact arithmetic its Minkowski
+    norm is ``>= 1``; the clamp only absorbs roundoff.
+    """
+    norm2 = point[:, :1].square() - point[:, 1:].square().sum(1, keepdim=True)
+    return lift_map(point[:, 1:] / norm2.clamp_min(1).sqrt())
+
+
+def avg3(x):
+    """3x3 stride-1 replicate-padded average, preserving H and W."""
+    from torch.nn import functional as F
+    return F.avg_pool2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), 3, 1)
+
+
+def log_map(m, p):
+    """``log_m(p)`` in the tangent chart at ``m``, both NCHW unit points.
+
+    ``xi = <m, p>_L - 1`` and ``d^2 = acosh(1 + xi)^2``.  The stabilised form
+    avoids ``sqrt(d^2)`` divided by a quantity that vanishes at ``xi = 0``.
+    """
+    dz = p[:, 1:] - m[:, 1:]
+    dt = (dz * (p[:, 1:] + m[:, 1:])).sum(1, keepdim=True) / (p[:, :1] + m[:, :1])
+    xi = (0.5 * (dz.square().sum(1, keepdim=True) - dt.square())).clamp_min(0)
+    safe = xi.clamp_min(1e-3)
+    regular = (acosh1p_squared(safe) / (safe * (safe + 2))).sqrt()
+    # acosh(1+x) / sqrt(x (x+2)) = 1 - x/3 + 2 x^2 / 15 + O(x^3)
+    a = torch.where(xi < 1e-3, 1 - xi / 3 + 2 * xi.square() / 15, regular)
+    return a * (torch.cat((dt, dz), 1) - xi * m)
+
+
+def pt_origin_space(m, u):
+    """Parallel transport of tangent ``u`` from ``m`` to the origin; spatial part."""
+    return u[:, 1:] - u[:, :1] * m[:, 1:] / (1 + m[:, :1])
+
+
+def spatial_change_split(a, b, geometry="lorentz"):
+    """Split two co-located projected point maps into regional and local change.
+
+    ``a``/``b`` are ``(B, d, H, W)`` spatial coordinates.  Both dates use the
+    same 3x3 replicate-padded average and the same anchor, so the decomposition
+    is symmetric under exchanging A and B and ``low + high`` reconstructs the
+    parallel-transported centre change (up to rounding).  Euclidean geometry
+    uses plain averages and differences, which is the strictly matched control.
+    """
+    if geometry == "euclidean":
+        low = avg3(b) - avg3(a)
+        return low, (b - a) - low
+    if geometry != "lorentz":
+        raise ValueError(f"unknown geometry: {geometry!r}")
+    x, y = lift_map(a), lift_map(b)
+    ca, cb = centroid_map(avg3(x)), centroid_map(avg3(y))
+    m = centroid_map((ca + cb) * 0.5)
+    regional = log_map(m, cb) - log_map(m, ca)
+    centre = log_map(m, y) - log_map(m, x)
+    low = pt_origin_space(m, regional)
+    high = pt_origin_space(m, centre - regional)
+    return low, high

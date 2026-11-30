@@ -1,10 +1,10 @@
 # CASA-CD
 
-普通RGB双时相影像的全监督遥感二值变化检测。**当前主线是 CASA-MinorGoal / Run10 的精简主干**（协议 `casa_minor_run10_lean_v1`）：TAR 用 `--tar-variant cg` 的竞争门（`g=σ(1×1(pos−neg))`、`g·content+(1−g)·delta`、两路逐像素归一、门零初始化、对比核随尺度 3/5/7/7），检索用 `--module manifold`（差分原型 KV、独立支撑头、`mean_gate` 可学习中心化、可选 `--retrieval-scales`/`--compact-prototypes`/`--support confidence`），DCR 的主输出提到 128²（`FineRefine` 与编码器 stem 融合）并把深监督权重改成 `1/.5/.25/.125`。几何与压缩的对照线归档在 **CASA-Pyramid / Run12–Run16**；Run4 的读数保留在指标表（`Run=Run4`），源码树已随 2026-11-24 的清理删除，可从 git 历史取回。
+普通RGB双时相影像的全监督遥感二值变化检测。**当前主线是 CASA-MinorGoal / Run13 的 HRA-LSD**（协议 `casa_minor_run13_lsd_v1`）：共享 MobileNetV2 + `cg` 竞争门 TAR + 可折叠 DCR + 128² FineRefine 不变；新增模块只在 128² stem 上做**语义约束的局部变化分解**——用 3×3 局部质心构造共同锚，把两时相差异拆成区域变化 `L` 与局部细节 `H`，平行移动到原点切空间取模长，再由 DCR 最细层 `d1` 的语义条件与零初始化的 γ 写回 FineRefine 的 64ch 隐特征。欧氏版与 Lorentz 版参数、窗口、初始化完全匹配，几何是否值得保留由同一轮对照决定。更早的 `models/`（Run10 全局检索、Run11 三轴、Run12/Run12R 直接差分）已从工作树删除，需要时从 git 历史取回；几何与压缩的历史对照线归档在 **CASA-Pyramid / Run12–Run16**。
 
-**代码口径与 Run10 一致**：Run8 的 CD²-TAR、Run9 的 VMamba/ViT 换骨干、Run10 之前的双曲层次原型都已移出 `models/`，只留在 git 历史、`train_scripts/` 与下文对应章节里备查。Run7 的读数（SYSU `TAR_HRA` 83.02）是旧主干，与 Run10 同轮对照不同口径。
+**代码口径与 Run13 一致**：`models/` 只保留 HRA-LSD 一条线（`--module {guide,lsd}`、`--tar-variant cg`、`--decoder-variant reparam`），Run8 的 CD²-TAR、Run9 的换骨干、Run10 的全局原型检索与 Run11/Run12 的旧上下文模块都只在 git 历史与 `train_scripts/` 中备查。Run7–Run12R 的读数都是各自主干口径，不能与本轮直接拼表。
 
-三 seed 配对结果（WHU/SYSU，验证集选模）：差分 KV 相对 CTRL **+0.679 / +0.750 pp**（t-LCB +0.460 / +0.474），是唯一在双库显著的效果；多尺度窗口本身不承载收益（`spp1` 单 1×1 与 `diff` 无 SPP 都在噪声内）。双曲几何无稳定精度收益：Run14 十二对配对均值 −0.167 pp。检索结构始终是完整 Q（5,440 个位置）+ 压缩 KV（224 个类条件原型），[设计与公式](models/HYPERBOLIC_DESIGN.md)。
+三 seed 配对结果（WHU/SYSU，验证集选模）：差分 KV 相对 CTRL **+0.679 / +0.750 pp**（t-LCB +0.460 / +0.474），是唯一在双库显著的效果；多尺度窗口本身不承载收益（`spp1` 单 1×1 与 `diff` 无 SPP 都在噪声内）。双曲几何无稳定精度收益：Run14 十二对配对均值 −0.167 pp。检索结构始终是完整 Q（5,440 个位置）+ 压缩 KV（224 个类条件原型），[模型说明](models/README.md)。
 
 ## 项目定位与固定研究原则
 
@@ -30,6 +30,21 @@
 | 独立的 MoE 探索线 | [README_MoE.md](README_MoE.md) 与 [models_v1/](models_v1/) |
 
 代码仓库为 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器为 RSML-3。
+
+## 语义约束的局部变化分解：CASA-MinorGoal / Run13（HRA-LSD）
+
+Run11 证明全局原型检索的几何轴没有可重复收益；Run12R 证明把浅层中心差直接加到 128² logits 会掉点（SYSU CTRL 82.601 → POINT 81.886、H_REL 82.178），而八邻域关系项相对直接差分有验证增益（+0.59 pp）却没把精度带过 CTRL。复盘把问题定位为**浅层差异没有经过语义条件**：外观差异（阴影、错位、纹理）被当成变化送进预测。
+
+Run13 因此不再比较"哪个距离函数好"，而是先做分解、再让语义决定接纳多少：
+
+- **共同局部基准**：两时相的 16ch/128² stem 各做 3×3 均匀权重局部质心（Lorentz 为归一化 Minkowski 和并落回单位双曲面），以两质心中点为共同锚 `M`；区域变化 `U_L=Log_M(C_B)−Log_M(C_A)`、中心总变化 `U_C`、局部细节 `U_H=U_C−U_L`，统一平行移动到原点切空间。
+- **保留全部位置**：不压缩原型、不构造全局 QK；证据是逐位置的 `|L|,|H|` 16 通道。
+- **语义条件写回**：`d1` 经 `1×1(64→16)` 上采样为 `S`，与局部混合后的 `h` 共同产生 `G=0.25+0.75σ(gate([S,h]))`（gate 零初始化 ⇒ 开局 0.625），`ΔF=out(G⊙h)` 以零初始化 `γ` 加到 **FineRefine 隐特征**，不是 1ch logits。
+- **四臂单因子**：`CTRL`（单层 LN 差分 guide，主通路恒等）、`E_LOW`（只保留区域低通）、`E_FULL`（+局部细节）、`H_FULL`（Lorentz 质心/共同 Log/PT）。三臂新增 3,200 参数（2,075,476 / 2,028,867），CTRL 2,072,276 / 2,025,667；16 项全部新训练，不复用旧 CTRL。
+
+预注册门限（val、两 seed 同号）：`E_LOW−CTRL ≥ +0.59 pp`、`E_FULL−E_LOW ≥ +0.36 pp`、`H_FULL−E_FULL ≥ +0.36 pp`，最终候选对 CTRL 主库 ≥ +0.59 pp 且另一库 ≥ −0.36 pp；几何持平即结束双曲精度线。
+
+[预注册协议](train_scripts/CASA-MinorGoal/Run13/PROTOCOL.md) · [模型说明](models/README.md)。
 
 ## 几何三轴归因：CASA-MinorGoal / Run11（HRA）
 

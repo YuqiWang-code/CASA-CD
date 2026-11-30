@@ -1,86 +1,94 @@
-# CASA-CD 工作模型源码
+# CASA-CD 工作模型源码（CASA-MinorGoal / Run13）
 
-共享 MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ 四级 TAR（64 通道）→ 跨尺度检索/上下文 → DCR → 共享 1×1 预测头。检索始终保留**完整 Q（5,440 个位置）**，只把 KV 压缩成**224 个类条件原型**（128/32/32/32）。
+本轮只剩一条线：**HRA-LSD**（语义约束的局部变化分解）。协议 `casa_minor_run13_lsd_v1`。
+更早的 Run10/Run11/Run12/Run12R 实现已从本树删除，需要时从 git 历史取回。
 
-**本树对应 CASA-MinorGoal / Run10 的精简主干**（协议 `casa_minor_run10_lean_v1`），带着 Run11 的 HRA 三轴改造（协议 `casa_minor_run11_hra_v1`）与 Run12 的局部时相关系差分（协议 `casa_minor_run12_relational_v1`，见下）。Run10 相对 Run7 只改三处、不改拓扑：
+## 数据流
 
-- **DCR**：主输出从 64² 提到 **128²**——`FineRefine` 在 128² 上用编码器 stem（32 通道）融合 `1×1(1+32→64) → BN → SiLU → DW3×3(replicate) → BN → SiLU → 1×1(零初始化)`，再 ×2 到 256²；64² 的 `DCRDecoder.refine` 随之删除。深监督四级权重改 `1 / .5 / .25 / .125`（`--ds-weights`）。
-- **TAR（`cg`）**：门从"增强"改成"竞争"——`g=σ(1×1(positive−negative))`、`fused=block(g·n(content)+(1−g)·n(delta))`，`n` 是逐像素跨通道归一，门零初始化（开局 0.5 对 0.5）；局部对比核随尺度 `(3,5,7,7)`。
-- **HRA（`manifold`）**：`−mean` 变成可学习 `mean_gate`（零初始化），检索可用 `--retrieval-scales` 只在粗两级跑，原型可用 `--compact-prototypes` 压到 32（每尺度 2×2 格 ×2 类），support 先验可换 `--support confidence`（`|2p−1|`）。
-- **HRA 三轴（Run11，`hra`）**：`HRAContext` 在 `ManifoldContext` 上把几何拆成 `--hra-pool`（成员池化）/`--hra-distance`（距离）/`--hra-value`（V 聚合）三个独立开关，数据流、guide、先验、回写与 DCR 不变；全部 `lorentz` 且 `--hra-grids 8,4,4,4` 时与 `manifold` 224 原型逐 logit 一致。另有 `--module local`（只有 guide + 局部细节支路，无检索）与 `--guide-source diff`（CTRL 的 guide 改由 `D` 计算）。Run11 结论：三轴均无可重复精度收益，旧全局原型检索不再作为主线。
-- **高分辨率局部关系差分（Run12R，`rel`）**：`RelationalContext` 不走原型检索。它取共享编码器 stem（16ch，128²）的两个时相，经共享 `LayerNorm + 1×1(16→16)` 投影，逐位置构造 25 维证据：中心切空间位移 `|v|`（欧氏 `zB−zA`；Lorentz 用中点 Log + 平行移动）、中心距离 `log1p(d²)`、八邻域（轴+对角）测地/欧氏关系差 8 维，再经 `1×1(25→16) → SiLU → DW3×3 → SiLU → γ⊙ → 1×1(16→1)` 写回 `FineRefine` 之后的 128² 主 logits；无全局 QK、无原型、无 support/温度/level/gate。`--rel-geometry` 只换中心与关系的距离度量，两个变体参数完全相同。`--module guide` 是本轮 CTRL：同一个单层 LN 差分 guide，主通路恒等。Run12 的旧 `s0`(24ch, 64²)/4 邻域/21 通道版本已停训，实现保留为 `LegacyRelationalChangeResidual` 仅作历史参考。
+```
+A,B (256², RGB)
+  └─ shared MobileNetV2 ── 128²(16) / 64²(24) / 32²(32) / 16²(96) / 8²(320)
+       ├─ stem (16ch,128²) ─→ HRA-LSD ─→ ΔF (16ch → 64ch)
+       └─ 四级 (24/32/96/320) ─→ cg TAR ─→ DCR ─→ d1 (64ch,64²)
+                                                  ├─ 1×1(64→1) ─→ base128
+                                                  ├─ 64→16 ─→ bilinear S (16ch,128²)  ← 语义条件
+                                                  └─ FineRefine(hidden 64ch,128²)
+                                                        hidden' = hidden + γ⊙ΔF
+                                                        out(1×1, 零初始化) + base128
+  → bilinear 256² → sigmoid（辅助输出：四级深监督）
+```
 
-更早的 `spp` / `difference`（Run1–Run3）、H/E 几何对照（CASA-Pyramid Run12–Run16）与 `qkv` 遗留臂都还在这棵树里、可复现。Run8 的尺寸无损分解（CD²-TAR）、Run9 的换骨干、以及 Run10 之前的双曲层次原型（`--prototype-tree`）**不在本树**，只留在 `train_scripts/`、`docs/` 与 git 历史。
+- **TAR**（`model/str_tar.py`，`cg`）：内容支 `SiLU(1×1[P,Q])` 与竞争门差分支并列。差分支先把两期各除以局部均值模长（曝光漂移抵消），再做 `1×1[d⁺,d⁻]`；`g=σ(1×1(pos−neg))` 零初始化（开局 0.5/0.5），`fused=block(g·n(content)+(1−g)·n(delta))`。
+- **DCR + FineRefine**（`model/str_dcr.py`、`model/casa_net.py`）：可折叠 `reparam` 解码器；主输出在 128² 用编码器 stem 融合（`fuse→BN→SiLU→DW3×3→BN→SiLU→out(1×1)`，out 零初始化 ⇒ 开局 `logits=base128`），再 ×2。四级深监督权重 `1/.5/.25/.125`。
+- **HRA-LSD**（`model/layers/hra_lsd.py`）：不压缩空间位置、无全局 QK、无原型。
+  1. 两个时相的 16ch stem 共用 `LayerNorm + 1×1(16→8)` 投影（除 `√8`）；
+  2. 两日期各做 **同一 3×3 均匀权重（1/9）的局部质心**（replicate padding、stride 1）：欧氏直接平均；Lorentz 先 lift 到 `[√(1+‖z‖²), z]`，归一化加权 Minkowski 和落回单位双曲面；
+  3. 以两质心的中点为共同锚：`U_L = Log_M(C_B) − Log_M(C_A)`（区域变化）、`U_C = Log_M(Y) − Log_M(X)`、`U_H = U_C − U_L`（局部细节）；
+  4. 两分量各自平行移动到原点切空间，取 `|L|,|H|` 拼成 16 通道证据；
+  5. `SiLU(1×1(16→16)) → SiLU(DW3×3,groups=16) → G⊙h → 1×1(16→64) → γ⊙` 写回 **FineRefine 隐特征**（不是 1ch logits）；`G=0.25+0.75·σ(1×1[S,h])`，S 是 DCR `d1` 经 `1×1(64→16)` 上采样得到的语义条件。门零初始化 ⇒ 开局 `G=0.625`；γ 零初始化 ⇒ 开局分支恒等。
+- **guide**（训练专用）：`DiffGuide` 对四级 `D_s` 各做 `LayerNorm + 1×1→1`，面积 BCE 权重 0.1。`CTRL` 只有这个 guide，主通路恒等。
 
-## 组件与开关
+## 四个臂（Run13）
 
-### TAR：时相融合与通道投影（`model/str_tar.py`）
-
-| `--tar-variant` | 每尺度结构 | 训练/部署参数* | 用途 |
+| `--module` | 几何 | detail | 说明 |
 |---|---|---|---|
-| `reparam`（默认） | `TemporalRep1x1`（concat / P+Q / Q−P 三支 1×1+BN，可折叠）→ SiLU → `RepLocalBlock` | 2.047125 / 1.935810 M | 主线基线 |
-| `plain` | 单 1×1+BN → SiLU → `PlainLocalBlock` | 1.974157 / 1.935810 M | 去可折叠冗余的对照 |
-| `diff` | `(P−Q).abs()` → 1×1+BN → SiLU → `PlainLocalBlock` | 1.943949 / 1.905602 M | 去掉学习式时相混合 |
-| `spp` | 融合支 + `\|P−Q\|`→1×1→`RepSPPBlock`（1/3/5/7 DW 并行，可折叠成单个 7×7 DW + 1×1）→ 相加 → `RepLocalBlock` | 2.118293 / 1.995714 M | 多尺度差分池化 |
-| `spp1` | 同上，但 SPP 只有 1×1 窗口 | 2.095509 / 1.983426 M | 分离"多尺度窗口"本身 |
-| `cg` | `ChangeGateTARStage`：内容支 `SiLU(1×1[P,Q])`；差分支先把两期各除以局部均值模长（曝光漂移抵消），再 `1×1[d⁺,d⁻]`；门 `g=σ(1×1(pos−neg))` 零初始化，`fused=block(g·n(content)+(1−g)·n(delta))`，两路逐像素跨通道归一 → `RepLocalBlock` | 2.072276 / 2.025539 M | Run10 主线（竞争门） |
+| `guide` | — | — | CTRL：单层 LN 差分 guide，主通路恒等 |
+| `lsd --lsd-geometry euclidean --no-lsd-detail` | 欧氏 | 否 | E_LOW：只保留区域低通变化（H 的 8 列恒零） |
+| `lsd --lsd-geometry euclidean` | 欧氏 | 是 | E_FULL：低通 + 局部细节 |
+| `lsd --lsd-geometry lorentz` | Lorentz | 是 | H_FULL：质心/共同 Log + 平行移动 + 测地关系 |
 
-\* 指 `--module none` + `--decoder-variant reparam` 时的整网参数。`spp`/`spp1` 额外输出每尺度差分特征 `D_s`，供 `--module difference` 使用；`diff` 在 `return_difference=True` 时也直接给出 `D_s`。
+三臂参数完全一致（+3,200：LN 32、16→8 投影 128、16→16 mix 256、DW3×3 144、64→16 语义 1,024、32→16 gate 528、16→64 输出 1,024、γ 64）。`detail=False` 仍走同一条参数路径，只是把 H 置零，不是更便宜的实现。
 
-### 上下文：检索与写回（`model/layers/`）
+## 开关
 
-| `--module` | 类 | 几何 | KV 来源 | context 参数 |
-|---|---|---|---|---|
-| `none` | `AuxiliaryContext` | — | 无检索，只出 guide | 193 |
-| `hyperbolic` | `HyperbolicContext` | 曲率 −1 Lorentz 测地平方距离 | `T_s` 的类池化原型 | 11,477 |
-| `matched` | `MatchedEuclideanContext` | 同一空间坐标的欧氏平方距离 | 同 H（逐位同构） | 11,477 |
-| `difference` | `DifferenceContext` | 同 H | `\|P−Q\|` 的类池化原型（多一层 `LayerNorm(D_s)`） | 11,605 |
-| `manifold` | `ManifoldContext` | 同 H，聚合轴可切 `--aggregate {lorentz,euclidean}` | 网格原型，KV 内容跟随 TAR 变体（`cg`/`diff` 时是 `D_s`），另有独立 support 头与 level 通路；`--retrieval-scales` 可只在粗两级检索，`--compact-prototypes` 把原型压到 32，`--support confidence` 换成置信先验，`mean_gate` 零初始化（开局仍去均值） | 见速查表（整网） |
-| `hra` | `HRAContext` | 三轴可切：Lorentz / 欧氏池化、测地 / 欧氏平方距离、Lorentz / 欧氏 V 聚合 | `D_s` 的类条件原型；`--hra-grids` 定原型预算（`2,2,2,2`=32，`8,4,4,4`=224） | 2.090099 / 2.043490 M（同 `manifold`，几何不增参数） |
-| `local` | `LocalContext` | — | 无检索：guide（来自 `D_s`）+ 最细两层 DW 局部残差 | 2.077204 / 2.030595 M |
-| `rel` | `RelationalContext` | 逐位置欧氏 / Lorentz 距离（`--rel-geometry`） | 无检索：stem(16ch,128²) 双时相中心+八邻域关系证据，写回 FineRefine 后 128² 主 logits | 2.073140 / 2.026531 M |
-| `guide` | `DiffGuideContext` | — | 无检索：单层 LN 差分 guide，主通路恒等（Run12R CTRL） | 2.072276 / 2.025667 M |
-| `qkv` | `EuclideanContext` | 欧氏 | Run5 遗留：压缩方式、读出、门控都不同 | 11,477 |
+| 开关 | 含义 |
+|---|---|
+| `--module {guide,lsd}` | 本轮只有这两个；`lsd` 建立 HRA-LSD 分支 |
+| `--lsd-geometry {euclidean,lorentz}` | 局部质心、共同锚 Log、平行移动的几何（曲率固定 −1） |
+| `--lsd-detail / --no-lsd-detail` | 是否保留局部细节分量 H |
+| `--lsd-dim 8` | 逐位置嵌入维度 d |
+| `--tar-variant cg` / `--decoder-variant reparam` | 本轮固定，不再暴露其他变体 |
+| `--selection-split {val,test}` | 默认 `val`；test 选模必须注明"test 参与选模" |
 
-共同实现（`pyramid_context.py` / `hyperbolic_context.py`）：`X=LN(T_s)`，`p=σ(guide(X))`；按 `p`、`1−p` 分别归一化池化得到 `P⁺/P⁻`；`K=L(W_qk P/√d)`、`V=W_v P`（K、V 共用同一内容统计，`V` 留在欧氏空间），`Q=L(W_qk X/√d)`。打分 `−d²/(2τ²)+log(support)+scale_bias−log(M)`，τ 可学习（初值 0.5）。读出 `U=W_out[gate·(AV−mean_hw(AV))]`，残差 `T'_s=T_s+γ_s·U_s+local_s`（`local` 只在最细两层）。`γ` 零初始化，因此**推理时模块与 CTRL 等价**；训练开始后自行打开。
+## 优化器与训练
 
-- `--support {mass,cell,pixel,none}`：类先验 `log(support)` 的来源；`cell` 是 `mass` 的别名。
-- `--kv-hierarchy {flat,nested}`：`flat` 为 8/4/4/4（224 KV）；`nested` 为 8/4/2/1 并做父子 2×2 聚合（170 KV）。
-- `--freeze-tau`：把 τ 冻结在实测中位数 0.4696。
-- `--prototype-pooling {euclidean,lorentz}`（默认 `euclidean`）：`lorentz` 先把每个像素特征 lift 到双曲面再做类条件加权重心（Klein 重心），原型严格落在双曲面上、零参数增量。Run7 单因子实测 `lorentz` 比切空间均值低 **0.387 pp**（SYSU 82.824 vs 83.212），故默认仍是欧氏池化。
-- `--aggregate {lorentz,euclidean}`（默认 `lorentz`）：`ManifoldContext` 的加权读出在哪个空间做；`euclidean` 只改聚合，打分仍在流形上。
-- `--edge-weight` / `--edge-dilate` / `--edge-detach {none,retrieval}`：GT Sobel 边缘监督的权重、膨胀半径与梯度落点。`retrieval`（**默认**）让检索回写的边缘头输入先 `detach()`，边缘梯度只经 TAR 的 `D_s` 回传；Run6 在 SYSU 上实测 `none` 82.01 → `retrieval` 83.09（+1.09 pp，噪声 0.32），因此默认切断。
-- `--context-heads {1,2,4}`：1 头 32 维（默认）；多头时 `head_dim=16`。
-- `--hra-pool {euclidean,lorentz}` / `--hra-distance {euclidean,lorentz}` / `--hra-value {euclidean,lorentz}`（默认全 `lorentz`）：`HRAContext` 的三个独立几何轴；只改坐标图与打分/聚合，不改参数。`--hra-grids 2,2,2,2`（32 KV，Run11 主档）或 `8,4,4,4`（224 KV，参照）。
-- `--guide-source {tar,diff}`（默认 `tar`）：`--module none` 时 guide 头读 `T_s` 还是 `D_s`；Run11 的 `CTRL` 用 `diff`，与 HRA/LOCAL 的 guide 监督匹配。
-- `--rel-width 16` / `--rel-geometry {euclidean,lorentz}` / `--rel-center-only`：Run12R `rel` 的投影宽度、中心与关系的距离度量、以及只保留中心证据（八条关系恒零，用于 `POINT` 臂）。
-
-### 解码器与预测头（`model/str_dcr.py`、`model/casa_net.py`）
-
-| `--decoder-variant` | 结构 | 部署参数增量 |
-|---|---|---|
-| `reparam`（默认） | 三级 `RepPairFuse1x1`（concat/sum/diff，可折叠）+ `RepLocalBlock`，再 `refine` | 基线 |
-| `plain` | 融合换单 1×1+BN，局部块换普通 DW3+PW1 | −0.037 M |
-| `none` | `SingleLevelDecoder`：只在最粗尺度上采样，细尺度只做残差相加 | −0.072 M |
-
-主输出不是单张 64² 图：`1×1(64→1)` 的 logit 先上采样到 128²，与编码器 stem（32 通道）一起进 `FineRefine`（`1×1 → BN → SiLU → DW3×3 → BN → SiLU → 1×1`，末层零初始化 ⇒ 开局恒等），再上采样到 256²；四级深监督权重 `1 / .5 / .25 / .125`。**128² 细节头**（`--detail-head`）：两时相 128² 特征拼接 → 1×1(64) → DW3×3(replicate) → SiLU → 1×1(1，零初始化)，与 `FineRefine` 的输出相加，新增 2,689 参数；`--detail-target {area,nearest-exact}` 决定 GT 下采样方式。guide 头只在训练期提供 0.1 系数（默认）的面积 BCE。
+Adam `lr 5e-4, betas(0.9,0.99), eps 1e-8`；poly `(1−step/total)^0.9` + 200 步 warmup；encoder/body 耦合 L2 `1e-4`，`context.*` 的 Conv/Linear 解耦 `1e-4`，其余 0。四级 BCE+Dice 加权 `1/.5/.25/.125`，guide 项 0.1。`max_steps` 40k（按 epoch 向上取整），bs 32，256²。val F1@0.5 选 best（同分更新），test 阈值 0.5，benchmark 只在训练结束后用 `predict()`。
 
 ## 参数速查（训练 / 部署，M）
 
-| module | tar | decoder | train / deploy |
-|---|---|---|---:|
-| none | reparam | reparam | 2.042324 / 1.934019 |
-| none | plain | reparam | 1.969356 / 1.934019 |
-| none | diff | reparam | 1.939148 / 1.903811 |
-| none | spp | reparam | 2.113492 / 1.993923 |
-| none | cg | reparam | 2.072276 / 2.025667 |
-| hyperbolic / matched | reparam | reparam | 2.053609 / 1.945304 |
-| qkv（遗留） | reparam | reparam | 2.059736 / 1.951431 |
-| manifold | cg | reparam | 2.090099 / 2.043490 |
-| hra | cg | reparam | 2.090099 / 2.043490 |
-| local | cg | reparam | 2.077204 / 2.030595 |
-| none + `--guide-source diff` | cg | reparam | 2.072404 / 2.025795 |
-| rel（POINT/E_REL/H_REL，Run12R） | cg | reparam | 2.073140 / 2.026531 |
-| guide（Run12R CTRL） | cg | reparam | 2.072276 / 2.025667 |
+| module | 参数 |
+|---|---:|
+| `guide`（CTRL） | 2.072276 / 2.025667 |
+| `lsd`（E_LOW / E_FULL / H_FULL） | 2.075476 / 2.028867 |
 
-部署保留 `FineRefine` 的两个 BN（折它们会把死通道的 1e7 放大带进 FP32，见 `casa_net.FineRefine.switch_to_deploy` 的注释），因此 deploy 比 Run7 同臂多 128 个参数。`decoder=none`（单级解码）与 `manifold`+`diff` 的组合随 Run10 主干变化，本轮未重测，读数以 `train_scripts/CASA-MinorGoal/Run10/` 的 smoke 为准。Run11 各 `hra` 臂（H32/E32/E32-HV/H224）共享同一参数张量，只有几何开关不同；`CTRL`/`local` 的读数来自 `train_scripts/CASA-MinorGoal/Run11/validate.py`。`--prototype-pooling`、`--retrieval-scales`、`--compact-prototypes`、`--support` 只改缓冲与打分形状，不改参数量。Run12R 三臂只差几何与关系开关，参数完全相同；CTRL 少 864 个（无 relation 残差）。
+部署保留 `FineRefine` 的两个 BN（折叠会把死通道的放大带进 FP32）。guide 的训练参数计入训练参数；部署图保留但不执行。
+
+## 文件
+
+```
+models/
+  train_CASA.py            训练/评估/部署校验入口
+  operating_point.py       阈值工作点
+  dataset/                 数据读取与同步几何增广
+  model/
+    casa_net.py            CASANet、FineRefine（features/head 分离）、_primary
+    mobilenet_v2.py        共享编码器
+    str_tar.py             cg TAR（ChangeGateTARStage / MultiScaleTAR）
+    str_dcr.py             可折叠 DCR 解码器
+    str_reparam.py         重参数化卷积块
+    edge_supervision.py    （本轮 edge 权重恒 0，保留供历史协议）
+    metric_tool.py         混淆矩阵指标
+    layers/
+      hra_lsd.py           DiffGuide / HRALocalDecomposition / HRALSDContext
+      lorentz_ops.py       NCHW lift / centroid / Log / PT / spatial_change_split
+```
+
+## 验证
+
+```bash
+cd models && python train_CASA.py --help
+python models/test_hra_lsd.py          # 几何闭式、对称性、零初始化、梯度、折叠
+cd train_scripts/CASA-MinorGoal/Run13 && python validate.py
+```
+
+几何细节与门限见 `../train_scripts/CASA-MinorGoal/Run13/PROTOCOL.md`。

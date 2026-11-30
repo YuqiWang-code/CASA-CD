@@ -1,35 +1,32 @@
-"""Native MobileNetV2 features, TAR, joint pyramid context and DCR."""
+"""CASA-CD network: shared MobileNetV2, competitive TAR, DCR and FineRefine.
+
+The 64x64 decoder output is refined once at 128x128 against the raw stem.  The
+Run13 local decomposition (``lsd``) writes a semantic-conditioned residual into
+the FineRefine hidden features, so the finest prediction only sees local
+structure after the semantic path has formed.
+"""
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from model.mobilenet_v2 import mobilenet_v2
-from model.str_reparam import fold_conv_bn
-from model.str_tar import MultiScaleTAR
 from model.str_dcr import build_decoder
-from model.layers.pyramid_context import AuxiliaryContext
-from model.layers.euclidean_context import EuclideanContext
-from model.layers.hyperbolic_context import (COMPACT_GRIDS, HyperbolicContext,
-                                             MatchedEuclideanContext)
-from model.layers.manifold_context import ManifoldContext
-from model.layers.difference_context import DifferenceContext
-from model.layers.hra_context import HRAContext, LocalContext
-from model.layers.relational_change import DiffGuideContext, RelationalContext
+from model.str_tar import MultiScaleTAR
+from model.layers.hra_lsd import DiffGuideContext, HRALSDContext
+
+MODULES = ("guide", "lsd")
 
 
 class FineRefine(nn.Module):
     """One 128x128 refinement of the change logits, fused with the raw stem.
 
-    The decoder's finest map is 64x64, so a one-pixel boundary at 256x256 is a
-    quarter of a cell there; upsampling that logit directly is what caps the
-    boundary F1 (interior 96.5 vs boundary 0.59 on LEVIR). The encoder already
-    has 16 channels at 128x128, so the head can spend one small block there
-    instead of widening the decoder: ``1x1(1 + stem) -> BN -> SiLU -> DW3x3 ->
-    BN -> SiLU -> 1x1 -> 0``, added to the upsampled logit. The last 1x1 is
-    zero-initialised, so the block starts as an exact identity.
+    ``1x1(1 + stem) -> BN -> SiLU -> DW3x3 -> BN -> SiLU -> 1x1 -> 0``, added to
+    the upsampled logit.  The last 1x1 is zero-initialised, so the block starts
+    as an exact identity.  ``features``/``head`` expose the hidden map and the
+    final projection separately for the Run13 write-back.
     """
 
-    def __init__(self, stem_channels=16, dim=64):
+    def __init__(self, stem_channels=32, dim=64):
         super().__init__()
         self.stem_channels = stem_channels
         self.dim = dim
@@ -43,7 +40,7 @@ class FineRefine(nn.Module):
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
-    def forward(self, logits, stem):
+    def features(self, logits, stem):
         x = self.fuse(torch.cat((logits, stem), dim=1))
         if not self.deploy:
             x = self.norm(x)
@@ -51,189 +48,111 @@ class FineRefine(nn.Module):
         x = self.dw(x)
         if not self.deploy:
             x = self.dw_norm(x)
-        return logits + self.out(F.silu(x))
+        return F.silu(x)
+
+    def head(self, hidden):
+        return self.out(hidden)
+
+    def forward(self, logits, stem):
+        return logits + self.head(self.features(logits, stem))
 
     def switch_to_deploy(self):
         """Keep the two BatchNorms: folding them is numerically unsafe here.
 
         The head runs at 128x128 where several channels are dead, so
-        ``running_var`` reaches 1e-45 and ``gamma / sqrt(var + eps)`` reaches 1e7.
-        The fold is exact in float64, but the FP32 evaluation of the unfolded
-        path amplifies the same rounding: a trained D_CTRL checkpoint showed a
-        4.8e-2 probability gap (best-model weights: 1.7e-4). Two BatchNorms on a
-        64-channel 128x128 map cost ~0.05 ms, far less than a deploy graph that
-        disagrees with the scored model, so the deploy form keeps them.
+        ``running_var`` reaches 1e-45 and ``gamma / sqrt(var + eps)`` reaches
+        1e7.  A trained checkpoint showed a 4.8e-2 probability gap with the
+        folded graph, while the two BatchNorms cost far less than a deploy graph
+        that disagrees with the scored model.
         """
         return self
 
+
 class CASANet(nn.Module):
-    def __init__(self, pretrained_path=None, module="none", context_seed=2333,
-                 context_heads=1, detail_head=False, detail_target="area",
-                 tar_variant="reparam", decoder_variant="reparam", support="cell",
-                 kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
-                 edge_detach="retrieval", aggregate_mode="lorentz",
-                 prototype_pooling="euclidean", retrieval_scales=(0, 1, 2, 3),
-                 compact_prototypes=False, hra_pool="lorentz",
-                 hra_distance="lorentz", hra_value="lorentz",
-                 hra_grids=(2, 2, 2, 2), guide_source="tar",
-                 rel_width=16, rel_geometry="euclidean", rel_relations=True):
+    """Shared encoder, TAR/DCR trunk and one of the Run13 context heads."""
+
+    def __init__(self, pretrained_path=None, module="guide", context_seed=2333,
+                 tar_variant="cg", decoder_variant="reparam",
+                 lsd_geometry="euclidean", lsd_detail=True, lsd_dim=8):
         super().__init__()
-        context_type = {"none": AuxiliaryContext, "hyperbolic": HyperbolicContext,
-                        "manifold": ManifoldContext,
-                        "qkv": EuclideanContext, "matched": MatchedEuclideanContext,
-                        "difference": DifferenceContext, "hra": HRAContext,
-                        "local": LocalContext, "rel": RelationalContext,
-                        "guide": DiffGuideContext}[module]
-        if module in ("difference", "manifold", "hra", "local", "rel", "guide") and tar_variant not in ("spp", "spp1", "diff", "cg"):
-            raise ValueError("the difference-hungry context needs a temporal difference stream "
-                             "(--tar-variant spp, spp1, diff or cg)")
-        if module in ("hra", "local", "rel", "guide") and edge_supervision:
-            raise ValueError("this context does not expose an edge head; use --edge-weight 0")
-        if module in ("rel", "guide") and context_heads != 1:
-            raise ValueError("the local relational context has no retrieval heads")
+        if module not in MODULES:
+            raise ValueError(f"module must be one of {MODULES}, got {module!r}")
+        if tar_variant not in ("cg",):
+            raise ValueError("Run13 uses the competitive cg TAR")
+        if lsd_dim < 1:
+            raise ValueError("the local embedding width must be positive")
         self.module = module
-        self.guide_source = guide_source
         self.tar_variant = tar_variant
         self.decoder_variant = decoder_variant
         self.encoder = mobilenet_v2(pretrained_path)
         self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
-                                 use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
-                                 variant=tar_variant,
-                                 return_difference=(module in ("difference", "manifold", "hra", "local", "rel", "guide")
-                                                    or guide_source == "diff"),
-                                 edge_supervision=edge_supervision and tar_variant == "cg")
+                                 use_temporal_aux=True, use_dcr_aux=True,
+                                 use_residual=True, variant=tar_variant,
+                                 return_difference=True)
         self.decoder = build_decoder(dim=64, use_aux=True, use_residual=True,
                                      variant=decoder_variant)
         self.head = nn.Conv2d(64, 1, 1)
-        # 128x128 refinement of the head logits, fused with the raw encoder stem
         self.fine = FineRefine(stem_channels=32, dim=64)
         with torch.random.fork_rng():
             torch.manual_seed(context_seed)
-            options = dict(heads=context_heads, head_dim=16) if context_heads != 1 else {}
             if module == "guide":
-                options = {}
-            elif module == "rel":
-                # Run12R reads the 16-channel stem at 128x128, not s0 at 64x64.
-                options = dict(in_ch=16, width=rel_width, geometry=rel_geometry,
-                               relations=rel_relations)
-            elif module in ("hra", "local"):
-                if module == "hra":
-                    options.update(dict(grid_sizes=tuple(hra_grids),
-                                        member_pool=hra_pool, distance=hra_distance,
-                                        value_aggregate=hra_value,
-                                        retrieval_scales=tuple(retrieval_scales),
-                                        kv_hierarchy=kv_hierarchy,
-                                        freeze_tau=freeze_tau))
-                else:
-                    options = {}
-            elif issubclass(context_type, HyperbolicContext):
-                options["edge_supervision"] = bool(edge_supervision)
-                options["edge_detach"] = edge_detach
-                options["prototype_pooling"] = prototype_pooling
-                if context_type is ManifoldContext:
-                    options["aggregate_mode"] = aggregate_mode
-            if module in ("hyperbolic", "matched", "difference", "manifold"):
-                options["support_mode"] = support
-                # only the hyperbolic family exposes the two Run10 switches
-                if issubclass(context_type, HyperbolicContext):
-                    options["retrieval_scales"] = retrieval_scales
-                    if compact_prototypes:
-                        options["grid_sizes"] = COMPACT_GRIDS
-                options["kv_hierarchy"] = kv_hierarchy
-                options["freeze_tau"] = freeze_tau
-            elif module == "none":
-                options["guide_source"] = guide_source
-            self.context = context_type(**options)
-            self.detail = None
-            self.detail_target = detail_target
-            if detail_head:
-                self.detail = nn.Sequential(nn.Conv2d(32, 64, 1, bias=False),
-                                            nn.Conv2d(64, 64, 3, padding=1, padding_mode="replicate",
-                                                      groups=64, bias=False),
-                                            nn.SiLU(), nn.Conv2d(64, 1, 1))
-                nn.init.zeros_(self.detail[-1].weight)
-                nn.init.zeros_(self.detail[-1].bias)
+                self.context = DiffGuideContext(channels=64)
+            else:
+                self.context = HRALSDContext(channels=64, stem_channels=16,
+                                             geometry=lsd_geometry,
+                                             detail=lsd_detail, d=lsd_dim)
 
     def _decode(self, a, b, return_aux=False):
         features_a, features_b = self.encoder(a), self.encoder(b)
-        # the TAR may hand back (fused, difference, edges) when an edge head is on
-        result = self.tar(features_a[1:], features_b[1:])
-        difference, tar_edges = None, None
-        if len(result) == 3:
-            tar, difference, tar_edges = result
-        elif len(result) == 2:
-            tar, difference = result
-        else:
-            tar = result
-        # Run12R: the guide is training-only.  A pure prediction path and an eval
-        # forward that does not ask for auxiliary values never run DiffGuide; the
-        # parameters stay registered for the auxiliary re-measurement.
+        tar, difference = self.tar(features_a[1:], features_b[1:])
         needs_auxiliary = self.training or return_aux
-        if self.module == "rel":
+        if self.module == "lsd":
             enhanced = list(tar)
             auxiliary = self.context.make_guide(difference) if needs_auxiliary else None
-        elif self.module == "guide":
-            enhanced, auxiliary = self.context(tar, difference, return_aux=needs_auxiliary)
-        elif self.module in ("difference", "manifold", "hra", "local"):
-            enhanced, auxiliary = self.context(tar, difference,
-                                               return_aux=return_aux and self.training)
-        elif self.module in ("hyperbolic", "matched"):
-            enhanced, auxiliary = self.context(tar, return_aux=return_aux and self.training)
-        elif self.module == "none" and self.guide_source == "diff":
-            enhanced, auxiliary = self.context(tar, difference)
         else:
-            enhanced, auxiliary = self.context(tar)
-        if tar_edges is not None:
-            auxiliary = dict(auxiliary or {})
-            merged = list(auxiliary.get("edge_logits") or ())
-            auxiliary["edge_logits"] = tuple(list(tar_edges) + merged)
+            enhanced, auxiliary = self.context(tar, difference,
+                                               return_aux=needs_auxiliary)
         stem = torch.cat((features_a[0], features_b[0]), 1)
-        detail = self.detail(stem) if self.detail is not None else None
         pyramid = self.decoder.forward_pyramid(enhanced)
-        # the raw stems are kept for the post-FineRefine Run12R write-back
-        return pyramid, auxiliary, detail, stem, features_a[0], features_b[0]
+        return pyramid, auxiliary, stem, features_a[0], features_b[0]
 
     @staticmethod
     def _resize(logits, size):
         return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
 
-    def _primary(self, coarse, stem, detail):
-        """64x64 logit -> 128x128 fine refinement -> 256x256, plus detail residual."""
-        refined = self.fine(self._resize(coarse, stem.shape[-2:]), stem)
-        return refined if detail is None else refined + detail
+    def _primary(self, coarse, semantic, stem, stem_a, stem_b):
+        """64x64 logit -> 128x128 FineRefine (plus optional HRA-LSD) -> logits.
+
+        ``semantic`` is the DCR's finest fused map (64 channels at 64x64); it is
+        the only semantic condition the local decomposition may read.
+        """
+        base = self._resize(coarse, stem.shape[-2:])
+        hidden = self.fine.features(base, stem)
+        if self.module == "lsd":
+            hidden = self.context.refine(stem_a, stem_b, semantic, hidden)
+        return base + self.fine.head(hidden)
 
     def forward(self, a, b, return_aux=False):
-        """Return four probabilities, or raw logits and change-guide supervision."""
-        pyramid, auxiliary, detail, stem, stem_a, stem_b = self._decode(a, b, return_aux=return_aux)
-        refined = self._primary(self.head(pyramid[0]), stem, detail)
-        if self.module == "rel":
-            # 128x128 main logits -> local relational correction -> 256x256
-            refined = self.context.refine(stem_a, stem_b, refined)
-        primary = self._resize(refined, a.shape[-2:])
-        if detail is not None and return_aux:
-            auxiliary["detail_logits"] = refined
-            auxiliary["detail_target"] = self.detail_target
-        logits = (primary, *(self._resize(self.head(feature), a.shape[-2:]) for feature in pyramid[1:]))
+        """Return four probabilities, or raw logits and the guide supervision."""
+        pyramid, auxiliary, stem, stem_a, stem_b = self._decode(a, b, return_aux=return_aux)
+        primary = self._resize(self._primary(self.head(pyramid[0]), pyramid[0], stem,
+                                             stem_a, stem_b), a.shape[-2:])
+        logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
+                             for feature in pyramid[1:]))
         return (logits, auxiliary) if return_aux else tuple(x.sigmoid() for x in logits)
 
     def predict(self, a, b):
         """Return the final change probability without auxiliary prediction heads."""
-        pyramid, _, detail, stem, stem_a, stem_b = self._decode(a, b)
-        refined = self._primary(self.head(pyramid[0]), stem, detail)
-        if self.module == "rel":
-            refined = self.context.refine(stem_a, stem_b, refined)
+        pyramid, _, stem, stem_a, stem_b = self._decode(a, b)
+        refined = self._primary(self.head(pyramid[0]), pyramid[0], stem, stem_a, stem_b)
         return self._resize(refined, a.shape[-2:]).sigmoid()
 
     def switch_to_deploy(self):
         self.tar.switch_to_deploy()
         self.decoder.switch_to_deploy()
         self.fine.switch_to_deploy()
-        # the edge heads are training-only supervision taps; they never take part
-        # in the forward pass of the deployed model, so drop them from the budget
-        self.tar.edge_head = None
-        if hasattr(self.context, "edge_head"):
-            self.context.edge_head = None
+        # the guide is training-only; keep the parameters for auxiliary evaluation
         return self
 
     def diagnostics(self):
-        return dict(self.context.last_diag)
+        return self.context.diagnostics()
