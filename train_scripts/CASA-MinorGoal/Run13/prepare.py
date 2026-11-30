@@ -54,6 +54,24 @@ def build_runtime():
     return files
 
 
+def unit_tests():
+    """Run the HRA-LSD unit tests (pytest; fall back to the module runner)."""
+    path = RUNTIME_MODELS / "test_hra_lsd.py"
+    if not path.is_file():
+        path = SOURCE_MODELS / "test_hra_lsd.py"
+    command = [sys.executable, "-m", "pytest", str(path), "-q"]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0 and "No module named pytest" in (result.stderr or ""):
+        print("[UNITTEST] pytest unavailable; running models/test_hra_lsd.py directly")
+        result = subprocess.run([sys.executable, str(path)], capture_output=True, text=True)
+    tail = (result.stdout or "").strip().splitlines()[-3:]
+    print("[UNITTEST] " + " | ".join(tail))
+    if result.returncode != 0:
+        print((result.stdout or "")[-4000:])
+        print((result.stderr or "")[-4000:], file=sys.stderr)
+        raise SystemExit("[UNITTEST] models/test_hra_lsd.py failed")
+
+
 def smoke(arm):
     spec = C.ARMS[arm]
     torch.manual_seed(C.seed_for(arm))
@@ -135,6 +153,7 @@ def main():
     C.ROOT.mkdir(parents=True, exist_ok=True)
     if not args.skip_runtime:
         build_runtime()
+    unit_tests()
     subprocess.run([sys.executable, str(C.SCRIPTS / "validate.py")], check=True)
     results = [smoke(arm) for arm in C.ARM_ORDER]
     folds = fold_on_device(args.fold_device)

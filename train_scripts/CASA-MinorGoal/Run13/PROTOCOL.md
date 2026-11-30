@@ -111,16 +111,22 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
 - H_FULL 过几何门且过功能门后，才做 `H_POOL_E_LOG` / `E_POOL_H_LOG` 混合轴消融。
 - 小目标/边界：固定 0.5，按 8 连通组件面积档（1–16/17–64/65–256/>256）报组件检出
   （覆盖 ≥50%）、像素召回、边界 BF1@1–2px、内部 F1、背景 FP；F1 升但小目标召回降不接受。
+  `train_CASA.py` 在 evaluate 中直接累计 `ComponentRecall`（8 连通、run-length + union-find，
+  组件面积与预测覆盖），写入 `result.json` 的 `spatial_diagnostics.components`（overall + by_area）、
+  每图 `per_image_cm.npz` 的 `component_total/component_detected`，并在 TEST 区块打印
+  `[SMALL-OBJECT]`。训练日志的 `[MODULE-DIAG]` 记录 HRA 的 evidence/update/gamma/gate RMS。
 
 ## 6. 预检（启动队列前）
 
-1. `python models/test_hra_lsd.py`：FP64 显式 lift/内积/Log/PT 参考、单位流形、切向、等距、
+1. `python -m pytest models/test_hra_lsd.py -q`（无 pytest 时 `python models/test_hra_lsd.py` 的
+   `__main__` 运行器等价）：FP64 显式 lift/内积/Log/PT 参考、单位流形、切向、等距、
    `L+H` 重构、A/B 反号、同日零、均匀邻域 H≈0、孤立变化 H≠0、replicate 边界、E_LOW 关系列零、
-   γ=0 恒等、梯度进入分支、折叠一致。
+   γ=0 恒等、梯度进入分支、折叠一致。`prepare.py` 会先执行该单测，失败即中止预检。
 2. `python train_scripts/CASA-MinorGoal/Run13/validate.py`：16 项矩阵、CLI、四臂参数、
    γ=0 四臂与 CTRL 逐位相同、开 γ+FineRefine out 后非 no-op、折叠 ≤2e-4 且二值差 0、
    几何参数逐位匹配、E/H 证据不同、predict 跳过 guide、真实 BCE 梯度。
-3. `prepare.py --fold-device cuda`：smoke + 折叠 + readiness；`assert binary_diff == 0`。
+3. `prepare.py --fold-device cuda`：单测 → validate → smoke → 折叠 → readiness；
+   `assert binary_diff == 0`（逐像素比较，不比较变化像素总数）。
 4. 真机短跑（可选，仅健康检查，不用于选模、不续训）。
 
 ## 7. 产物与命令
@@ -136,5 +142,9 @@ cd <runtime>/train_scripts/CASA-MinorGoal/Run13 && source environment.sh
 python prepare.py --fold-device cuda
 MINOR_GPUS=0 python pipeline.py            # 或 launch_remote.py 后台
 ```
+
+效率：`benchmark.py` 在部署形态（`eval().predict()`、256²、batch1、FP32）上记录 GPU 型号、
+p50/p95/mean 延迟、峰值 allocated/reserved 显存与 `torch.profiler(with_flops)` 的 GFLOPs；
+FLOPs 只统计 conv/matmul 类 aten 算子，逐元素与双曲闭式通常不计入，报告需注明口径。
 
 裁决用 `compare.py`（val 配对、TEST 仅描述），汇总后用 `collect_results.py`。

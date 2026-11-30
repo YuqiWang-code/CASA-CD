@@ -123,10 +123,13 @@ def check_models():
             deployed = folded(a, b)
         delta = max(float((x - y).abs().max()) for x, y in zip(values, deployed))
         assert delta <= 2e-4, (arm, delta)
-        binary = sum(int((x > 0.5).sum()) for x in values) - sum(int((y > 0.5).sum()) for y in deployed)
-        assert binary == 0, (arm, binary)
+        # compare the binary maps pixel by pixel: summing the changed-pixel
+        # counts would silently cancel two opposite flips.
+        mismatches = [int(((x > 0.5) != (y > 0.5)).sum())
+                      for x, y in zip(values, deployed)]
+        assert mismatches[0] == 0, (arm, "finest-level binary mismatch", mismatches)
         print(f"[VALIDATE] {arm} trainable={count(model)} deploy={count(folded)} "
-              f"fold_maxdiff={delta:.3e}")
+              f"fold_maxdiff={delta:.3e} binary_mismatch={mismatches}")
         del model, folded
 
 

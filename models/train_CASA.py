@@ -146,6 +146,112 @@ class SpatialMetrics:
         return result
 
 
+def _row_runs(row):
+    """Half-open [start, end) runs of True pixels in one row."""
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))))
+    return edges[0::2], edges[1::2]
+
+
+def component_stats(prediction, target, coverage=0.5):
+    """GT 8-connected components and their predicted coverage.
+
+    Components are built from row runs with a union-find over adjacent rows, so
+    no full ``(HW)^2`` neighbour matrix is needed.  A component counts as
+    detected when the predicted mask covers at least ``coverage`` of its pixels.
+    """
+    prediction = np.asarray(prediction, dtype=bool)
+    target = np.asarray(target, dtype=bool)
+    starts, ends, rows = [], [], []
+    for y in range(target.shape[0]):
+        start, end = _row_runs(target[y])
+        starts.extend(start.tolist())
+        ends.extend(end.tolist())
+        rows.extend([y] * len(start))
+    count = len(starts)
+    parent = list(range(count))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    # runs are stored row-major; connect runs touching in the next row
+    offsets = np.searchsorted(np.asarray(rows), np.arange(target.shape[0] + 1))
+    for y in range(target.shape[0] - 1):
+        left, right = offsets[y], offsets[y + 1]
+        below_left, below_right = offsets[y + 1], offsets[y + 2]
+        i = left
+        for j in range(below_left, below_right):
+            while i < right and ends[i] < starts[j]:
+                i += 1
+            k = i
+            while k < right and starts[k] <= ends[j]:
+                ra, rb = find(k), find(j)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+                k += 1
+            i = k
+    areas, seen = {}, {}
+    for index in range(count):
+        root = find(index)
+        areas[root] = areas.get(root, 0) + int(ends[index] - starts[index])
+        hits = prediction[rows[index], starts[index]:ends[index]]
+        seen[root] = seen.get(root, 0) + int(hits.sum())
+    return [(area, seen.get(root, 0) / area) for root, area in areas.items()]
+
+
+class ComponentRecall:
+    """Small-object recall over GT components, stratified by 256x256 area."""
+
+    strata = ((1, 16), (17, 64), (65, 256), (257, None))
+    labels = ("1-16", "17-64", "65-256", "257+")
+
+    def __init__(self, coverage=0.5):
+        self.coverage = coverage
+        self.total = np.zeros(len(self.labels), dtype=np.int64)
+        self.detected = np.zeros(len(self.labels), dtype=np.int64)
+        self.images = 0
+
+    @torch.no_grad()
+    def update(self, prediction, target):
+        """Accumulate the dataset counters and return per-image (total, detected)."""
+        predicted = prediction.detach().cpu().numpy().astype(bool)
+        truth = target.detach().cpu().numpy().astype(bool)
+        per_image = []
+        for batch in range(predicted.shape[0]):
+            self.images += 1
+            total = detected = 0
+            for area, fraction in component_stats(predicted[batch, 0], truth[batch, 0],
+                                                  self.coverage):
+                total += 1
+                for index, (low, high) in enumerate(self.strata):
+                    if area >= low and (high is None or area <= high):
+                        self.total[index] += 1
+                        if fraction >= self.coverage:
+                            self.detected[index] += 1
+                            detected += 1
+                        break
+            per_image.append((total, detected))
+        return per_image
+
+    def scores(self):
+        def recall(total, detected):
+            return float(detected) / float(total) if total else None
+
+        by_area = {label: dict(components=int(total), detected=int(detected),
+                               recall=recall(total, detected))
+                   for label, total, detected in zip(self.labels, self.total, self.detected)}
+        total, detected = int(self.total.sum()), int(self.detected.sum())
+        return dict(definition=dict(connectivity="8-connected GT components",
+                                    coverage="predicted pixels / component area",
+                                    detected_at=self.coverage,
+                                    strata="pixels at 256x256", threshold=0.5),
+                    images=self.images, overall=dict(components=total, detected=detected,
+                                                     recall=recall(total, detected)),
+                    by_area=by_area)
+
+
 def make_loader(root, split, batch_size=32, workers=1):
     operations = [transforms.Scale(256, 256)]
     if split == "train":
@@ -166,6 +272,7 @@ def evaluate(model, loader, device, return_diagnostics=False, operating_point=No
     meter = ConfuseMatrixMeter(n_class=2)
     losses = []
     spatial = SpatialMetrics(device) if return_diagnostics else None
+    components = ComponentRecall() if return_diagnostics else None
     for image, target in loader:
         image, target = image.to(device).float(), target.to(device).float()
         outputs, _ = model(image[:, :3], image[:, 3:], return_aux=True)
@@ -174,20 +281,29 @@ def evaluate(model, loader, device, return_diagnostics=False, operating_point=No
         losses.append(float(loss_function(outputs, target)))
         prediction = outputs[0] > 0
         meter.update_cm(pr=prediction.long().cpu().numpy(), gt=target.cpu().numpy())
+        per_image_components = (components.update(prediction, target)
+                                if components is not None else None)
         if per_image is not None:
             predicted = prediction.cpu().numpy()
             truth = target.cpu().numpy()
             for offset in range(predicted.shape[0]):
                 hit = predicted[offset, 0] > 0
                 real = truth[offset, 0] > 0
-                per_image.append((len(per_image), int((hit & real).sum()),
-                                  int((hit & ~real).sum()), int((~hit & real).sum())))
+                row = (len(per_image), int((hit & real).sum()),
+                       int((hit & ~real).sum()), int((~hit & real).sum()))
+                if per_image_components is not None:
+                    row += per_image_components[offset]
+                per_image.append(row)
         if operating_point is not None:
             operating_point.update(outputs[0].sigmoid().cpu().numpy(), target.cpu().numpy())
         if spatial is not None:
             spatial.update(outputs[0] > 0, target)
     result = (sum(losses) / len(losses), meter.get_scores())
-    return (*result, spatial.scores()) if spatial is not None else result
+    if spatial is None:
+        return result
+    diagnostics = spatial.scores()
+    diagnostics["components"] = components.scores()
+    return (*result, diagnostics)
 
 
 @torch.no_grad()
@@ -612,13 +728,17 @@ def main():
         table = np.asarray(per_image_rows, dtype=np.int64)
         list_path = Path(args.dataset_root) / "list" / "test.txt"
         list_lines = list_path.read_text(encoding="utf-8").splitlines() if list_path.is_file() else []
-        np.savez(args.output_dir / "per_image_cm.npz", index=table[:, 0],
-                 tp=table[:, 1], fp=table[:, 2], fn=table[:, 3],
-                 dataset=str(Path(args.dataset_root).name), split="test",
-                 batch_size=args.batch_size, threshold=.5, images=len(table),
-                 list_entries=len(list_lines), list_path=str(list_path),
-                 list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
-                 protocol=PROTOCOL, seed=args.seed, selection_split=args.selection_split)
+        arrays = dict(index=table[:, 0], tp=table[:, 1], fp=table[:, 2], fn=table[:, 3],
+                      dataset=str(Path(args.dataset_root).name), split="test",
+                      batch_size=args.batch_size, threshold=.5, images=len(table),
+                      list_entries=len(list_lines), list_path=str(list_path),
+                      list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
+                      protocol=PROTOCOL, seed=args.seed,
+                      selection_split=args.selection_split)
+        if table.shape[1] >= 6:
+            arrays["component_total"] = table[:, 4]
+            arrays["component_detected"] = table[:, 5]
+        np.savez(args.output_dir / "per_image_cm.npz", **arrays)
         print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
               f"(list {len(list_lines)} entries)", flush=True)
     (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
@@ -645,6 +765,8 @@ def main():
     print(f"Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | Kappa={score['Kappa']:.6f}", flush=True)
     print(f"[BEST-EPOCH] {best_epoch}", flush=True)
     print(f"[DEPLOY-CHECK] maxdiff={difference:.3e} binary_disagreement={disagreement}", flush=True)
+    if "components" in spatial:
+        print(f"[SMALL-OBJECT] {json.dumps(spatial['components'])}", flush=True)
     print(f"[TIME-SCOPE] {result['elapsed_scope']}", flush=True)
     print(f"[TIME] {time.time()-started:.1f}s [PEAK-MEMORY] {torch.cuda.max_memory_allocated()/1024**2:.0f} MiB", flush=True)
     print("=== END TEST RESULTS ===", flush=True)

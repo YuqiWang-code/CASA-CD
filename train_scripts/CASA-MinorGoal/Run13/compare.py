@@ -8,9 +8,11 @@ Gates (both seeds must move in the same direction):
 
 * ``E_LOW - CTRL``  >= 0.59 pp   does the regional low-pass change help at all?
 * ``E_FULL - E_LOW`` >= 0.36 pp  single axis: the local-detail block
-* ``H_FULL - E_FULL`` >= 0.36 pp single axis: Lorentz centroid / Log / transport
-* ``candidate - CTRL`` >= 0.59 pp on the primary library and >= -0.36 pp on the
-  other library (``FINAL_GATE``).
+* ``H_FULL - E_FULL`` >= 0.36 pp single axis: Lorentz centroid / Log / transport,
+  both seeds positive on the primary library and the other library no worse than
+  -0.36 pp (``GEOMETRY_GATE``);
+* ``candidate - CTRL`` >= 0.59 pp (both seeds positive) on the primary library
+  and >= -0.36 pp on the other library (``FINAL_GATE``).
 
 Each delta is paired by ``(dataset, seed)``.  A missing seed is
 ``pending_or_unpaired`` and no verdict is invented.
@@ -165,30 +167,64 @@ def main():
                                         mean=delta["mean"], same_positive=delta["same_positive"],
                                         verdict=note))
         lines.append("")
+    # geometry axis: H_FULL vs E_FULL on both libraries.  The primary library
+    # needs both seeds positive; the other library must stay above the floor.
+    geom = C.GEOMETRY_GATE
+    geom_delta = {dataset: paired_delta(rows, geom["candidate"], dataset, geom["versus"])
+                  for dataset in C.DATASETS}
+    lines += ["## Geometry gate (H_FULL vs E_FULL)", "",
+              "| dataset | per-seed delta (pp) | mean delta (pp) |", "|---|---|---|"]
+    for dataset in C.DATASETS:
+        delta = geom_delta[dataset]
+        cells = ", ".join(f"{seed}:{value:+.3f}" for seed, value in delta["deltas"].items()) or "-"
+        mean_text = f"{delta['mean']:+.4f}" if delta["mean"] is not None else "pending"
+        lines.append(f"| {dataset} | {cells} | {mean_text} |")
+    primary = geom_delta[geom["primary"]]
+    other = geom_delta[geom["other"]]
+    floor = geom["other_dataset_floor"]
+    if primary["status"] != "paired" or other["status"] != "paired":
+        geometry_note = "pending_or_unpaired"
+    elif other["mean"] < floor:
+        geometry_note = (f"fail: {geom['other']} delta {other['mean']:+.2f} < {floor:+.2f}")
+    elif primary["mean"] >= geom["minimum"] and primary["same_positive"]:
+        geometry_note = (f"pass (mean {primary['mean']:+.2f} >= {geom['minimum']:.2f} "
+                         f"on {geom['primary']}, both seeds positive; "
+                         f"{geom['other']} {other['mean']:+.2f})")
+    elif abs(primary["mean"]) <= geom["noise"]:
+        geometry_note = f"inside noise (mean {primary['mean']:+.2f})"
+    else:
+        geometry_note = (f"directional only (mean {primary['mean']:+.2f}, "
+                         f"both seeds positive: {primary['same_positive']})")
+    lines += ["", f"**Verdict:** {geometry_note}", ""]
+    payload["geometry_gate"] = dict(percent=geometry_note,
+                                    primary=geom["primary"], other=geom["other"],
+                                    primary_delta=primary, other_delta=other)
+
     # final module-level gate: every candidate against CTRL, plus cross-library floor
     lines += ["## Final gate (candidate vs CTRL)", "",
-              "| arm | SYSU mean | LEVIR mean | verdict |", "|---|---|---|---|"]
+              "| arm | SYSU mean | SYSU both seeds positive | LEVIR mean | verdict |",
+              "|---|---|---|---|---|"]
     final = {}
     for base in C.BASE_ORDER[1:]:
-        means = {}
-        for dataset in C.DATASETS:
-            delta = paired_delta(rows, base, dataset, "CTRL")
-            means[dataset] = delta["mean"]
-        primary = means[C.DATASETS[0]]
-        other = means[C.DATASETS[1]]
-        floor = C.FINAL_GATE["other_dataset_floor"]
+        deltas = {dataset: paired_delta(rows, base, dataset, "CTRL") for dataset in C.DATASETS}
+        means = {dataset: deltas[dataset]["mean"] for dataset in C.DATASETS}
+        primary, other = means[C.DATASETS[0]], means[C.DATASETS[1]]
+        same_positive = deltas[C.DATASETS[0]]["same_positive"]
         if primary is None or other is None:
             note = "pending_or_unpaired"
-        elif primary >= C.FINAL_GATE["minimum"] and other >= floor:
-            note = f"pass (SYSU {primary:+.2f} >= 0.59, LEVIR {other:+.2f} >= {floor:+.2f})"
+        elif primary >= C.FINAL_GATE["minimum"] and same_positive and other >= floor:
+            note = (f"pass (SYSU {primary:+.2f} >= 0.59, both seeds positive; "
+                    f"LEVIR {other:+.2f} >= {floor:+.2f})")
         elif abs(primary) <= C.FINAL_GATE["noise"]:
             note = f"inside noise (SYSU {primary:+.2f})"
+        elif primary >= C.FINAL_GATE["minimum"] and not same_positive:
+            note = f"directional only (SYSU {primary:+.2f}, seeds not both positive)"
         else:
             note = f"fail (SYSU {primary:+.2f}, LEVIR {other:+.2f})"
-        final[base] = dict(sums=means, verdict=note)
+        final[base] = dict(sums=means, same_positive=same_positive, verdict=note)
         left = f"{means[C.DATASETS[0]]:+.4f}" if means[C.DATASETS[0]] is not None else "pending"
         right = f"{means[C.DATASETS[1]]:+.4f}" if means[C.DATASETS[1]] is not None else "pending"
-        lines.append(f"| {base} | {left} | {right} | {note} |")
+        lines.append(f"| {base} | {left} | {same_positive} | {right} | {note} |")
     payload["final_gate"] = final
     print("\n".join(lines))
     Path(args.markdown).write_text("\n".join(lines) + "\n", encoding="utf-8")

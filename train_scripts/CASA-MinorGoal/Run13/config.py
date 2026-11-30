@@ -108,6 +108,11 @@ GATES = {
 # Every candidate also has to clear the module-level gate against CTRL, and no
 # arm may lose more than 0.36 pp on the other dataset.
 FINAL_GATE = dict(versus="CTRL", minimum=0.59, other_dataset_floor=-0.36, noise=0.39)
+# The geometry axis is judged on the primary library (both seeds positive) and
+# the other library must not drop by more than one noise unit.
+GEOMETRY_GATE = dict(candidate="H_FULL", versus="E_FULL", minimum=0.36,
+                     primary=DATASETS[0], other=DATASETS[1],
+                     other_dataset_floor=-0.36, noise=0.39)
 PRIMARY_CONTRAST = ("H_FULL", "E_FULL")
 
 

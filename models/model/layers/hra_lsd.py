@@ -59,6 +59,9 @@ class DiffGuideContext(nn.Module):
     def make_guide(self, difference):
         return dict(guide_logits=self.guide(difference))
 
+    def diagnostics(self):
+        return {}
+
     def forward(self, tar, difference=None, return_aux=False):
         auxiliary = self.make_guide(difference) if return_aux else None
         return list(tar), auxiliary
@@ -174,7 +177,10 @@ class HRALSDContext(nn.Module):
         return self.residual(stem_a, stem_b, d1, fine_hidden)
 
     def diagnostics(self):
-        return dict(self.residual.last_diag) if self.residual.collect_diag else {}
+        # Always report the last saved measurement: the training loop turns the
+        # collector on for the evaluation pass and off again before printing, so
+        # gating on ``collect_diag`` here would drop every diagnostic.
+        return dict(self.residual.last_diag)
 
     def axis_report(self):
         return dict(geometry=self.residual.geometry,

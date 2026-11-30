@@ -285,3 +285,20 @@ def test_guide_context_is_a_pure_identity():
     _, auxiliary = context(tar, difference, return_aux=False)
     assert auxiliary is None
     assert isinstance(HRALSDContext(), HRALSDContext)
+
+
+if __name__ == "__main__":
+    # ``python models/test_hra_lsd.py`` (pytest also collects the same test_*
+    # functions); the runner keeps the precheck usable without pytest.
+    failures = 0
+    for _name in sorted(name for name in dir() if name.startswith("test_")):
+        try:
+            globals()[_name]()
+        except Exception as _error:  # noqa: BLE001 - reported, then the run fails
+            failures += 1
+            print(f"[FAIL] {_name}: {_error!r}")
+        else:
+            print(f"[PASS] {_name}")
+    if failures:
+        raise SystemExit(f"{failures} test(s) failed")
+    print("[PASS] all Run13 HRA-LSD tests")
