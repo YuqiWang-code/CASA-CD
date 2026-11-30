@@ -123,8 +123,10 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
 - **HRA 诊断覆盖整个 val**：`HRALocalDecomposition` 在 `set_diagnostics(True)` 后按 batch 累积
   `low/high/evidence/update/fine` 的平方和与 gate 统计，`finish` 时输出
   `low_rms/high_rms/evidence_rms/update_rms/fine_rms/update_to_fine_ratio/gate_mean/gate_min/
-  gate_change_mean/gate_background_mean`（变化/背景由 val 标签划分）。单批次 `last_diag` 仍在
-  训练日志里打印，但裁决与归档用全 val 数字。
+  gate_change_mean/gate_background_mean/gamma_rms/gamma_max`（变化/背景由 val 标签划分）。单批次
+  `last_diag` 仍在训练日志里打印，但裁决与归档用全 val 数字。
+- **CPU 传输只做一次**：`evaluate` 把 `outputs[0] > 0` 与标签各转换一次到 numpy，
+  混淆矩阵、`ComponentRecall`（numpy-only）和 per-image 表复用同一份数组，避免重复 H2D/D2H。
 
 ## 6. 预检（启动队列前）
 

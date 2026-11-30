@@ -175,12 +175,14 @@ def evaluate(model, loader, device, return_diagnostics=False, operating_point=No
             raise FloatingPointError("non-finite evaluation prediction")
         losses.append(float(loss_function(outputs, target)))
         prediction = outputs[0] > 0
-        meter.update_cm(pr=prediction.long().cpu().numpy(), gt=target.cpu().numpy())
-        per_image_components = (components.update(prediction[:, 0], target[:, 0])
+        # One host transfer shared by the confusion matrix, component recall and
+        # the per-image table: ComponentRecall is numpy-only.
+        predicted = prediction.cpu().numpy()
+        truth = target.cpu().numpy()
+        meter.update_cm(pr=prediction.long().cpu().numpy(), gt=truth)
+        per_image_components = (components.update(predicted[:, 0], truth[:, 0] > 0)
                                 if components is not None else None)
         if per_image is not None:
-            predicted = prediction.cpu().numpy()
-            truth = target.cpu().numpy()
             for offset in range(predicted.shape[0]):
                 hit = predicted[offset, 0] > 0
                 real = truth[offset, 0] > 0

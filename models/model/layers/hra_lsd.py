@@ -106,6 +106,7 @@ class HRALocalDecomposition(nn.Module):
         self.gamma = nn.Parameter(torch.zeros(64))
         self.collect_diag = False
         self.last_diag = {}
+        self.accumulator = None
 
     def embed(self, feature):
         feature = channel_norm(self.norm, feature).contiguous()
@@ -177,6 +178,8 @@ class HRALocalDecomposition(nn.Module):
             gate_min=acc["gate_min"] if acc["gate_n"] else None,
             gate_change_mean=(acc["change_gate_sum"] / acc["change_n"]) if acc["change_n"] else None,
             gate_background_mean=(acc["background_gate_sum"] / acc["background_n"]) if acc["background_n"] else None,
+            gamma_rms=float(self.gamma.detach().square().mean().sqrt()),
+            gamma_max=float(self.gamma.detach().abs().max()),
         )
         self.last_diag = summary
         return summary

@@ -352,6 +352,8 @@ def test_hra_diagnostics_accumulate_over_validation():
     assert 0.25 <= summary["gate_mean"] <= 1.0
     assert 0.25 <= summary["gate_change_mean"] <= 1.0
     assert 0.25 <= summary["gate_background_mean"] <= 1.0
+    assert "gamma_rms" in summary and summary["gamma_rms"] >= 0
+    assert "gamma_max" in summary and summary["gamma_max"] >= 0
     assert model.accumulator is None
 
 
