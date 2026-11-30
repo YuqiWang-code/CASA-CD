@@ -12,7 +12,12 @@ Gates (both seeds must move in the same direction):
   both seeds positive on the primary library and the other library no worse than
   -0.36 pp (``GEOMETRY_GATE``);
 * ``candidate - CTRL`` >= 0.59 pp (both seeds positive) on the primary library
-  and >= -0.36 pp on the other library (``FINAL_GATE``).
+  and >= -0.36 pp on the other library (``FINAL_GATE``);
+* tiny-object protection on validation (``SMALL_OBJECT_GATE``): component and
+  pixel recall of the 1-16 px stratum may drop by at most 1.00 pp and the
+  background false-positive rate may rise by at most 0.05 pp against CTRL on
+  both libraries.  A candidate that clears the F1 gates but fails this one is
+  reported as blocked, never as a pass.
 
 Each delta is paired by ``(dataset, seed)``.  A missing seed is
 ``pending_or_unpaired`` and no verdict is invented.
@@ -46,7 +51,8 @@ def read_validation(directory):
     return dict(val_f1=round(float(payload["best_selection_f1"]) * 100, 4),
                 best_epoch=payload.get("best_epoch"),
                 protocol=payload.get("protocol"),
-                independent_test=payload.get("independent_test"))
+                independent_test=payload.get("independent_test"),
+                spatial=payload.get("validation_spatial_diagnostics"))
 
 
 def read_test(directory):
@@ -117,6 +123,69 @@ def verdict(delta, gate):
     if mean <= -gate["minimum"]:
         return f"worse (mean {mean:+.2f} <= -{gate['minimum']:.2f})"
     return f"directional only (mean {mean:+.2f}, seeds not both positive)"
+
+
+SMALL_METRICS = ("component_recall", "pixel_recall", "background_fp")
+
+
+def _small_object_values(rows, base, dataset, seed):
+    """Tiny-object metrics (pp) of the selected val epoch, or None if absent."""
+    item = rows[(base, dataset)][seed]["validation"]
+    if not item:
+        return None
+    spatial = item.get("spatial") or {}
+    components = spatial.get("components") or {}
+    stratum = (components.get("by_area") or {}).get(C.SMALL_OBJECT_GATE["stratum"])
+    background = components.get("background") or {}
+    if not stratum:
+        return None
+
+    def percent(value):
+        return None if value is None else round(float(value) * 100, 4)
+
+    return dict(component_recall=percent(stratum.get("component_recall")),
+                pixel_recall=percent(stratum.get("pixel_recall")),
+                background_fp=percent(background.get("fp_rate")))
+
+
+def small_object_delta(rows, base, dataset, versus="CTRL"):
+    """Paired candidate-minus-control deltas of the tiny-object metrics."""
+    deltas = {name: {} for name in SMALL_METRICS}
+    for seed in C.SEEDS:
+        left = _small_object_values(rows, base, dataset, seed)
+        right = _small_object_values(rows, versus, dataset, seed)
+        if (left is None or right is None
+                or any(left[name] is None or right[name] is None for name in SMALL_METRICS)):
+            return dict(deltas=deltas, mean={name: None for name in SMALL_METRICS},
+                        pending=list(C.SEEDS), status="pending_or_unpaired")
+        for name in SMALL_METRICS:
+            deltas[name][seed] = round(left[name] - right[name], 4)
+    mean = {name: round(sum(values.values()) / len(values), 4)
+            for name, values in deltas.items()}
+    return dict(deltas=deltas, mean=mean, pending=[], status="paired")
+
+
+def small_object_verdict(rows, base):
+    """The tiny-object gate has to hold on every library."""
+    gate = C.SMALL_OBJECT_GATE
+    per_dataset = {dataset: small_object_delta(rows, base, dataset)
+                   for dataset in C.DATASETS}
+    if any(item["status"] != "paired" for item in per_dataset.values()):
+        return per_dataset, "pending_or_unpaired"
+    failures = []
+    for dataset, item in per_dataset.items():
+        if item["mean"]["component_recall"] < gate["recall_floor"]:
+            failures.append(f"{dataset} component recall {item['mean']['component_recall']:+.2f} < "
+                            f"{gate['recall_floor']:+.2f}")
+        if item["mean"]["pixel_recall"] < gate["recall_floor"]:
+            failures.append(f"{dataset} pixel recall {item['mean']['pixel_recall']:+.2f} < "
+                            f"{gate['recall_floor']:+.2f}")
+        if item["mean"]["background_fp"] > gate["background_fp_ceiling"]:
+            failures.append(f"{dataset} background FP {item['mean']['background_fp']:+.2f} > "
+                            f"{gate['background_fp_ceiling']:+.2f}")
+    if failures:
+        return per_dataset, "fail: " + "; ".join(failures)
+    return per_dataset, "pass (both libraries stay within the tiny-object floor)"
 
 
 def columns(rows, base, dataset):
@@ -200,6 +269,34 @@ def main():
                                     primary=geom["primary"], other=geom["other"],
                                     primary_delta=primary, other_delta=other)
 
+    # small-object protection gate (val): an F1 gain that costs tiny-object recall
+    # must not pass, so it is checked before the module-level gate.
+    gate = C.SMALL_OBJECT_GATE
+    small_notes, small_payload = {}, {}
+    lines += ["## Small-object gate (val, candidate minus CTRL)",
+              "",
+              f"Stratum {gate['stratum']} px, coverage >= {gate['coverage']:.2f}; "
+              f"component/pixel recall floors {gate['recall_floor']:+.2f} pp, "
+              f"background FP ceiling {gate['background_fp_ceiling']:+.2f} pp; "
+              "both libraries must hold.",
+              "",
+              "| arm | dataset | comp recall (pp) | pixel recall (pp) | background FP (pp) | verdict |",
+              "|---|---|---|---|---|---|"]
+    for base in C.BASE_ORDER[1:]:
+        per_dataset, note = small_object_verdict(rows, base)
+        small_notes[base] = note
+        small_payload[base] = dict(per_dataset=per_dataset, verdict=note)
+        for dataset in C.DATASETS:
+            item = per_dataset[dataset]
+            cells = []
+            for name in SMALL_METRICS:
+                value = item["mean"][name]
+                cells.append("pending" if value is None else f"{value:+.3f}")
+            lines.append(f"| {base} | {dataset} | {cells[0]} | {cells[1]} | {cells[2]} | "
+                         f"{note if dataset == C.DATASETS[0] else ''} |")
+    lines.append("")
+    payload["small_object_gate"] = small_payload
+
     # final module-level gate: every candidate against CTRL, plus cross-library floor
     lines += ["## Final gate (candidate vs CTRL)", "",
               "| arm | SYSU mean | SYSU both seeds positive | LEVIR mean | verdict |",
@@ -210,18 +307,23 @@ def main():
         means = {dataset: deltas[dataset]["mean"] for dataset in C.DATASETS}
         primary, other = means[C.DATASETS[0]], means[C.DATASETS[1]]
         same_positive = deltas[C.DATASETS[0]]["same_positive"]
+        small_note = small_notes[base]
+        small_ok = small_note.startswith("pass")
         if primary is None or other is None:
             note = "pending_or_unpaired"
-        elif primary >= C.FINAL_GATE["minimum"] and same_positive and other >= floor:
+        elif primary >= C.FINAL_GATE["minimum"] and same_positive and other >= floor and small_ok:
             note = (f"pass (SYSU {primary:+.2f} >= 0.59, both seeds positive; "
-                    f"LEVIR {other:+.2f} >= {floor:+.2f})")
+                    f"LEVIR {other:+.2f} >= {floor:+.2f}; tiny objects hold)")
+        elif primary >= C.FINAL_GATE["minimum"] and same_positive and other >= floor:
+            note = f"F1 gate met but blocked by small-object gate ({small_note})"
         elif abs(primary) <= C.FINAL_GATE["noise"]:
             note = f"inside noise (SYSU {primary:+.2f})"
         elif primary >= C.FINAL_GATE["minimum"] and not same_positive:
             note = f"directional only (SYSU {primary:+.2f}, seeds not both positive)"
         else:
             note = f"fail (SYSU {primary:+.2f}, LEVIR {other:+.2f})"
-        final[base] = dict(sums=means, same_positive=same_positive, verdict=note)
+        final[base] = dict(sums=means, same_positive=same_positive,
+                           small_object=small_note, verdict=note)
         left = f"{means[C.DATASETS[0]]:+.4f}" if means[C.DATASETS[0]] is not None else "pending"
         right = f"{means[C.DATASETS[1]]:+.4f}" if means[C.DATASETS[1]] is not None else "pending"
         lines.append(f"| {base} | {left} | {same_positive} | {right} | {note} |")

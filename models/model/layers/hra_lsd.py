@@ -62,6 +62,12 @@ class DiffGuideContext(nn.Module):
     def diagnostics(self):
         return {}
 
+    def begin_diagnostics(self):
+        return None
+
+    def finish_diagnostics(self):
+        return {}
+
     def forward(self, tar, difference=None, return_aux=False):
         auxiliary = self.make_guide(difference) if return_aux else None
         return list(tar), auxiliary
@@ -105,8 +111,8 @@ class HRALocalDecomposition(nn.Module):
         feature = channel_norm(self.norm, feature).contiguous()
         return self.project(feature) / math.sqrt(self.d)
 
-    def evidence(self, stem_a, stem_b):
-        """Per-position 2d-channel evidence: |regional change| and |local detail|."""
+    def decompose(self, stem_a, stem_b):
+        """Signed regional and detail change in the common origin tangent chart."""
         if stem_a.shape != stem_b.shape:
             raise ValueError("the two dates must have the same stem shape")
         a, b = self.embed(stem_a), self.embed(stem_b)
@@ -114,12 +120,72 @@ class HRALocalDecomposition(nn.Module):
             low, high = spatial_change_split(a.float(), b.float(), self.geometry)
         if not self.detail:
             high = torch.zeros_like(high)
+        return low, high
+
+    def evidence(self, stem_a, stem_b):
+        """Per-position 2d-channel evidence: |regional change| and |local detail|."""
+        low, high = self.decompose(stem_a, stem_b)
         return torch.cat((low.abs(), high.abs()), 1).to(self.mix.weight.dtype)
 
-    def forward(self, stem_a, stem_b, d1, fine_hidden):
+    def begin_accumulation(self):
+        """Start summing validation-set diagnostics (call before ``evaluate``)."""
+        self.accumulator = dict(batches=0, low_ss=0.0, low_n=0, high_ss=0.0, high_n=0,
+                                evidence_ss=0.0, evidence_n=0, update_ss=0.0, update_n=0,
+                                fine_ss=0.0, fine_n=0, gate_sum=0.0, gate_n=0,
+                                gate_min=float("inf"), change_gate_sum=0.0, change_n=0,
+                                background_gate_sum=0.0, background_n=0)
+
+    @staticmethod
+    def _rms(sum_squares, count):
+        return math.sqrt(sum_squares / count) if count else None
+
+    def _accumulate(self, evidence, low, high, update, fine_hidden, gate, mask):
+        acc = self.accumulator
+        acc["batches"] += 1
+        acc["low_ss"] += float(low.detach().square().sum()); acc["low_n"] += low.numel()
+        acc["high_ss"] += float(high.detach().square().sum()); acc["high_n"] += high.numel()
+        acc["evidence_ss"] += float(evidence.detach().square().sum()); acc["evidence_n"] += evidence.numel()
+        acc["update_ss"] += float(update.detach().square().sum()); acc["update_n"] += update.numel()
+        acc["fine_ss"] += float(fine_hidden.detach().square().sum()); acc["fine_n"] += fine_hidden.numel()
+        gate = gate.detach().float()
+        acc["gate_sum"] += float(gate.sum()); acc["gate_n"] += gate.numel()
+        acc["gate_min"] = min(acc["gate_min"], float(gate.min()))
+        if mask is None:
+            return
+        small = F.interpolate(mask.float(), size=gate.shape[-2:], mode="bilinear",
+                              align_corners=False) > 0.5
+        changed = small.expand_as(gate)
+        acc["change_gate_sum"] += float(gate[changed].sum()); acc["change_n"] += int(changed.sum())
+        background = ~changed
+        acc["background_gate_sum"] += float(gate[background].sum()); acc["background_n"] += int(background.sum())
+
+    def finish_accumulation(self):
+        """Stop accumulating and return the whole-validation-set diagnostics."""
+        acc, self.accumulator = self.accumulator, None
+        if not acc or not acc["batches"]:
+            return {}
+        low_rms = self._rms(acc["low_ss"], acc["low_n"])
+        fine_rms = self._rms(acc["fine_ss"], acc["fine_n"])
+        update_rms = self._rms(acc["update_ss"], acc["update_n"])
+        summary = dict(
+            validation_batches=acc["batches"], geometry=self.geometry, detail=bool(self.detail),
+            low_rms=low_rms, high_rms=self._rms(acc["high_ss"], acc["high_n"]),
+            evidence_rms=self._rms(acc["evidence_ss"], acc["evidence_n"]),
+            update_rms=update_rms, fine_rms=fine_rms,
+            update_to_fine_ratio=(update_rms / fine_rms) if (update_rms is not None and fine_rms) else None,
+            gate_mean=(acc["gate_sum"] / acc["gate_n"]) if acc["gate_n"] else None,
+            gate_min=acc["gate_min"] if acc["gate_n"] else None,
+            gate_change_mean=(acc["change_gate_sum"] / acc["change_n"]) if acc["change_n"] else None,
+            gate_background_mean=(acc["background_gate_sum"] / acc["background_n"]) if acc["background_n"] else None,
+        )
+        self.last_diag = summary
+        return summary
+
+    def forward(self, stem_a, stem_b, d1, fine_hidden, mask=None):
         if stem_a.shape[-2:] != fine_hidden.shape[-2:]:
             raise ValueError("the stem and the FineRefine hidden map must share H/W")
-        evidence = self.evidence(stem_a, stem_b)
+        low, high = self.decompose(stem_a, stem_b)
+        evidence = torch.cat((low.abs(), high.abs()), 1).to(self.mix.weight.dtype)
         hidden = F.silu(self.mix(evidence))
         hidden = hidden + F.silu(self.local(hidden))
         semantic = F.interpolate(self.semantic(d1.float()), size=hidden.shape[-2:],
@@ -131,12 +197,17 @@ class HRALocalDecomposition(nn.Module):
             with torch.no_grad():
                 self.last_diag = dict(
                     geometry=self.geometry, detail=bool(self.detail),
+                    low_rms=float(low.square().mean().sqrt()),
+                    high_rms=float(high.square().mean().sqrt()),
                     evidence_rms=float(evidence.square().mean().sqrt()),
                     delta_rms=float(delta.square().mean().sqrt()),
                     update_rms=float(update.square().mean().sqrt()),
+                    fine_rms=float(fine_hidden.square().mean().sqrt()),
                     gamma_rms=float(self.gamma.square().mean().sqrt()),
                     gate_mean=float(gate.mean()), gate_min=float(gate.min()),
                 )
+                if self.accumulator is not None:
+                    self._accumulate(evidence, low, high, update, fine_hidden, gate, mask)
         return fine_hidden + update.to(fine_hidden.dtype)
 
 
@@ -173,8 +244,14 @@ class HRALSDContext(nn.Module):
     def make_guide(self, difference):
         return dict(guide_logits=self.guide(difference))
 
-    def refine(self, stem_a, stem_b, d1, fine_hidden):
-        return self.residual(stem_a, stem_b, d1, fine_hidden)
+    def refine(self, stem_a, stem_b, d1, fine_hidden, mask=None):
+        return self.residual(stem_a, stem_b, d1, fine_hidden, mask=mask)
+
+    def begin_diagnostics(self):
+        self.residual.begin_accumulation()
+
+    def finish_diagnostics(self):
+        return self.residual.finish_accumulation()
 
     def diagnostics(self):
         # Always report the last saved measurement: the training loop turns the

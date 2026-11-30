@@ -287,6 +287,74 @@ def test_guide_context_is_a_pure_identity():
     assert isinstance(HRALSDContext(), HRALSDContext)
 
 
+def test_component_labels_match_scipy():
+    """The row-run union-find must reproduce scipy's 8-connected component areas."""
+    try:
+        import numpy as np
+        from scipy import ndimage
+    except ImportError:
+        print("[SKIP] scipy is not installed")
+        return
+    import numpy as np
+    from model.metric_tool import component_stats
+
+    rng = np.random.default_rng(0)
+    for _ in range(100):
+        shape = (int(rng.integers(1, 18)), int(rng.integers(1, 18)))
+        mask = rng.random(shape) < float(rng.uniform(0.05, 0.5))
+        labeled, _ = ndimage.label(mask, structure=np.ones((3, 3)))
+        expected = sorted(np.bincount(labeled.ravel())[1:].tolist())
+        actual = sorted(area for area, _ in component_stats(mask, mask))
+        assert actual == expected, (shape, expected, actual)
+
+
+def test_component_recall_reads_area_strata_and_background():
+    """Tiny objects count by 8-connected area; uncovered ones are not detected."""
+    import numpy as np
+    from model.metric_tool import ComponentRecall
+
+    truth = np.zeros((8, 8), dtype=bool)
+    truth[1, 1] = True                      # one component, area 1
+    truth[6, 5:7] = True                    # one component, area 2
+    covered = truth.copy()                  # recalls both tiny objects
+    missed = truth.copy()
+    missed[1, 1] = False                    # drops the 1 px object entirely
+    meter = ComponentRecall()
+    meter.update(covered[None], truth[None])
+    meter.update(missed[None], truth[None])
+    scores = meter.scores()
+    tiny = scores["by_area"]["1-16"]
+    assert tiny["components"] == 4 and tiny["detected"] == 3
+    assert abs(tiny["component_recall"] - 0.75) < 1e-9
+    assert scores["background"]["fp_pixels"] == 0
+    assert scores["background"]["fp_rate"] == 0.0
+
+
+def test_hra_diagnostics_accumulate_over_validation():
+    """Diagnostics must cover every validation batch, not only the last one."""
+    torch.manual_seed(23)
+    model = HRALocalDecomposition(geometry="lorentz", detail=True, d=8)
+    model.collect_diag = True
+    model.begin_accumulation()
+    for _ in range(2):
+        stem_a = torch.randn(2, 16, 32, 16)
+        stem_b = stem_a + 0.3 * torch.randn_like(stem_a)
+        d1 = torch.randn(2, 64, 16, 8)
+        hidden = torch.randn(2, 64, 32, 16)
+        mask = torch.zeros(2, 1, 64, 32)
+        mask[:, :, 8:24, 8:24] = 1.0
+        model(stem_a, stem_b, d1, hidden, mask=mask)
+    summary = model.finish_accumulation()
+    assert summary["validation_batches"] == 2
+    assert summary["low_rms"] > 0 and summary["high_rms"] > 0
+    assert summary["evidence_rms"] > 0 and summary["update_rms"] >= 0
+    assert summary["update_to_fine_ratio"] >= 0
+    assert 0.25 <= summary["gate_mean"] <= 1.0
+    assert 0.25 <= summary["gate_change_mean"] <= 1.0
+    assert 0.25 <= summary["gate_background_mean"] <= 1.0
+    assert model.accumulator is None
+
+
 if __name__ == "__main__":
     # ``python models/test_hra_lsd.py`` (pytest also collects the same test_*
     # functions); the runner keeps the precheck usable without pytest.

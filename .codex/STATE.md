@@ -1,3 +1,17 @@
+# 2026-11-30 · CASA-MinorGoal / Run13 准备（HRA-LSD，语义约束的局部变化分解）
+
+- 用户 m02258：停 Run12R，按 `docs/temporary/CASA-CD_MinorGoal_Run13_HRA语义约束双曲局部差分与训练执行方案.md` 把 `models/` 收敛为 Run13 最简树、新建 `train_scripts/CASA-MinorGoal/Run13/` 并推送 GitHub；本轮仅在本地改码与预检，**训练尚未启动**。
+- 停训：`kill -TERM 980567`（Run12R pipeline）后杀 1111989/1112162/1131368/1131514；Run12R 最终 completed 6（SYSU 六项），LEVIR CTRL 跑到 epoch 178/181 被停、无 TEST，LEVIR 其余未开始；GPU0 回 166 MiB，GPU1 外部任务 32 GB 未碰。
+- 结构：HRA-LSD 用共享 128² stem（16ch）→ LN+PW 到 d=8 → 3×3 局部 Lorentz 质心（欧氏臂为空间均值）→ 共同切空间 Log 分解为区域变化 L 与局部细节 H（`U_H=U_C−U_L`）→ PT 回原点 → `|L|,|H|` 16ch → PW/DW 混合 → 以 DCR d1（64ch）的语义投影为门 `G=0.25+0.75σ` → `ΔF` 写回 FineRefine 的 64ch 隐特征（`γ` 零初始化，`out` 普通初始化）。
+- 闭式：`xi=c−1`、`a=acosh(1+xi)/√(xi(xi+2))`（近零 `1−xi/3+2xi²/15`）、`PT(M→O)(u).space=u_space−u_time·m_space/(1+t_M)`；FP64 显式参考误差 ≤8.9e-16，`L+H` 重构 2.2e-16，A/B 反号、同日为零。
+- 四臂：`CTRL`(guide，无写回)、`E_LOW`(欧氏低通，H 8 列零)、`E_FULL`(欧氏低通+细节)、`H_FULL`(Lorentz 质心/Log/PT)；16 项 = 4 臂×2 库×2 seed，不复用旧 CTRL（代码树/协议/RNG 构造顺序不同）。
+- 参数（实测 256²）：CTRL 2,072,276 / 2,025,667；三臂 2,075,476 / 2,028,867（+3,200）；γ=0 四臂主输出与 guide 逐位相同，折叠 maxdiff 1.19e-07–1.49e-07、逐像素二值差 0。
+- 门限（val，两 seed 配对）：E_LOW−CTRL ≥+0.59、E_FULL−E_LOW ≥+0.36、H_FULL−E_FULL ≥+0.36（另一库 ≥−0.36）、候选−CTRL 主库 ≥+0.59（另一库 ≥−0.36）；小目标保护门：1–16 px 组件/像素召回相对 CTRL ≥−1.00 pp、背景 FP 率 ≤+0.05 pp，两库都要成立。TEST 只描述。
+- 审阅修复（提交 `2e66072`、`6ad11fc`）：折叠改逐像素不一致统计；最终门加两 seed 同正；几何门加跨库 −0.36 检查；`diagnostics()` 不再因开关关闭而清空；补小目标组件召回；单测补 `__main__` 运行器与 prepare 单测步骤；benchmark 补 GPU 型号/峰值显存/FLOPs。
+- 本轮修复：`metric_tool.component_stats` 删除错误 `i = k`（8 连通 union-find 在跨行多段时错误拆分），SciPy 300 组随机掩码面积对照 0 不一致；`ComponentRecall` 增像素召回与背景 FP；`train_CASA` 全 val 累积 `validation_spatial_diagnostics` 与 HRA `validation_diagnostics`（low/high/evidence/update/fine RMS、gate 变化/背景均值、update/fine 比）；`compare.py` 增「Small-object gate (val)」，F1 门过但小目标门不过记 blocked。
+- 预检：`test_hra_lsd.py` 17 项、`validate.py` 全过（参数/折叠/γ=0 等价/POINT 关系零列/E-H 差异/predict 跳过 guide/4 步真实梯度）；`prepare.py` 会先跑单测再 validate。
+- 待办：用户审阅后上服务器 bootstrap → `prepare.py --fold-device cuda` → `MINOR_GPUS=0 python pipeline.py`（16 项，约 22–26 h）；WHU/CDD 待主库过门后再议。
+
 # 2026-11-29 · CASA-MinorGoal / Run12R 起跑（高分辨率局部关系差分，HRA-R2）
 
 - 进度 2026-11-30 10:00（SYSU 四臂完成，LEVIR 进行中）：val 裁决 POINT−CTRL **−0.6194**（两 seed 同负，worse）、E_REL−POINT **+0.5918**（两 seed 同正，pass）、H_REL−E_REL **−0.0755**（噪声内）；E_REL−CTRL −0.0276、H_REL−CTRL −0.1030。TEST 两 seed 均值 CTRL 82.6008 / POINT 81.8857 / E_REL 82.2511 / H_REL 81.9562。

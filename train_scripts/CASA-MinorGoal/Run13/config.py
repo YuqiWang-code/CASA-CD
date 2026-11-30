@@ -114,6 +114,14 @@ GEOMETRY_GATE = dict(candidate="H_FULL", versus="E_FULL", minimum=0.36,
                      primary=DATASETS[0], other=DATASETS[1],
                      other_dataset_floor=-0.36, noise=0.39)
 PRIMARY_CONTRAST = ("H_FULL", "E_FULL")
+# Small-object protection gate on validation: a candidate must not trade F1 for a
+# loss of tiny-object recall.  Deltas are candidate minus CTRL, in percentage
+# points of the metric; ``recall_floor`` applies to both component and pixel
+# recall of the 1-16 px stratum, ``background_fp_ceiling`` caps the increase of
+# the background false-positive rate.  The gate has to hold on both libraries.
+SMALL_OBJECT_GATE = dict(stratum="1-16", coverage=0.5,
+                         recall_floor=-1.0, background_fp_ceiling=0.05,
+                         note="no F1/recall trade-off on tiny objects")
 
 
 def experiments():

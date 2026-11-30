@@ -23,7 +23,7 @@ from torch.nn import functional as F
 from dataset.dataset import Dataset
 from dataset import casa_transforms as transforms
 from model.casa_net import CASANet
-from model.metric_tool import ConfuseMatrixMeter
+from model.metric_tool import ComponentRecall, ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
 PROTOCOL = "casa_minor_run13_lsd_v1"
@@ -146,112 +146,6 @@ class SpatialMetrics:
         return result
 
 
-def _row_runs(row):
-    """Half-open [start, end) runs of True pixels in one row."""
-    edges = np.flatnonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))))
-    return edges[0::2], edges[1::2]
-
-
-def component_stats(prediction, target, coverage=0.5):
-    """GT 8-connected components and their predicted coverage.
-
-    Components are built from row runs with a union-find over adjacent rows, so
-    no full ``(HW)^2`` neighbour matrix is needed.  A component counts as
-    detected when the predicted mask covers at least ``coverage`` of its pixels.
-    """
-    prediction = np.asarray(prediction, dtype=bool)
-    target = np.asarray(target, dtype=bool)
-    starts, ends, rows = [], [], []
-    for y in range(target.shape[0]):
-        start, end = _row_runs(target[y])
-        starts.extend(start.tolist())
-        ends.extend(end.tolist())
-        rows.extend([y] * len(start))
-    count = len(starts)
-    parent = list(range(count))
-
-    def find(index):
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    # runs are stored row-major; connect runs touching in the next row
-    offsets = np.searchsorted(np.asarray(rows), np.arange(target.shape[0] + 1))
-    for y in range(target.shape[0] - 1):
-        left, right = offsets[y], offsets[y + 1]
-        below_left, below_right = offsets[y + 1], offsets[y + 2]
-        i = left
-        for j in range(below_left, below_right):
-            while i < right and ends[i] < starts[j]:
-                i += 1
-            k = i
-            while k < right and starts[k] <= ends[j]:
-                ra, rb = find(k), find(j)
-                if ra != rb:
-                    parent[max(ra, rb)] = min(ra, rb)
-                k += 1
-            i = k
-    areas, seen = {}, {}
-    for index in range(count):
-        root = find(index)
-        areas[root] = areas.get(root, 0) + int(ends[index] - starts[index])
-        hits = prediction[rows[index], starts[index]:ends[index]]
-        seen[root] = seen.get(root, 0) + int(hits.sum())
-    return [(area, seen.get(root, 0) / area) for root, area in areas.items()]
-
-
-class ComponentRecall:
-    """Small-object recall over GT components, stratified by 256x256 area."""
-
-    strata = ((1, 16), (17, 64), (65, 256), (257, None))
-    labels = ("1-16", "17-64", "65-256", "257+")
-
-    def __init__(self, coverage=0.5):
-        self.coverage = coverage
-        self.total = np.zeros(len(self.labels), dtype=np.int64)
-        self.detected = np.zeros(len(self.labels), dtype=np.int64)
-        self.images = 0
-
-    @torch.no_grad()
-    def update(self, prediction, target):
-        """Accumulate the dataset counters and return per-image (total, detected)."""
-        predicted = prediction.detach().cpu().numpy().astype(bool)
-        truth = target.detach().cpu().numpy().astype(bool)
-        per_image = []
-        for batch in range(predicted.shape[0]):
-            self.images += 1
-            total = detected = 0
-            for area, fraction in component_stats(predicted[batch, 0], truth[batch, 0],
-                                                  self.coverage):
-                total += 1
-                for index, (low, high) in enumerate(self.strata):
-                    if area >= low and (high is None or area <= high):
-                        self.total[index] += 1
-                        if fraction >= self.coverage:
-                            self.detected[index] += 1
-                            detected += 1
-                        break
-            per_image.append((total, detected))
-        return per_image
-
-    def scores(self):
-        def recall(total, detected):
-            return float(detected) / float(total) if total else None
-
-        by_area = {label: dict(components=int(total), detected=int(detected),
-                               recall=recall(total, detected))
-                   for label, total, detected in zip(self.labels, self.total, self.detected)}
-        total, detected = int(self.total.sum()), int(self.detected.sum())
-        return dict(definition=dict(connectivity="8-connected GT components",
-                                    coverage="predicted pixels / component area",
-                                    detected_at=self.coverage,
-                                    strata="pixels at 256x256", threshold=0.5),
-                    images=self.images, overall=dict(components=total, detected=detected,
-                                                     recall=recall(total, detected)),
-                    by_area=by_area)
-
-
 def make_loader(root, split, batch_size=32, workers=1):
     operations = [transforms.Scale(256, 256)]
     if split == "train":
@@ -275,13 +169,14 @@ def evaluate(model, loader, device, return_diagnostics=False, operating_point=No
     components = ComponentRecall() if return_diagnostics else None
     for image, target in loader:
         image, target = image.to(device).float(), target.to(device).float()
-        outputs, _ = model(image[:, :3], image[:, 3:], return_aux=True)
+        outputs, _ = model(image[:, :3], image[:, 3:], return_aux=True,
+                           mask=target if return_diagnostics else None)
         if not all(torch.isfinite(x).all() for x in outputs):
             raise FloatingPointError("non-finite evaluation prediction")
         losses.append(float(loss_function(outputs, target)))
         prediction = outputs[0] > 0
         meter.update_cm(pr=prediction.long().cpu().numpy(), gt=target.cpu().numpy())
-        per_image_components = (components.update(prediction, target)
+        per_image_components = (components.update(prediction[:, 0], target[:, 0])
                                 if components is not None else None)
         if per_image is not None:
             predicted = prediction.cpu().numpy()
@@ -444,9 +339,13 @@ def source_files():
 
 
 def set_diagnostics(model, enabled):
-    """Toggle the sampled HRA diagnostic without touching the guide-only CTRL."""
+    """Start/stop whole-validation HRA diagnostics; the guide-only CTRL is a no-op."""
     if hasattr(model.context, "collect_diag"):
         model.context.collect_diag = bool(enabled)
+    if enabled and hasattr(model.context, "begin_diagnostics"):
+        model.context.begin_diagnostics()
+    elif not enabled and hasattr(model.context, "finish_diagnostics"):
+        model.context.finish_diagnostics()
 
 
 def main():
@@ -715,7 +614,11 @@ def main():
     difference, disagreement = deployment["max_diff"], deployment["binary_disagreement"]
     (args.output_dir / "deploy_check.json").write_text(json.dumps(deployment, indent=2), encoding="utf-8")
     operating_point = ThresholdCounts()
-    evaluate(deploy, val_loader, device, operating_point=operating_point)
+    set_diagnostics(deploy, True)
+    _, _, validation_spatial = evaluate(deploy, val_loader, device, return_diagnostics=True,
+                                        operating_point=operating_point)
+    set_diagnostics(deploy, False)
+    validation_diagnostics = deploy.diagnostics()
     calibration = operating_point.summary()
     threshold = calibration['best']['threshold']
     test_loader.generator = torch.Generator().manual_seed(args.seed+2)
@@ -751,6 +654,8 @@ def main():
                   last_val_f1=last_val_score['F1'], calibration_split="val",
                   test_threshold=.5, test_calibrated=secondary.curve()[0],
                   optimizer_steps=step, test_loss=test_loss, spatial_diagnostics=spatial,
+                  validation_spatial_diagnostics=validation_spatial,
+                  validation_diagnostics=validation_diagnostics,
                   total_params_m=params, deploy_params_m=deploy_params,
                   elapsed_seconds=time.time()-started,
                   elapsed_scope="current_session" if args.resume else "complete_run",

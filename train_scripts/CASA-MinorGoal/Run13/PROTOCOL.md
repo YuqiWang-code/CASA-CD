@@ -104,6 +104,7 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
 | E_FULL − E_LOW | ≥ +0.36 pp，两 seed 同正 | 局部细节分量的单轴贡献 |
 | H_FULL − E_FULL | ≥ +0.36 pp，两 seed 同正，LEVIR ≥ −0.36 | 双曲几何的独立贡献 |
 | 候选 − CTRL | 主库 ≥ +0.59 pp，两 seed 同正，另一库 ≥ −0.36 | 最终功能门 |
+| 小目标保护门（val） | 1–16 px 档组件召回与像素召回相对 CTRL 均 ≥ −1.00 pp；背景 FP 率上升 ≤ +0.05 pp；两库都要成立 | 最终功能门的前置条件 |
 
 - 0.39 pp 是 Run11 主干噪声 σ；0.59 = max(0.36, 1.5σ) 用于模块级改动；0.36 是单轴一个噪声单位。
 - 两 seed 反向/临界只补一次 seed 2336（几何争议补 CTRL/E_FULL/H_FULL；关系争议补 E_LOW），
@@ -112,9 +113,18 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
 - 小目标/边界：固定 0.5，按 8 连通组件面积档（1–16/17–64/65–256/>256）报组件检出
   （覆盖 ≥50%）、像素召回、边界 BF1@1–2px、内部 F1、背景 FP；F1 升但小目标召回降不接受。
   `train_CASA.py` 在 evaluate 中直接累计 `ComponentRecall`（8 连通、run-length + union-find，
-  组件面积与预测覆盖），写入 `result.json` 的 `spatial_diagnostics.components`（overall + by_area）、
-  每图 `per_image_cm.npz` 的 `component_total/component_detected`，并在 TEST 区块打印
-  `[SMALL-OBJECT]`。训练日志的 `[MODULE-DIAG]` 记录 HRA 的 evidence/update/gamma/gate RMS。
+  组件面积与预测覆盖），每个图还写 `component_total/component_detected` 到 `per_image_cm.npz`，
+  TEST 区块打印 `[SMALL-OBJECT]`（TEST 只描述，不参与裁决）。
+- **裁决用的空间统计来自 val，不来自 TEST**：训练结束后对折叠后的 deploy 模型跑一遍完整 val
+  `evaluate(..., return_diagnostics=True)`，把 `validation_spatial_diagnostics`（含
+  `components.overall/by_area/background`）与 `validation_diagnostics`（HRA 全 val 累积）写进
+  `result.json`。`compare.py` 读前者的小目标三项（候选 − CTRL，按 seed 配对）作为最终门的
+  前置条件；数据缺失记为 `pending_or_unpaired`，不伪造结论。
+- **HRA 诊断覆盖整个 val**：`HRALocalDecomposition` 在 `set_diagnostics(True)` 后按 batch 累积
+  `low/high/evidence/update/fine` 的平方和与 gate 统计，`finish` 时输出
+  `low_rms/high_rms/evidence_rms/update_rms/fine_rms/update_to_fine_ratio/gate_mean/gate_min/
+  gate_change_mean/gate_background_mean`（变化/背景由 val 标签划分）。单批次 `last_diag` 仍在
+  训练日志里打印，但裁决与归档用全 val 数字。
 
 ## 6. 预检（启动队列前）
 

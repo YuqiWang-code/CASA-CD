@@ -120,7 +120,7 @@ class CASANet(nn.Module):
     def _resize(logits, size):
         return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
 
-    def _primary(self, coarse, semantic, stem, stem_a, stem_b):
+    def _primary(self, coarse, semantic, stem, stem_a, stem_b, mask=None):
         """64x64 logit -> 128x128 FineRefine (plus optional HRA-LSD) -> logits.
 
         ``semantic`` is the DCR's finest fused map (64 channels at 64x64); it is
@@ -129,14 +129,14 @@ class CASANet(nn.Module):
         base = self._resize(coarse, stem.shape[-2:])
         hidden = self.fine.features(base, stem)
         if self.module == "lsd":
-            hidden = self.context.refine(stem_a, stem_b, semantic, hidden)
+            hidden = self.context.refine(stem_a, stem_b, semantic, hidden, mask=mask)
         return base + self.fine.head(hidden)
 
-    def forward(self, a, b, return_aux=False):
+    def forward(self, a, b, return_aux=False, mask=None):
         """Return four probabilities, or raw logits and the guide supervision."""
         pyramid, auxiliary, stem, stem_a, stem_b = self._decode(a, b, return_aux=return_aux)
         primary = self._resize(self._primary(self.head(pyramid[0]), pyramid[0], stem,
-                                             stem_a, stem_b), a.shape[-2:])
+                                             stem_a, stem_b, mask=mask), a.shape[-2:])
         logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
                              for feature in pyramid[1:]))
         return (logits, auxiliary) if return_aux else tuple(x.sigmoid() for x in logits)
