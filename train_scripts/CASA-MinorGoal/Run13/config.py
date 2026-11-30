@@ -47,7 +47,7 @@ SEEDS = (2334, 2335)
 SELECTION = "val"
 MAX_STEPS = 40000
 BATCH_SIZE = 32
-LSD_DIM = 8
+LSD_DIM = 16
 
 # SYSU first, then LEVIR.
 DATASETS = ("SYSU-CD-256", "LEVIR-CD-256")
@@ -83,8 +83,8 @@ JOBS = tuple((arm, dataset) for dataset in DATASETS for arm in ARM_ORDER)
 # The LSD arms add exactly 3200 parameters: LayerNorm(16) 32, 16->8 projection
 # 128, 16->16 mixer 256, DW3x3 144, 64->16 semantic projection 1024, 32->16 gate
 # 528, 16->64 output 1024, gamma 64.  CTRL keeps the Run12 budget.
-_TRAINABLE = {"CTRL": 2072276, "E_LOW": 2075476, "E_FULL": 2075476, "H_FULL": 2075476}
-_DEPLOY = {"CTRL": 2025667, "E_LOW": 2028867, "E_FULL": 2028867, "H_FULL": 2028867}
+_TRAINABLE = {"CTRL": 2072276, "E_LOW": 2075860, "E_FULL": 2075860, "H_FULL": 2075860}
+_DEPLOY = {"CTRL": 2025667, "E_LOW": 2029251, "E_FULL": 2029251, "H_FULL": 2029251}
 TRAINABLE_PARAMS = {arm: _TRAINABLE[base_of(arm)] for arm in ARMS}
 DEPLOY_PARAMS = {arm: _DEPLOY[base_of(arm)] for arm in ARMS}
 # The evidence is 128x128x16 and the mixer is depthwise at that resolution; the

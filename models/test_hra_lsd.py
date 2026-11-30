@@ -54,8 +54,10 @@ def _reference_split(a, b):
 
     def pool(point):
         nchw = point.movedim(-1, 1)
+        weight = nchw.new_tensor(((1., 2., 1.), (2., 4., 2.), (1., 2., 1.))) / 16.
+        weight = weight.view(1, 1, 3, 3).expand(nchw.shape[1], 1, 3, 3)
         padded = F.pad(nchw, (1, 1, 1, 1), mode="replicate")
-        return F.avg_pool2d(padded, 3, 1).movedim(1, -1)
+        return F.conv2d(padded, weight, groups=nchw.shape[1]).movedim(1, -1)
 
     def normalise(point):
         norm2 = _inner(point, point).clamp_min(1)
@@ -126,8 +128,8 @@ def test_low_plus_high_reconstructs_the_transported_centre():
     a, b = _tensors(9, 11, 4)
     low, high = spatial_change_split(a, b, "lorentz")
     x, y = lift_map(a.double()), lift_map(b.double())
-    ca = _normalise_for_test(F.avg_pool2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), 3, 1))
-    cb = _normalise_for_test(F.avg_pool2d(F.pad(y, (1, 1, 1, 1), mode="replicate"), 3, 1))
+    ca = _normalise_for_test(avg3(x))
+    cb = _normalise_for_test(avg3(y))
     m = _normalise_for_test((ca + cb) * 0.5)
     centre = log_map(m.float(), y.float()) - log_map(m.float(), x.float())
     transported = pt_origin_space(m.float(), centre)
@@ -157,10 +159,10 @@ def test_avg3_uses_replicate_padding():
     ramp = torch.arange(35, dtype=torch.float32).reshape(1, 1, 5, 7)
     pooled = avg3(ramp)
     assert pooled.shape == ramp.shape
-    # corner = replicate(edge) window: (0,0,0,1,1,7,7,8,8)/9
-    assert torch.allclose(pooled[0, 0, 0, 0], torch.tensor(24 / 9))
-    assert torch.allclose(pooled[0, 0, 0, 3], torch.tensor(48 / 9))
-    assert torch.allclose(pooled[0, 0, 0, 6], torch.tensor(72 / 9))
+    # fixed centre-weighted kernel (1,2,1;2,4,2;1,2,1)/16, replicate padded
+    assert torch.allclose(pooled[0, 0, 0, 0], torch.tensor(32 / 16))
+    assert torch.allclose(pooled[0, 0, 0, 3], torch.tensor(76 / 16))
+    assert torch.allclose(pooled[0, 0, 0, 6], torch.tensor(120 / 16))
 
 
 def _decomposition(geometry, detail=True):
@@ -189,8 +191,8 @@ def test_low_arm_zeroes_the_detail_columns_and_their_gradient():
         low_arm.gamma.fill_(0.5)
     out = low_arm(a, b, d1, hidden)
     (out - hidden).square().mean().backward()
-    assert low_arm.mix.weight.grad[:, 8:].abs().max() == 0
-    assert low_arm.mix.weight.grad[:, :8].abs().max() > 0
+    assert low_arm.mix.weight.grad[:, low_arm.d:].abs().max() == 0
+    assert low_arm.mix.weight.grad[:, :low_arm.d].abs().max() > 0
 
 
 def test_gamma_zero_is_the_identity_and_gamma_opens_the_write_back():
@@ -333,7 +335,7 @@ def test_component_recall_reads_area_strata_and_background():
 def test_hra_diagnostics_accumulate_over_validation():
     """Diagnostics must cover every validation batch, not only the last one."""
     torch.manual_seed(23)
-    model = HRALocalDecomposition(geometry="lorentz", detail=True, d=8)
+    model = HRALocalDecomposition(geometry="lorentz", detail=True, d=16)
     model.collect_diag = True
     model.begin_accumulation()
     for _ in range(2):
@@ -355,6 +357,31 @@ def test_hra_diagnostics_accumulate_over_validation():
     assert "gamma_rms" in summary and summary["gamma_rms"] >= 0
     assert "gamma_max" in summary and summary["gamma_max"] >= 0
     assert model.accumulator is None
+
+
+def test_centre_weight_keeps_more_of_an_isolated_pixel():
+    isolated = torch.zeros(1, 1, 5, 5)
+    isolated[0, 0, 2, 2] = 1.0
+    pooled = avg3(isolated)
+    assert torch.allclose(pooled[0, 0, 2, 2], torch.tensor(4 / 16))
+    uniform = torch.nn.functional.avg_pool2d(
+        torch.nn.functional.pad(isolated, (1, 1, 1, 1), mode="replicate"), 3, 1)
+    assert float(pooled.max()) > float(uniform.max())
+
+
+def test_update_is_not_a_linear_logit_residual():
+    torch.manual_seed(13)
+    from model.casa_net import FineRefine
+    fine = FineRefine(stem_channels=32, dim=64).eval()
+    with torch.no_grad():
+        fine.out.weight.normal_(0, 0.05)
+        fine.out.bias.fill_(0.01)
+    h1, h2 = torch.randn(1, 64, 8, 8), torch.randn(1, 64, 8, 8)
+    update = torch.randn(1, 64, 8, 8)
+    with torch.no_grad():
+        first = fine.head_out(h1 + update) - fine.head_out(h1)
+        second = fine.head_out(h2 + update) - fine.head_out(h2)
+    assert not torch.allclose(first, second, atol=1e-5)
 
 
 if __name__ == "__main__":

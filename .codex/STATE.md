@@ -1,3 +1,13 @@
+# 2026-11-30 · CASA-MinorGoal / Run13 停训与 v2 结构修订（写回位置/d=16/中心加权质心）
+
+- 用户 m02981：先停训；指出三处结构不足——(1) 写回位置仍偏晚：`ΔF` 加在 FineRefine 最后一个 SiLU 之后，其后只有线性 `1×1→1`，故 `W(F+ΔF)+b = WF+b+WΔF`，实际等价于 logits 残差；(2) 小目标识别不足：128² 浅层语义弱、均匀 3×3 质心稀释孤立目标、16→8 压缩丢信息、单一尺度；(3) `H` 是局部残差而非定向边缘算子，可能同时放大背景纹理，语义门能否抑制要在 Run13 验证。
+- 停训：`kill -TERM 1186962`（pipeline）、`1186983/1187132`（CTRL-2334/2335 SYSU 训练，epoch≈5）；GPU0 回到 8,318 MiB（只剩他人小任务），GPU1 外部 `train_sdf.py` 32 GB 未碰。旧 runtime/权重/日志保留在 `Run13/`（部分 CTRL 训练目录，协议已不同，重启前归档清理）。
+- v2 修订（三处，同时改动，汇报须按 bundle 归因）：① 写回从 FineRefine 末端隐特征移到 `DW3×3 → BN → SiLU` **之前**：`FineRefine` 拆为 `head_in`(fuse→BN→SiLU) 与 `head_out`(DW→BN→SiLU→out)，`_primary` 在两者之间调用 `context.refine`；更新先经空间卷积+非线性再进线性头，新增参数 0。② `d` 由 8 提到 16，取消 16→8 压缩；`embed_dim=16`、证据 32 通道（`|L|,|H|`）。③ 局部质心从均匀 1/9 改为固定中心加权核 `(1,2,1;2,4,2;1,2,1)/16`（中心权重 0.25 vs 0.111），仍为对称非负凸组合，E/H 共用；无新增参数。
+- 参数：CTRL 2,072,276 / 2,025,667；E_LOW/E_FULL/H_FULL 2,075,860 / 2,029,251（+3,584：LN 32、16→16 投影 256、32→16 mix 512、DW 144、64→16 语义 1,024、32→16 gate 528、16→64 输出 1,024、γ 64）。折叠 maxdiff 1.49e-07、逐像素二值差 0。
+- 不随本轮同改：多尺度窗口（会同时改尺度与容量，留作后续消融；`d1` 语义路径已提供 64² 粗尺度条件）；边缘定向算子；背景纹理抑制的结论只能由 `gate_background_mean`、分面积组件召回与背景 FP 率验证，不能由 H 的数学形式直接断言。
+- 验证：`models/test_hra_lsd.py` 21 项全过（新增中心加权核单点保留、写回非线性检验 `test_update_is_not_a_linear_logit_residual`）；`validate.py` 全过（16 项矩阵、四臂参数/折叠/γ=0 恒等、logit 空间 no-op 守卫、E/H 证据差异、predict 跳过 guide、4 步真实梯度）；`py_compile` 全过；docs（PROTOCOL/README/models/README）同步。
+- 待办：提交推送 → 归档清理远端 Run13 部分产物 → `bootstrap.py` 冻结新 runtime → `prepare.py --fold-device cuda` → `MINOR_GPUS=0 MINOR_SLOTS=2 python pipeline.py`（16 项；两项设计取舍不变：双零初始化梯度延迟、语义门下限 0.25）。
+
 # 2026-11-30 · CASA-MinorGoal / Run13 起跑（HRA-LSD，GPU0 两槽）
 
 - 代码与预检：提交 `a2eeb2c`（小目标账本/全 val 诊断/小目标门）、`f5718bd`（组件召回改走一次 CPU 拷贝、补 gamma_rms/gamma_max），`bootstrap` 冻结 runtime `f5718bd`（30 文件，146 KB）。

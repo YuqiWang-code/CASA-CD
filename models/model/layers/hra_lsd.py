@@ -5,8 +5,10 @@ queries or prototypes.  Each date is embedded with a shared LayerNorm + 1x1
 projection; a shared 3x3 local average forms a per-date regional reference, and
 the two dates are compared in the common tangent space anchored at the midpoint
 of the two references.  The resulting regional change ``L`` and local detail
-``H`` are turned into a residual on the FineRefine hidden features, gated by a
-low-cost semantic condition read from the DCR's finest fused map.
+``H`` are gated by a semantic condition read from the DCR's finest fused map and
+written back into the FineRefine features *before* its DW3x3 + BN + SiLU block,
+so the update is reshaped by a spatial convolution and a non-linearity instead
+of being absorbed by the final linear 1x1 head.
 
 ``DiffGuide`` is the single-layer training-only guide used by every Run13 arm;
 ``DiffGuideContext`` is the CTRL arm (guide only, no residual).
@@ -79,14 +81,19 @@ class DiffGuideContext(nn.Module):
 
 
 class HRALocalDecomposition(nn.Module):
-    """Shared local low-pass / detail decomposition with semantic write-back.
+    """Local low-pass / detail decomposition with semantic write-back.
+
+    The write-back target is the 64-channel feature map produced by FineRefine's
+    ``head_in`` (1x1 fusion + BN + SiLU); ``head_out`` then applies DW3x3 + BN +
+    SiLU + 1x1.  The regional reference uses a fixed centre-weighted 3x3 kernel
+    rather than a uniform average.
 
     ``detail=False`` keeps the same parameters and semantic path but zeroes the
     high-frequency block (the E_LOW control); it is not a cheaper code path and
     must not be reported as one.
     """
 
-    def __init__(self, geometry="euclidean", detail=True, d=8, stem_channels=16):
+    def __init__(self, geometry="euclidean", detail=True, d=16, stem_channels=16):
         super().__init__()
         if geometry not in ("euclidean", "lorentz"):
             raise ValueError(f"unknown geometry: {geometry!r}")
@@ -227,7 +234,7 @@ class HRALSDContext(nn.Module):
     tokens_per_scale = (0, 0, 0, 0)
 
     def __init__(self, channels=64, stem_channels=16, geometry="euclidean",
-                 detail=True, d=8):
+                 detail=True, d=16):
         super().__init__()
         # the guide is created first so CTRL and every LSD arm share its
         # initialisation bit for bit under the same context seed
@@ -268,8 +275,8 @@ class HRALSDContext(nn.Module):
                     input_stem=0, input_channels=16,
                     embed_dim=self.residual.d,
                     evidence_channels=2 * self.residual.d,
-                    neighbourhood="3x3_replicate_uniform_lowpass",
-                    writeback="post_fine_refine_hidden",
+                    neighbourhood="3x3_replicate_center_weighted_lowpass",
+                    writeback="fine_refine_pre_dw_features",
                     local_mix="pw16+dw3x3+gamma+pw16to64",
                     semantic_condition="dcr_finest_pw64to16_upsample",
                     prototypes=False, kv_tokens=0, grid_sizes=[])

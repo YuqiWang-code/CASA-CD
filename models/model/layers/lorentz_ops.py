@@ -138,10 +138,23 @@ def centroid_map(point):
     return lift_map(point[:, 1:] / norm2.clamp_min(1).sqrt())
 
 
+AVG3_WEIGHTS = ((1.0, 2.0, 1.0), (2.0, 4.0, 2.0), (1.0, 2.0, 1.0))
+
+
 def avg3(x):
-    """3x3 stride-1 replicate-padded average, preserving H and W."""
+    """Centre-weighted 3x3 stride-1 replicate-padded average (1-2-1 / 1-2-1).
+
+    The kernel is fixed, symmetric and non-negative (weights sum to one), so it
+    is still a valid convex combination for the Lorentz centroid.  Compared with
+    the uniform 1/9 kernel the centre weight rises from 0.111 to 0.25, which
+    keeps more of an isolated changed pixel in the regional reference while the
+    local detail ``H`` removes whatever the reference still absorbs.
+    """
     from torch.nn import functional as F
-    return F.avg_pool2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), 3, 1)
+    weight = x.new_tensor(AVG3_WEIGHTS).div(16.0).view(1, 1, 3, 3)
+    weight = weight.expand(x.shape[1], 1, 3, 3)
+    padded = F.pad(x, (1, 1, 1, 1), mode="replicate")
+    return F.conv2d(padded, weight, groups=x.shape[1])
 
 
 def log_map(m, p):

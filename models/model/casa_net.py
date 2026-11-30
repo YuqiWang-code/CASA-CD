@@ -40,21 +40,22 @@ class FineRefine(nn.Module):
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
-    def features(self, logits, stem):
+    def head_in(self, logits, stem):
+        """1x1 fusion -> BN -> SiLU: the 64-channel 128x128 feature map."""
         x = self.fuse(torch.cat((logits, stem), dim=1))
         if not self.deploy:
             x = self.norm(x)
-        x = F.silu(x)
-        x = self.dw(x)
-        if not self.deploy:
-            x = self.dw_norm(x)
         return F.silu(x)
 
-    def head(self, hidden):
-        return self.out(hidden)
+    def head_out(self, hidden):
+        """DW3x3 -> BN -> SiLU -> 1x1: spatial, non-linear read-out."""
+        x = self.dw(hidden)
+        if not self.deploy:
+            x = self.dw_norm(x)
+        return self.out(F.silu(x))
 
     def forward(self, logits, stem):
-        return logits + self.head(self.features(logits, stem))
+        return logits + self.head_out(self.head_in(logits, stem))
 
     def switch_to_deploy(self):
         """Keep the two BatchNorms: folding them is numerically unsafe here.
@@ -73,7 +74,7 @@ class CASANet(nn.Module):
 
     def __init__(self, pretrained_path=None, module="guide", context_seed=2333,
                  tar_variant="cg", decoder_variant="reparam",
-                 lsd_geometry="euclidean", lsd_detail=True, lsd_dim=8):
+                 lsd_geometry="euclidean", lsd_detail=True, lsd_dim=16):
         super().__init__()
         if module not in MODULES:
             raise ValueError(f"module must be one of {MODULES}, got {module!r}")
@@ -127,10 +128,13 @@ class CASANet(nn.Module):
         the only semantic condition the local decomposition may read.
         """
         base = self._resize(coarse, stem.shape[-2:])
-        hidden = self.fine.features(base, stem)
+        hidden = self.fine.head_in(base, stem)
         if self.module == "lsd":
+            # write-back happens before DW3x3 + BN + SiLU, so the update is
+            # reshaped by a spatial convolution and a non-linearity instead of
+            # being absorbed by the final linear 1x1 head.
             hidden = self.context.refine(stem_a, stem_b, semantic, hidden, mask=mask)
-        return base + self.fine.head(hidden)
+        return base + self.fine.head_out(hidden)
 
     def forward(self, a, b, return_aux=False, mask=None):
         """Return four probabilities, or raw logits and the guide supervision."""

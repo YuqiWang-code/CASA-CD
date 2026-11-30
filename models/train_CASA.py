@@ -367,7 +367,7 @@ def main():
                         help="local low-pass/detail decomposition geometry")
     parser.add_argument("--lsd-detail", action=argparse.BooleanOptionalAction, default=True,
                         help="keep the local detail block (E_FULL/H_FULL); disable for E_LOW")
-    parser.add_argument("--lsd-dim", type=int, default=8,
+    parser.add_argument("--lsd-dim", type=int, default=16,
                         help="shared embedding width before the local decomposition")
     parser.add_argument("--per-image-metrics", action="store_true",
                         help="store test-time per-image TP/FP/FN in per_image_cm.npz")

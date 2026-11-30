@@ -113,10 +113,17 @@ def check_models():
         open_paths(model)
         with torch.no_grad():
             values = model(a, b)
+            logits, _ = model(a, b, return_aux=True)
+            control_logits, _ = control(a, b, return_aux=True)
         assert len(values) == 4 and all(tuple(v.shape) == (1, 1, 256, 256) for v in values), arm
         assert all(torch.isfinite(v).all() for v in values), arm
         if base != "CTRL":
-            assert not torch.allclose(values[0], control_output[0], atol=1e-4), f"{arm} is a no-op"
+            # probe the raw logits: the branch's initial write-back is small
+            # (a few 1e-4 in logit space) and a probability-space 1e-4 guard
+            # would miss it.  The trained-path gradient test below is the
+            # stronger check that the branch is alive.
+            delta_logit = float((logits[0] - control_logits[0]).abs().max())
+            assert delta_logit > 1e-5, (arm, "no-op write-back", delta_logit)
         folded = copy.deepcopy(model).switch_to_deploy()
         assert count(folded) == C.DEPLOY_PARAMS[arm], (arm, count(folded))
         with torch.no_grad():
@@ -145,8 +152,8 @@ def check_geometry():
         report = models[base].context.axis_report()
         assert report["kv_tokens"] == 0 and report["prototypes"] is False, (base, report)
         assert report["input_stem"] == 0 and report["input_channels"] == 16, (base, report)
-        assert report["evidence_channels"] == 16, (base, report)
-        assert report["writeback"] == "post_fine_refine_hidden", (base, report)
+        assert report["evidence_channels"] == 2 * C.LSD_DIM, (base, report)
+        assert report["writeback"] == "fine_refine_pre_dw_features", (base, report)
     euclid = models["E_FULL"].context.residual
     lorentz = models["H_FULL"].context.residual
     left, right = dict(euclid.named_parameters()), dict(lorentz.named_parameters())
@@ -160,7 +167,7 @@ def check_geometry():
 
 
 def check_evidence():
-    """The 16-channel evidence is A/B symmetric, zero for equal dates and E != H."""
+    """The 2d-channel evidence is A/B symmetric, zero for equal dates and E != H."""
     fa = torch.randn(2, 16, 24, 20, generator=torch.Generator().manual_seed(11))
     fb = torch.randn(2, 16, 24, 20, generator=torch.Generator().manual_seed(12))
     e_full = build(C.arm_name("E_FULL", C.SEEDS[0])).context.residual
@@ -170,7 +177,7 @@ def check_evidence():
             forward = module.evidence(fa, fb)
             swapped = module.evidence(fb, fa)
             same = module.evidence(fa, fa)
-        assert tuple(forward.shape) == (2, 16, 24, 20), (name, forward.shape)
+        assert tuple(forward.shape) == (2, 2 * C.LSD_DIM, 24, 20), (name, forward.shape)
         assert torch.allclose(forward, swapped, atol=1e-5), (name, (forward - swapped).abs().max())
         assert float(same.abs().max()) < 1e-5, (name, float(same.abs().max()))
     with torch.no_grad():

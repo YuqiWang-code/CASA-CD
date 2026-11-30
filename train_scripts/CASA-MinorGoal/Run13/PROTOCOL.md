@@ -15,7 +15,8 @@ Run13 因此把"差异"改成"分解"：在 128² stem 上，用**共同局部�
 - `H`：局部空间关系变化（该位置相对其邻域的变化，要保留的细节）。
 
 两分量平行移动到原点切空间后取模长，作为**位置对齐**的局部证据；再由 DCR 最细层语义特征
-`d1` 决定接纳多少，写回 **FineRefine 的 64ch 隐特征**（不是 1ch logits）。欧氏版与 Lorentz
+`d1` 决定接纳多少，写回 **FineRefine 的 64ch 特征，且在该块 `DW3×3 → BN → SiLU` 之前**
+（不是 1ch logits，也不是只能被线性头吸收的末端隐层）。欧氏版与 Lorentz
 版使用完全相同的参数、窗口、通道、初始化、融合与协议，只替换几何。
 
 仍需回答：
@@ -43,19 +44,20 @@ A,B 256² → 共享 MobileNetV2 → stem 16ch@128², s0 24ch@64², s1 32ch@32²
 HRA-LSD（`model/layers/hra_lsd.py`，`HRALocalDecomposition`）：
 
 ```
-z^t_i = W·LN(F^t_i)/√d,  W: 16→8 无 bias，LN 为共享逐位置归一化，d=8
-C^t_i = N(Σ_δ w_δ P^t_{i+δ}),  w_δ=1/9, 3×3 replicate, stride 1   （P = Lift(z)）
+z^t_i = W·LN(F^t_i)/√d,  W: 16→16 无 bias，LN 为共享逐位置归一化，d=16
+C^t_i = N(Σ_δ w_δ P^t_{i+δ}),  w = (1,2,1;2,4,2;1,2,1)/16, 3×3 replicate, stride 1   （P = Lift(z)）
 M_i   = N((C^A_i + C^B_i)/2)                                      （共同锚）
 U_L   = Log_M(C^B) − Log_M(C^A)                                   （区域变化）
 U_C   = Log_M(Y) − Log_M(X)                                       （中心总变化）
 U_H   = U_C − U_L                                                 （局部细节）
 L = PT_{M→O}(U_L)_space,  H = PT_{M→O}(U_H)_space
-R = concat(|L|, |H|)  ∈ R^16
-h = SiLU(mix(R));  h = h + SiLU(local(h))                         （mix 16→16 1×1，local DW3×3 g=16 replicate）
+R = concat(|L|, |H|)  ∈ R^32
+h = SiLU(mix(R));  h = h + SiLU(local(h))                         （mix 32→16 1×1，local DW3×3 g=16 replicate）
 S = bilinear(PW_{64→16}(d1))                                      （语义条件，先 64² 投影再上采样）
 G = 0.25 + 0.75·σ(gate([S,h]))                                    （gate 权重/偏置零初始化 ⇒ G₀=0.625）
 ΔF = out(G ⊙ h),  out: 16→64 1×1 无 bias
 hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
+（hidden' 随后进入 FineRefine 的 DW3×3 → BN → SiLU → 1×1）
 ```
 
 - 欧氏匹配版：`C^t = Avg3(z^t)`，`U_L = C^B − C^A`，`U_H = (z^B − C^B) − (z^A − C^A)`，
@@ -64,7 +66,7 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
   `Log_M(P) = a(ξ)·[(P−M) − ξ·M]`，`a = acosh(1+ξ)/√(ξ(ξ+2))`，
   近零 `a = 1 − ξ/3 + 2ξ²/15`；
   `PT_{M→O}(u)_space = u_space − u_time·M_space/(1+t_M)`。
-  返回的是原点切空间的空间分量，保持 8 维可比较。
+  返回的是原点切空间的空间分量，保持 16 维可比较。
 - 只增强最细主输出：其他三级辅助输出、TAR/DCR、FineRefine 结构不变；没有额外 edge head、
   额外 loss 或标签。`--no-lsd-detail` 只把 `H` 置零，参数路径与 E_FULL 完全相同。
 - guide：`DiffGuide` 对四级 `D_s` 做 `LayerNorm + 1×1→1`，面积 BCE，系数 0.1；训练专用，
@@ -81,8 +83,8 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
 
 - 4 臂 × 2 seed (2334/2335) × SYSU/LEVIR = **16 项新训练**。不复用 Run12/Run12R 的 CTRL：
   代码树与协议不同，且四臂必须由同一构造顺序、同一 RNG 初始化；复用会破坏单因子对照。
-- E_LOW/E_FULL/H_FULL 参数 = 2,075,476（训练）/ 2,028,867（部署）；CTRL = 2,072,276 / 2,025,667。
-  HRA-LSD 新增 3,200：LN 32、16→8 投影 128、mix 256、DW3×3 144、64→16 语义 1,024、
+- E_LOW/E_FULL/H_FULL 参数 = 2,075,860（训练）/ 2,029,251（部署）；CTRL = 2,072,276 / 2,025,667。
+  HRA-LSD 新增 3,584：LN 32、16→16 投影 256、32→16 mix 512、DW3×3 144、64→16 语义 1,024、
   32→16 gate 528、16→64 输出 1,024、γ 64。
 
 ## 4. 训练协议（冻结）
@@ -146,11 +148,18 @@ hidden' = hidden + γ ⊙ ΔF,  γ ∈ R^64 零初始化
 - **双零初始化的梯度延迟**：HRA 的 `gamma` 与 FineRefine 的 `out` 都零初始化，第一步 HRA 任务梯度为 0；
   主通路先学会 `out`，`gamma` 随后打开。`validate.py` 用 4 步真实 BCE 检查 `gamma` 从第 0 步的 0 变为非零，
   `[MODULE-DIAG]` 记录 `update_rms/gamma_rms`；这不是失活，也不在训练途中手工开 `gamma`。
-- **均匀 3×3 质心与孤立小目标**：面积远小于 9 个像素的目标在区域低通 `L` 中会被稀释，`H` 保留其中心细节
-  但可能同时保留背景纹理。因此小目标结论必须看组件召回的分面积档与背景 FP，而不是只看总 F1；
-  若 `E_LOW` 的小目标召回明显下降，按失败处理。
-- **语义门下限**：`G = 0.25 + 0.75σ(g)` 至少保留 25%，抑制能力有限；诊断记录 `gate_mean/gate_min`，
-  若 gate 长期贴近 0.25 说明语义条件未学会，需在报告中说明而不是当作有效抑制。
+- **中心加权质心与孤立小目标**：v2 把均匀 3×3 改为固定中心加权核（中心权重 0.25，均匀为 0.111），
+  减轻区域低通对孤立小目标的稀释，但 3×3 窗口本身仍不足以覆盖大面积目标；`H` 保留中心细节，也可能
+  同时保留背景纹理。因此小目标结论必须看组件召回的分面积档与背景 FP，而不是只看总 F1；
+  若 `E_LOW` 的小目标召回明显下降，按失败处理。多尺度窗口是后续消融，不与本轮同时改。
+- **语义门下限**：`G = 0.25 + 0.75σ(g)` 至少保留 25%，抑制能力有限；诊断记录 `gate_mean/gate_min`、
+  `gate_change_mean/gate_background_mean`，若 gate 长期贴近 0.25 或背景门控不低于变化门控，说明语义条件
+  未学会，需在报告中说明而不是当作有效抑制。
+- **写回位置（v2 修订）**：v1 把 `ΔF` 加到 FineRefine 最后一个 SiLU 之后，其后只有线性 `1×1→1`，因此
+  `W(F+ΔF)+b = WF+b+WΔF`，等价于 logits 残差。v2 把 `ΔF` 加到 `DW3×3` 之前，更新先经过空间卷积、
+  BatchNorm 与 SiLU，再进入线性头；`test_update_is_not_a_linear_logit_residual` 用同一 `ΔF` 作用于
+  两个不同 `hidden` 检查输出变化不同，确认不再可被单一线性映射吸收。该检查是结构性质的单元测试，
+  不等于训练后精度收益。
 
 ## 7. 产物与命令
 
