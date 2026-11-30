@@ -1,3 +1,13 @@
+# 2026-11-30 · CASA-MinorGoal / Run13 起跑（HRA-LSD，GPU0 两槽）
+
+- 代码与预检：提交 `a2eeb2c`（小目标账本/全 val 诊断/小目标门）、`f5718bd`（组件召回改走一次 CPU 拷贝、补 gamma_rms/gamma_max），`bootstrap` 冻结 runtime `f5718bd`（30 文件，146 KB）。
+- 服务器预检（`prepare.py --fold-device cuda`）：单测 17 项 + `[VALIDATE] Run13 audit passed`；8 臂 smoke；`[PREPARE] fold ... maxdiff=1.192e-07...2.384e-07 binary=0`；`[READY] Run13 audit and smoke tests passed: 8 arms, 16 jobs on GPUs (0,)`；参数 CTRL 2,072,276/2,025,667、三臂 2,075,476/2,028,867。
+- GPU 状态：GPU0 有他人的 8.3 GB 小任务（0% 利用率），GPU1 被外部 `train_sdf.py` 占 32 GB（不碰）；两槽各 reservation 10,000/11,200 MiB，启动后 GPU0 约 29.6 GB / 63%。
+- 队列 2026-11-30 11:55 起跑（GPU0，`MINOR_GPUS=0 MINOR_SLOTS=2`）：`[START] CTRL-2334/SYSU`、`CTRL-2335/SYSU`；日志 `/home/yqwang/outputs/CASA-CD/CASA-MinorGoal/Run13/pipeline.log`。顺序：SYSU 4 臂 → LEVIR 4 臂，共 16 项。
+- 早期健康度：step 600–700 正常；epoch 0 val F1 CTRL-2334 0.7818、CTRL-2335 0.7739，epoch 时间 124–128 s（GPU 共享，比 Run12R 的 ~107 s 慢）。
+- ETA：按当前速度 SYSU 约 3.8 h/条、LEVIR 约 7 h/条，8 个两槽波次合计约 40–44 h（外部任务结束时可能加快）。
+- 口径不变：val 选模、TEST 只描述；最终裁决用 val `best_selection_f1` + 小目标门；不手动开 γ、不中途改协议。
+
 # 2026-11-30 · CASA-MinorGoal / Run13 准备（HRA-LSD，语义约束的局部变化分解）
 
 - 用户 m02258：停 Run12R，按 `docs/temporary/CASA-CD_MinorGoal_Run13_HRA语义约束双曲局部差分与训练执行方案.md` 把 `models/` 收敛为 Run13 最简树、新建 `train_scripts/CASA-MinorGoal/Run13/` 并推送 GitHub；本轮仅在本地改码与预检，**训练尚未启动**。
