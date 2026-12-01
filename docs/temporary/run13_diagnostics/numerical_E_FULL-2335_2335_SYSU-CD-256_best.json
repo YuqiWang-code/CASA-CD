@@ -1,0 +1,27 @@
+{
+  "checks": [
+    {
+      "centroid_manifold_max_error": 6.661338147750939e-16,
+      "fp64_formula_high_relative_error": 5.890124516458945e-09,
+      "fp64_formula_low_relative_error": 1.2084435621666333e-08,
+      "fp64_vs_fp32_distance_max_rel_error": 0.0,
+      "high_reference_relative_error": 1.1550868058821304e-07,
+      "low_reference_relative_error": 1.4158381176643806e-07,
+      "min_xi": 0.0020169721629659243,
+      "negative_xi_ratio": 0.0,
+      "radius_p50": 0.719396870961468,
+      "reconstruction_relative_error": 7.244313884736236e-08,
+      "samples": 32768
+    }
+  ],
+  "divergence": {
+    "high_cosine_mean": 0.9957374090403318,
+    "high_relative_mean": 0.10264010455086828,
+    "low_cosine_mean": 0.9988930518627167,
+    "low_relative_mean": 0.1805269669406116
+  },
+  "pair": {
+    "counterfactual": "lorentz",
+    "native": "euclidean"
+  }
+}

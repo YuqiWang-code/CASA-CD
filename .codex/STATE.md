@@ -1,3 +1,18 @@
+# 2026-12-01 · Run13 停训与 pre-Run14 诊断（四项测试，SYSU best 为主）
+
+- 停训：Run13 `pipeline.py` 与两条训练进程已 `kill -TERM`，GPU0 上他人任务未动；已完成 14 项 TEST 区块保留（缺 `H_FULL-2334/LEVIR`、`H_FULL-2335/LEVIR`）。
+- 诊断工作区：`/home/yqwang/outputs/CASA-CD/CASA-MinorGoal/Run13/analysis/pre_run14/`（脚本 `scripts/`，结果 `branch/ discrimination/ geometry/ baseline/ figures/ inventory/`），源码用冻结 runtime（Run13 `911b740`、Run12R 对照），不在训练目录写任何文件；只用 train/val、阈值固定 0.5、未折叠。
+- 覆盖：SYSU best 四臂×两 seed（branch 8、discrimination 6、geometry 4）、baseline（Run13 vs Run12R CTRL 初始化/曲线/通道/激活/数据分布）、figures 27 张；SYSU last 与 LEVIR 诊断未跑（用户未要求，报告已注明）。
+- 关键结果（SYSU val 4000 图，best）：
+  - 分支贡献：HRA 条件贡献 `full−no_hra` 均值 **+0.034 pp**、最大 +0.114 pp（H_FULL-2334），两 seed 不同向；FineRefine 原特征 `full−no_fine` 均值 **−0.006 pp**；`coarse_only` 常略高于 full。反事实关闭 HRA / 门控（H_off、L_off、gate 常数/空间关闭/semantic off）对 F1 影响 ≤0.0009 pp。
+  - 判别性：prob_native change AUC 0.96；L 0.67、H 0.51；tiny slice 上 L 0.41、H 0.30、prob_native 0.27（128² 邻域口径，相邻背景更易被判变化）；edge 上 L 0.65、H 0.51。
+  - 几何：同权重 E↔H 互换 F1 差 ≤0.0001 pp（小目标/背景 FP 同），但 E/H 的 low/high 相对差 0.07–0.18、余弦 0.996–0.9995；半径 p50 0.60–0.78、负 xi 0。
+  - 基线：Run13 与 Run12R CTRL 同 seed 初始化 state_dict 指纹逐位相同、初始 logits 差 0；manifest 仅 3 键不同（protocol、auxiliary_weights.geometric_retrieval、context_axis）；SYSU val best F1 Run13 0.8135/0.8133 vs 旧 0.8148/0.8168（−0.13/−0.35 pp），LEVIR 相当。
+  - 几何数值：冻结 FP64 split 与独立参考（显式质心/Log/PT）相对误差 1.6e−8（参考近零级数阈值差异），FP32 与 FP64 距离最大相对差 0；质心流形偏差 6.7e−16；重构误差 7.6e−8。
+- 结论：当前读出下 Run13 HRA 没有可测任务贡献，双曲几何没有独立价值；细节读出（HRA 与原 FineRefine）在 val 上均无正贡献，属共同底座问题；SYSU CTRL 下降不能归因于构造/RNG，量级与训练噪声兼容但需更多 seed 确认。不据 TEST 选结构。
+- 产物：`docs/temporary/CASA-MinorGoal_Run13_preRun14_diagnostics.md`（报告全文）、`docs/temporary/run13_diagnostics/`（紧凑 CSV/JSON 快照）、`tools/CASA-MinorGoal/Run13_diagnostics/`（可复跑脚本含 `test_diagnostics.py` 15 项单测）。
+- 未做：Run14 方案与训练；SYSU last / LEVIR 全量诊断；GPU0 他人任务未干扰。
+
 # 2026-12-01 · Run13 训练进行中（13/16）与阶段性结果快照
 
 - 队列在 GPU1 双槽运行；16 项完成 13 项、0 失败。剩余 `E_FULL-2335/LEVIR`、`H_FULL-2334/LEVIR`、`H_FULL-2335/LEVIR`，预计 12 月 1 日 18:00–19:00 收尾。
