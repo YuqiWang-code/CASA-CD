@@ -41,7 +41,7 @@ A,B 256² → 共享 MobileNetV2 → stem 16ch@128², F1 24ch@64², F2 32ch@32²
         → DiffGuide(D1..D4) → G1..G4（训练专用 1ch 面积监督）
         → DCR → d1 64ch@64² .. d4 64ch@8²
         → S_s = SiLU(P_sem(d_s))，P_sem 为共享 64→32 1×1（bias 有）
-        → U = bilinear(S1, 128²)                      16→32 通道 @128²
+        → U = bilinear(S1, 128²)                      d1 64ch@64² → S1 32ch@64² → 128²
         → T0 = (T_AB + T_BA)/2                        BiTemporalSpatialRep(16→32) @128²
         → R  = SiLU(Conv1×1(12→16, PixelUnshuffle₂(|A−B|)))   @128²
         → C  = STRAC(S_A, S_B, F1/F2, U, G1/G2)       32ch @128²
@@ -52,7 +52,8 @@ A,B 256² → 共享 MobileNetV2 → stem 16ch@128², F1 24ch@64², F2 32ch@32²
 
 - `BiTemporalSpatialRep(cin, 32)`：`TemporalRep1x1(cin,32)`（可重参数化的
   `cat`/`sum`/`diff` 三分支）→ SiLU → `RepDW3(32)`（可重参数化的 3×3 深度卷积）；
-  A→B 与 B→A 两个方向在同一 batch 内成对计算，最后取平均。
+  A→B 与 B→A 两个方向在同一 batch 内成对计算；这里的“取平均”只发生在
+  `BiTemporalSpatialRep` 内部（T0 与时相值），STRAC 的两个方向输出是各自检索后再平均。
 - `STRAC`（`model/layers/strac.py`）：
   - Q：`LN32(P_Q([LN16(S_t), U, coord128]))`，`P_Q: 50→32`，两日期共享；
   - K：`LN32(P_K^s([LN(F_s,t), coord_s]))`，`P_K^1: 26→32`、`P_K^2: 34→32`，两日期共享，
@@ -60,19 +61,21 @@ A,B 256² → 共享 MobileNetV2 → stem 16ch@128², F1 24ch@64², F2 32ch@32²
   - 压缩：`z_i = clip((g_i − ḡ)/max(sqrt(mean((g−ḡ)²)+1e-6), 0.25), −3, 3)`，
     `w⁺ = softmax(z)`、`w⁻ = softmax(−z)`，同组权重同时用于两个日期的 K 和两个方向的 V；
   - 窗口：128² 切成 8×8 个 16×16 query 窗口；64² 的对应 8×8 区域 = 2×2 个 4×4 cell
-    → 8 个局部 token；96/32 级给 32 个全局 token，所有窗口共享；
+    → 8 个局部 token；32² 级（F2/d2）给 32 个全局 token（4×4 cell × 2 原型），所有窗口共享；
   - 方向：Q_A→K_B/V_AB 与 Q_B→K_A/V_BA，合并后取平均，`P_O: 32→32`，回写 128²；
   - `F.scaled_dot_product_attention`，dropout 0，缩放只有 1/√8，chunk_windows=8；
   - `--kv-mode fixed` 用棋盘格 `z_ij=(−1)^(i+j)` 替代变化引导，其余逐位相同；
   - `--source-rep plain` 关闭 V 的双向时相重参数化分支，其余逐位相同。
 - SSR：`P_fuse` 为 1×1 无 bias + BN；`P_out` 为 1×1 32→4；主 logits 直接由
   PixelShuffle 产生，不做双线性上采样、不加 coarse 残差、没有零初始化门。
-  新增头一律 Kaiming 均匀初始化、bias 0。
+  新增 conv 用 PyTorch 默认 bias、Kaiming 主路初始化；重参数化辅助分支沿用
+  `skip_init` 零初始化。`P_fuse` 的前 80 列由专用生成器（种子 0x5F0）生成，
+  新增 32 列用种子 0x5F1 并缩放到公共列标准差的 0.25 倍。
 - REFINE 臂构建 SSR 时不建 C 列（80 输入）也不建任何 STRAC 参数。
 - LEGACY 臂保留 Run13 的 FineRefine（coarse logits + `1×1(1+32 stem)→BN→SiLU→
   DW3×3→BN→SiLU→1×1(零初始化)`），作为同协议对照。
 - guide：`DiffGuide` 对四级 `D_s` 做 `LayerNorm + 1×1→1`，面积 BCE，系数 0.1；
-  训练专用，`predict()` 不执行。
+  训练时四级都算；`predict()` 只在 change 臂计算 G1/G2（两级），用于压缩分配。
 
 ## 3. 臂
 
@@ -93,7 +96,8 @@ A,B 256² → 共享 MobileNetV2 → stem 16ch@128², F1 24ch@64², F2 32ch@32²
 - 损失不变：四级 BCE+Dice 加权 (1, .5, .25, .125) + 0.1 × guide 面积 BCE。
 - 选模口径 `--selection-split val`（默认），TEST 只作报告；`independent_test` 记 True。
 - 初始化公平性：同种子下 5 个臂的 encoder/tar/DCR/head/guide 初值逐位相同；
-  SSR 与 STRAC 在独立 `fork_rng` 中构建；`P_fuse` 前 80 列在 80 输入与 112 输入之间
+  STRAC 在独立 `fork_rng(context_seed)` 中构建；SSR 的 `P_fuse` 用 `skip_init` 加
+  固定种子（0x5F0/0x5F1）生成，因此不消耗 context 的 RNG；`P_fuse` 前 80 列在 80 输入与 112 输入之间
   逐位相同，新增 32 列标准差取公共列的 0.25 倍；`plain` 与 `rep` 的主路初始化相同。
 
 ## 4. 门限（只用 VAL，配对种子）

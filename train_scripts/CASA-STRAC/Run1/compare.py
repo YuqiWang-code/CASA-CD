@@ -1,32 +1,23 @@
-"""Pre-registered Run1 verdict computed on validation, never on TEST.
+"""Compare the CASA-STRAC / Run1 arms with the pre-registered verdicts.
 
-The training protocol selects the best epoch by validation F1 at 0.5 and stores
-``best_selection_f1`` in ``result.json``.  Structural decisions therefore use
-that number; TEST is reported for the frozen checkpoint only.
+Every gate in ``config.LIMITS`` is evaluated **per seed and per dataset**: the
+protocol pre-registers a threshold for each library, and a contrast passes only
+when every (dataset, seed) cell clears its threshold.  Averages are reported for
+reading but never decide a verdict, so one run cannot mask the other.
 
-Gates (both seeds must move in the same direction):
+Sections
+--------
+* validation F1 table (raw values, per seed);
+* the five pre-registered contrasts (SSR, attention, guide prototypes,
+  reparameterized values, final) with the per-seed deltas and their verdict;
+* edge protection (BF1@2 gain and BF1@1 floor, per seed and library);
+* tiny-object protection (component/pixel recall and background FP, per seed);
+* the final roll-up: the final contrast passes only when the SSR, attention,
+  guide, value and final gates and both protection gates pass;
+* the descriptive TEST table parsed from the log's own ``TEST RESULTS`` block.
 
-* ``REFINE - LEGACY`` >= 0.36 pp: does the sub-pixel head alone help?
-* ``STRAC_FULL - REFINE`` >= 0.36 pp: the attention stage on top of SSR;
-* ``STRAC_FULL - STRAC_FIXED`` >= 0.36 pp: guide-driven prototypes instead of a
-  checkerboard;
-* ``STRAC_FULL - STRAC_PLAIN`` >= 0.36 pp: reparameterised value source;
-* ``candidate - LEGACY`` >= 0.59 pp (``FINAL_GATE``) on the primary library,
-  both seeds positive, and >= -0.36 pp on the other library;
-* attention axis (``ATTENTION_GATE``): ``STRAC_FULL - REFINE`` on the primary
-  library must be positive for both seeds and the other library may not drop
-  by more than one noise unit;
-* edge gate (``EDGE_GATE``): paired boundary F1 at radius 2 must gain
-  0.36 pp on the primary library, radius 1 may not fall behind the control,
-  and the other library may not lose more than 0.36 pp at radius 2;
-* tiny-object protection on validation (``SMALL_OBJECT_GATE``): component and
-  pixel recall of the 1-16 px stratum may drop by at most 1.00 pp and the
-  background false-positive rate may rise by at most 0.05 pp against the
-  control on both libraries.  A candidate that clears the F1 gates but fails
-  this one is reported as blocked, never as a pass.
-
-Each delta is paired by ``(dataset, seed)``.  A missing seed is
-``pending_or_unpaired`` and no verdict is invented.
+A missing result is ``pending``: it never becomes a pass, and the TEST table is
+descriptive only -- it cannot select or promote an arm.
 """
 import argparse
 import json
@@ -36,9 +27,15 @@ from pathlib import Path
 import config as C
 
 BLOCK = re.compile(r"=== TEST RESULTS ===(.*?)=== END TEST RESULTS ===", re.S)
-TEST_F1 = re.compile(r"F1=([0-9.]+)")
-EPOCH = re.compile(r"\[BEST-EPOCH\]\s*(\d+)")
-REQUIRED_SEEDS = set(C.SEEDS)
+METRIC_LINE = re.compile(
+    r"Recall=(?P<recall>[0-9.]+) \| Precision=(?P<precision>[0-9.]+) \| "
+    r"OA=(?P<oa>[0-9.]+) \| F1=(?P<f1>[0-9.]+) \| IoU=(?P<iou>[0-9.]+) \| "
+    r"Kappa=(?P<kappa>[0-9.]+)")
+TOTAL_PARAMS = re.compile(r"\[TOTAL-PARAMS\]\s*([0-9.]+)")
+TRAINABLE_PARAMS = re.compile(r"\[TRAINABLE-PARAMS\]\s*([0-9.]+)")
+BEST_EPOCH = re.compile(r"\[BEST-EPOCH\]\s*(\d+)")
+SMALL_METRICS = ("component_recall", "pixel_recall", "background_fp")
+STATUS_ORDER = {"pass": 0, "pending": 1, "fail": 2}
 
 
 def _json(directory, name):
@@ -48,399 +45,333 @@ def _json(directory, name):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _pp(value):
+    return None if value is None else round(float(value) * 100, 4)
+
+
 def read_validation(directory):
+    """Best validation epoch of this run, or None when the artifact is incomplete."""
     payload = _json(directory, "result.json")
     if payload is None or payload.get("best_selection_f1") is None:
         return None
     if payload.get("selection_split") != "val":
         return None
-    return dict(val_f1=round(float(payload["best_selection_f1"]) * 100, 4),
-                best_epoch=payload.get("best_epoch"),
-                protocol=payload.get("protocol"),
-                independent_test=payload.get("independent_test"),
-                spatial=payload.get("validation_spatial_diagnostics"))
+    spatial = payload.get("validation_spatial_diagnostics") or {}
+    components = spatial.get("components") or {}
+    stratum = (components.get("by_area") or {}).get(C.SMALL_OBJECT_GATE["stratum"]) or {}
+    background = components.get("background") or {}
+    return dict(
+        val_f1=round(float(payload["best_selection_f1"]) * 100, 4),
+        best_epoch=payload.get("best_epoch"),
+        protocol=payload.get("protocol"),
+        independent_test=payload.get("independent_test"),
+        boundary={radius: _pp((spatial.get(f"boundary_{radius}px") or {}).get("F1"))
+                  for radius in C.EDGE_GATE["radii"]},
+        tiny=dict(component_recall=_pp(stratum.get("component_recall")),
+                  pixel_recall=_pp(stratum.get("pixel_recall")),
+                  background_fp=_pp(background.get("fp_rate"))),
+        detected=stratum.get("detected"), total=stratum.get("total"),
+        coverage=stratum.get("coverage"))
 
 
 def read_test(directory):
-    """TEST description of the frozen checkpoint (0.5 threshold)."""
+    """Descriptive TEST block of the same run; parsed only when complete."""
     path = Path(directory) / "train_log.txt"
-    result = _json(directory, "result.json") or {}
-    if not path.is_file():
+    payload = _json(directory, "result.json")
+    if not path.is_file() or payload is None:
         return None
     blocks = BLOCK.findall(path.read_text(encoding="utf-8", errors="replace"))
     if not blocks:
         return None
-    f1 = TEST_F1.search(blocks[-1])
-    if f1 is None:
+    block = blocks[-1]
+    metrics = METRIC_LINE.search(block)
+    total = TOTAL_PARAMS.search(block)
+    trainable = TRAINABLE_PARAMS.search(block)
+    epoch = BEST_EPOCH.search(block)
+    if metrics is None or total is None or trainable is None or epoch is None:
         return None
-    epoch = EPOCH.search(blocks[-1])
-    metrics = result.get("metrics") or {}
-    return dict(test_f1=round(float(f1.group(1)) * 100, 4),
-                best_epoch=int(epoch.group(1)) if epoch else result.get("best_epoch"),
-                threshold=result.get("test_threshold"),
-                recall=round(float(metrics.get("recall", metrics.get("Recall", 0))) * 100, 2),
-                precision=round(float(metrics.get("precision", metrics.get("Precision", 0))) * 100, 2),
-                oa=round(float(metrics.get("OA", 0)) * 100, 2),
-                iou=round(float(metrics.get("IoU", 0)) * 100, 2),
-                kappa=round(float(metrics.get("Kappa", 0)) * 100, 2),
-                total_params_m=result.get("total_params_m"),
-                deploy_params_m=result.get("deploy_params_m"))
+    if payload.get("protocol") != C.PROTOCOL:
+        return None
+    return dict(test_f1=round(float(metrics.group("f1")) * 100, 4),
+                recall=round(float(metrics.group("recall")) * 100, 4),
+                precision=round(float(metrics.group("precision")) * 100, 4),
+                oa=round(float(metrics.group("oa")) * 100, 4),
+                iou=round(float(metrics.group("iou")) * 100, 4),
+                kappa=round(float(metrics.group("kappa")) * 100, 4),
+                deploy_params_m=float(total.group(1)),
+                trainable_params_m=float(trainable.group(1)),
+                best_epoch=int(epoch.group(1)),
+                threshold=payload.get("test_threshold"))
+
+
+def _system(arm):
+    spec = C.BASE_ARMS[C.base_of(arm)]
+    return (spec["module"], spec.get("kv_mode"), spec.get("source_rep"))
+
+
+def read_run(root, arm, dataset, seed):
+    """One (arm, dataset, seed) cell, plus the structural problems of its manifest."""
+    directory = Path(root) / arm / dataset
+    problems = []
+    manifest = _json(directory, "run_manifest.json")
+    if manifest is not None:
+        module, kv_mode, source_rep = _system(arm)
+        if manifest.get("protocol") != C.PROTOCOL:
+            problems.append(f"protocol {manifest.get('protocol')!r}")
+        if manifest.get("module") != module:
+            problems.append(f"module {manifest.get('module')!r}")
+        if kv_mode is not None and manifest.get("kv_mode") != kv_mode:
+            problems.append(f"kv_mode {manifest.get('kv_mode')!r}")
+        if source_rep is not None and manifest.get("source_rep") != source_rep:
+            problems.append(f"source_rep {manifest.get('source_rep')!r}")
+        if int(manifest.get("seed", -1)) != seed:
+            problems.append(f"seed {manifest.get('seed')!r}")
+        if manifest.get("selection_split") != "val":
+            problems.append(f"selection_split {manifest.get('selection_split')!r}")
+        steps = int(manifest.get("actual_steps") or 0)
+        if steps < C.steps_for(arm):
+            problems.append(f"actual_steps {steps} < {C.steps_for(arm)}")
+    return dict(arm=arm, validation=read_validation(directory), test=read_test(directory),
+                manifest=manifest, problems=problems)
 
 
 def collect(root):
     rows = {}
     for dataset in C.DATASETS:
         for base in C.BASE_ORDER:
-            per_seed = {}
+            cells = {}
             for seed in C.SEEDS:
                 arm = C.arm_name(base, seed)
-                directory = Path(root) / arm / dataset
-                per_seed[seed] = dict(arm=arm, validation=read_validation(directory),
-                                      test=read_test(directory))
-            rows[(base, dataset)] = per_seed
+                cells[seed] = read_run(root, arm, dataset, seed)
+                if cells[seed]["manifest"] is None:
+                    cells[seed]["problems"].append("missing run_manifest.json")
+            rows[(base, dataset)] = cells
     return rows
 
 
-def paired_delta(rows, base, dataset, versus):
-    candidate, reference = rows[(base, dataset)], rows[(versus, dataset)]
-    deltas, missing = {}, []
-    for seed in C.SEEDS:
-        left, right = candidate[seed]["validation"], reference[seed]["validation"]
-        if left is None or right is None:
-            missing.append(seed)
-            continue
-        deltas[seed] = round(left["val_f1"] - right["val_f1"], 4)
-    if missing:
-        return dict(deltas=deltas, mean=None, same_positive=False, pending=missing,
-                    status="pending_or_unpaired")
-    mean = round(sum(deltas.values()) / len(deltas), 4)
-    return dict(deltas=deltas, mean=mean, same_positive=all(value > 0 for value in deltas.values()),
-                pending=[], status="paired")
-
-
-def verdict(delta, gate):
-    if delta["status"] != "paired":
-        return "pending_or_unpaired"
-    mean = delta["mean"]
-    if mean >= gate["minimum"] and delta["same_positive"]:
-        return f"pass (mean {mean:+.2f} >= {gate['minimum']:.2f}, both seeds positive)"
-    if abs(mean) <= gate["noise"]:
-        return f"inside noise (|{mean:+.2f}| <= {gate['noise']:.2f})"
-    if mean <= -gate["minimum"]:
-        return f"worse (mean {mean:+.2f} <= -{gate['minimum']:.2f})"
-    return f"directional only (mean {mean:+.2f}, seeds not both positive)"
-
-
-def contrast_verdict(rows, item):
-    """Primary library needs the effect; the other library has a floor."""
-    primary = paired_delta(rows, item["candidate"], C.DATASETS[0], item["versus"])
-    other = paired_delta(rows, item["candidate"], C.DATASETS[1], item["versus"])
-    if primary["status"] != "paired" or other["status"] != "paired":
-        note = "pending_or_unpaired"
-    elif other["mean"] < C.FINAL_GATE["other_dataset_floor"]:
-        note = (f"fail: {C.DATASETS[1]} delta {other['mean']:+.2f} < "
-                f"{C.FINAL_GATE['other_dataset_floor']:+.2f}")
-    elif primary["mean"] >= item["minimum"] and primary["same_positive"]:
-        note = (f"pass (mean {primary['mean']:+.2f} >= {item['minimum']:.2f}, "
-                f"both seeds positive; {C.DATASETS[1]} {other['mean']:+.2f})")
-    elif abs(primary["mean"]) <= item["noise"]:
-        note = f"inside noise (mean {primary['mean']:+.2f})"
-    else:
-        note = (f"directional only (mean {primary['mean']:+.2f}, "
-                f"both seeds positive: {primary['same_positive']})")
-    return dict(primary=primary, other=other, verdict=note)
-
-
-SMALL_METRICS = ("component_recall", "pixel_recall", "background_fp")
-
-
-def _small_object_values(rows, base, dataset, seed):
-    """Tiny-object metrics (pp) of the selected val epoch, or None if absent."""
-    item = rows[(base, dataset)][seed]["validation"]
-    if not item:
+def _value(cell, reader):
+    entry = cell["validation"]
+    if entry is None:
         return None
-    spatial = item.get("spatial") or {}
-    components = spatial.get("components") or {}
-    stratum = (components.get("by_area") or {}).get(C.SMALL_OBJECT_GATE["stratum"])
-    background = components.get("background") or {}
-    if not stratum:
-        return None
-
-    def percent(value):
-        return None if value is None else round(float(value) * 100, 4)
-
-    return dict(component_recall=percent(stratum.get("component_recall")),
-                pixel_recall=percent(stratum.get("pixel_recall")),
-                background_fp=percent(background.get("fp_rate")))
+    return reader(entry)
 
 
-def small_object_delta(rows, base, dataset, versus=None):
-    """Paired candidate-minus-control deltas of the tiny-object metrics."""
-    versus = versus or C.SMALL_OBJECT_GATE["versus"]
-    deltas = {name: {} for name in SMALL_METRICS}
+def val_f1(entry):
+    return entry["val_f1"]
+
+
+def boundary(radius):
+    return lambda entry: entry["boundary"][radius]
+
+
+def tiny(metric):
+    return lambda entry: entry["tiny"][metric]
+
+
+def per_seed(rows, candidate, versus, dataset, reader):
+    """Candidate-minus-reference for every seed; ``None`` where a run is missing."""
+    deltas = {}
     for seed in C.SEEDS:
-        left = _small_object_values(rows, base, dataset, seed)
-        right = _small_object_values(rows, versus, dataset, seed)
-        if (left is None or right is None
-                or any(left[name] is None or right[name] is None for name in SMALL_METRICS)):
-            return dict(deltas=deltas, mean={name: None for name in SMALL_METRICS},
-                        pending=list(C.SEEDS), status="pending_or_unpaired")
-        for name in SMALL_METRICS:
-            deltas[name][seed] = round(left[name] - right[name], 4)
-    mean = {name: round(sum(values.values()) / len(values), 4)
-            for name, values in deltas.items()}
-    return dict(deltas=deltas, mean=mean, pending=[], status="paired")
+        left = _value(rows[(candidate, dataset)][seed], reader)
+        right = _value(rows[(versus, dataset)][seed], reader)
+        deltas[seed] = None if left is None or right is None else round(left - right, 4)
+    return deltas
 
 
-def small_object_verdict(rows, base):
-    """The tiny-object gate has to hold on every library."""
-    gate = C.SMALL_OBJECT_GATE
-    per_dataset = {dataset: small_object_delta(rows, base, dataset)
-                   for dataset in C.DATASETS}
-    if any(item["status"] != "paired" for item in per_dataset.values()):
-        return per_dataset, "pending_or_unpaired"
-    failures = []
-    for dataset, item in per_dataset.items():
-        if item["mean"]["component_recall"] < gate["recall_floor"]:
-            failures.append(f"{dataset} component recall {item['mean']['component_recall']:+.2f} < "
-                            f"{gate['recall_floor']:+.2f}")
-        if item["mean"]["pixel_recall"] < gate["recall_floor"]:
-            failures.append(f"{dataset} pixel recall {item['mean']['pixel_recall']:+.2f} < "
-                            f"{gate['recall_floor']:+.2f}")
-        if item["mean"]["background_fp"] > gate["background_fp_ceiling"]:
-            failures.append(f"{dataset} background FP {item['mean']['background_fp']:+.2f} > "
-                            f"{gate['background_fp_ceiling']:+.2f}")
-    if failures:
-        return per_dataset, "fail: " + "; ".join(failures)
-    return per_dataset, "pass (both libraries stay within the tiny-object floor)"
+def _format(deltas):
+    return " / ".join("pending" if value is None else f"{value:+.2f}"
+                      for value in deltas.values())
 
 
-def _boundary_f1(rows, base, dataset, seed, radius):
-    item = rows[(base, dataset)][seed]["validation"]
-    if not item:
-        return None
-    entry = (item.get("spatial") or {}).get(f"boundary_{radius}px") or {}
-    value = entry.get("F1")
-    return None if value is None else round(float(value) * 100, 4)
+def contrast(rows_holder, item):
+    """Per-seed evaluation of one pre-registered contrast."""
+    rows = rows_holder
+    name = item["name"]
+    limits = C.LIMITS[name]
+    cells, failures, pending = {}, [], []
+    for dataset, threshold in zip(C.DATASETS, limits):
+        deltas = per_seed(rows, item["candidate"], item["versus"], dataset, val_f1)
+        cells[dataset] = deltas
+        for seed, value in deltas.items():
+            if value is None:
+                pending.append(f"{dataset}/{seed}")
+            elif value < threshold:
+                failures.append(f"{dataset}/{seed} {value:+.2f} < {threshold:+.2f}")
+    status = "pending" if pending else ("fail" if failures else "pass")
+    return dict(name=name, candidate=item["candidate"], versus=item["versus"],
+                minimum=item["minimum"], limits=limits, cells=cells,
+                failures=failures, pending=pending, status=status)
 
 
-def edge_delta(rows, base, dataset, radius, versus=None):
-    versus = versus or C.EDGE_GATE["versus"]
-    deltas, missing = {}, []
-    for seed in C.SEEDS:
-        left = _boundary_f1(rows, base, dataset, seed, radius)
-        right = _boundary_f1(rows, versus, dataset, seed, radius)
-        if left is None or right is None:
-            missing.append(seed)
-            continue
-        deltas[seed] = round(left - right, 4)
-    if missing:
-        return dict(deltas=deltas, mean=None, same_positive=False, pending=missing,
-                    status="pending_or_unpaired")
-    mean = round(sum(deltas.values()) / len(deltas), 4)
-    return dict(deltas=deltas, mean=mean, same_positive=all(value > 0 for value in deltas.values()),
-                pending=[], status="paired")
-
-
-def edge_verdict(rows):
-    """BF1@2 has to improve; BF1@1 may not fall behind; the other library has a floor."""
+def edge(rows_holder):
+    """Boundary protection, per seed and library, from ``EDGE_GATE.limits``."""
     gate = C.EDGE_GATE
-    wide = {dataset: edge_delta(rows, gate["candidate"], dataset, gate["radius"])
-            for dataset in C.DATASETS}
-    tight = {dataset: edge_delta(rows, gate["candidate"], dataset, gate["floor_radius"])
-             for dataset in C.DATASETS}
-    if any(item["status"] != "paired" for item in (*wide.values(), *tight.values())):
-        return wide, tight, "pending_or_unpaired"
-    primary, other = C.DATASETS[0], C.DATASETS[1]
-    problems = []
-    if other in wide and wide[other]["mean"] < gate["other_dataset_floor"]:
-        problems.append(f"{other} BF1@{gate['radius']} {wide[other]['mean']:+.2f} < "
-                        f"{gate['other_dataset_floor']:+.2f}")
-    if tight[primary]["mean"] < gate["floor"]:
-        problems.append(f"{primary} BF1@{gate['floor_radius']} {tight[primary]['mean']:+.2f} "
-                        f"< {gate['floor']:+.2f}")
-    if problems:
-        return wide, tight, "fail: " + "; ".join(problems)
-    if wide[primary]["mean"] >= gate["minimum"] and wide[primary]["same_positive"]:
-        return wide, tight, (f"pass (BF1@{gate['radius']} {wide[primary]['mean']:+.2f} >= "
-                             f"{gate['minimum']:.2f}, both seeds positive; BF1@1 "
-                             f"{tight[primary]['mean']:+.2f}; {other} "
-                             f"{wide[other]['mean']:+.2f})")
-    return wide, tight, (f"directional only (BF1@{gate['radius']} "
-                         f"{wide[primary]['mean']:+.2f})")
+    cells, failures, pending = {}, [], []
+    for metric, limits in gate["limits"].items():
+        radius = int(metric.rsplit("_", 1)[-1])
+        cells[metric] = {}
+        for dataset, threshold in zip(C.DATASETS, limits):
+            deltas = per_seed(rows_holder, gate["candidate"], gate["versus"], dataset,
+                              boundary(radius))
+            cells[metric][dataset] = deltas
+            for seed, value in deltas.items():
+                if value is None:
+                    pending.append(f"{metric}/{dataset}/{seed}")
+                elif value < threshold:
+                    failures.append(f"{dataset}/{seed} {metric} {value:+.2f} < {threshold:+.2f}")
+    status = "pending" if pending else ("fail" if failures else "pass")
+    return dict(cells=cells, failures=failures, pending=pending, status=status)
 
 
-def columns(rows, base, dataset):
-    seeds = rows[(base, dataset)]
-    available = [seeds[seed]["validation"] for seed in C.SEEDS
-                 if seeds[seed]["validation"] is not None]
-    if len(available) != len(C.SEEDS):
+def small_object(rows_holder, candidate):
+    """Tiny-object protection of *candidate* relative to ``SMALL_OBJECT_GATE.versus``."""
+    gate = C.SMALL_OBJECT_GATE
+    limits = dict(component_recall=gate["recall_floor"],
+                  pixel_recall=gate["recall_floor"],
+                  background_fp=gate["background_fp_ceiling"])
+    cells, failures, pending = {name: {} for name in SMALL_METRICS}, [], []
+    for metric, threshold in limits.items():
+        for dataset in C.DATASETS:
+            deltas = per_seed(rows_holder, candidate, gate["versus"], dataset, tiny(metric))
+            cells[metric][dataset] = deltas
+            for seed, value in deltas.items():
+                if value is None:
+                    pending.append(f"{metric}/{dataset}/{seed}")
+                elif value > threshold:
+                    failures.append(f"{dataset}/{seed} {metric} {value:+.2f} > {threshold:+.2f}")
+    status = "pending" if pending else ("fail" if failures else "pass")
+    return dict(cells=cells, failures=failures, pending=pending, status=status,
+                coverage=gate["coverage"])
+
+
+def _rollup(*statuses):
+    if "fail" in statuses:
+        return "fail"
+    if "pending" in statuses:
         return "pending"
-    return f"{sum(item['val_f1'] for item in available) / len(available):.4f}"
+    return "pass"
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", default=str(C.ROOT))
-    parser.add_argument("--json", default=str(C.ROOT / "comparison_val.json"))
-    parser.add_argument("--markdown", default=str(C.ROOT / "comparison_val.md"))
-    parser.add_argument("--test-json", default=str(C.ROOT / "comparison_test.json"))
-    parser.add_argument("--test-markdown", default=str(C.ROOT / "comparison_test.md"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=str(C.ROOT), help="directory holding <arm>/<dataset>/")
     args = parser.parse_args()
+
     rows = collect(args.root)
+    print(f"[COMPARE] protocol={C.PROTOCOL} root={args.root}")
+    print("Verdicts are per seed and per dataset; an average never decides a gate.")
+    missing = [f"{C.arm_name(base, seed)}/{dataset}"
+               for dataset in C.DATASETS for base in C.BASE_ORDER
+               for seed in C.SEEDS if rows[(base, dataset)][seed]["validation"] is None]
+    print(f"Validation cells present: {len(C.DATASETS) * len(C.BASE_ORDER) * len(C.SEEDS) - len(missing)}"
+          f" / {len(C.DATASETS) * len(C.BASE_ORDER) * len(C.SEEDS)}")
+    if missing:
+        print("Pending cells: " + ", ".join(missing[:8]) + (" ..." if len(missing) > 8 else ""))
 
-    lines = ["# Run1 CASA-STRAC: pre-registered verdict", "",
-             "Verdicts use validation F1 of the selected epoch (`best_selection_f1`);",
-             "TEST is descriptive only. Every delta is paired by (dataset, seed).",
-             "Gates: REFINE vs LEGACY 0.36 pp, STRAC_FULL vs REFINE 0.36 pp,",
-             "STRAC_FULL vs STRAC_FIXED 0.36 pp, STRAC_FULL vs STRAC_PLAIN 0.36 pp,",
-             "final candidate vs LEGACY 0.59 pp; noise sigma 0.39 pp.", ""]
-    payload = dict(protocol=C.PROTOCOL, selection="val", reference=C.REFERENCE, rows=[])
-    for dataset in C.DATASETS:
-        lines += [f"## {dataset}", "",
-                  "| arm | val F1 (%) | vs | per-seed delta (pp) | mean delta (pp) | verdict |",
-                  "|---|---|---|---|---|---|"]
-        for base in C.BASE_ORDER:
-            value = columns(rows, base, dataset)
-            gate = C.GATES.get(base)
-            if gate is None:
-                lines.append(f"| {base} | {value} | - | - | - | reference |")
-                payload["rows"].append(dict(dataset=dataset, arm=base, val_f1=value,
-                                            versus=None, deltas=None, mean=None,
-                                            verdict="reference"))
-                continue
-            delta = paired_delta(rows, base, dataset, gate["versus"])
-            cells = ", ".join(f"{seed}:{value:+.3f}" for seed, value in delta["deltas"].items()) or "-"
-            mean_text = f"{delta['mean']:+.4f}" if delta["mean"] is not None else "pending"
-            note = verdict(delta, gate)
-            lines.append(f"| {base} | {value} | {gate['versus']} | {cells} | {mean_text} | {note} |")
-            payload["rows"].append(dict(dataset=dataset, arm=base, val_f1=value,
-                                        versus=gate["versus"], deltas=delta["deltas"],
-                                        mean=delta["mean"], same_positive=delta["same_positive"],
-                                        verdict=note))
-        lines.append("")
-
-    # pre-registered single-axis contrasts, each with both libraries
-    lines += ["## Pre-registered contrasts", "",
-              "| contrast | candidate | vs | SYSU per-seed | SYSU mean | LEVIR mean | verdict |",
-              "|---|---|---|---|---|---|---|"]
-    contrast_payload = {}
-    for item in C.CONTRASTS:
-        result = contrast_verdict(rows, item)
-        contrast_payload[item["name"]] = dict(candidate=item["candidate"],
-                                              versus=item["versus"], **result)
-        primary, other = result["primary"], result["other"]
-        cells = ", ".join(f"{seed}:{value:+.3f}" for seed, value in primary["deltas"].items()) or "-"
-        left = f"{primary['mean']:+.4f}" if primary["mean"] is not None else "pending"
-        right = f"{other['mean']:+.4f}" if other["mean"] is not None else "pending"
-        lines.append(f"| {item['name']} | {item['candidate']} | {item['versus']} | {cells} | "
-                     f"{left} | {right} | {result['verdict']} |")
-    lines.append("")
-    payload["contrasts"] = contrast_payload
-
-    # edge gate: BF1@2 gain, BF1@1 floor, other library floor
-    gate = C.EDGE_GATE
-    wide, tight, edge_note = edge_verdict(rows)
-    lines += ["## Edge gate (validation, candidate minus control)", "",
-              "| dataset | BF1@1 per-seed | BF1@2 per-seed | BF1@2 mean |",
-              "|---|---|---|---|"]
-    for dataset in C.DATASETS:
-        cells = ", ".join(f"{seed}:{value:+.3f}" for seed, value in wide[dataset]["deltas"].items()) or "-"
-        near = ", ".join(f"{seed}:{value:+.3f}" for seed, value in tight[dataset]["deltas"].items()) or "-"
-        mean_text = f"{wide[dataset]['mean']:+.4f}" if wide[dataset]["mean"] is not None else "pending"
-        lines.append(f"| {dataset} | {near} | {cells} | {mean_text} |")
-    lines += ["", f"**Verdict:** {edge_note}", ""]
-    payload["edge_gate"] = dict(radius=gate["radius"], floor_radius=gate["floor_radius"],
-                                per_dataset=wide, tight=tight, verdict=edge_note)
-
-    # small-object protection gate (val): an F1 gain that costs tiny-object recall
-    # must not pass, so it is checked before the module-level gate.
-    gate = C.SMALL_OBJECT_GATE
-    small_notes, small_payload = {}, {}
-    lines += ["## Small-object gate (val, candidate minus control)", "",
-              f"Stratum {gate['stratum']} px, coverage >= {gate['coverage']:.2f}; "
-              f"component/pixel recall floors {gate['recall_floor']:+.2f} pp, "
-              f"background FP ceiling {gate['background_fp_ceiling']:+.2f} pp; "
-              "both libraries must hold.",
-              "",
-              "| arm | dataset | comp recall (pp) | pixel recall (pp) | background FP (pp) | verdict |",
-              "|---|---|---|---|---|---|"]
-    for base in C.BASE_ORDER[1:]:
-        per_dataset, note = small_object_verdict(rows, base)
-        small_notes[base] = note
-        small_payload[base] = dict(per_dataset=per_dataset, verdict=note)
+    print("\n## Validation F1 (%) of the selected epoch")
+    header = "| arm | " + " | ".join(f"{dataset} {seed}" for dataset in C.DATASETS
+                                     for seed in C.SEEDS) + " |"
+    print(header)
+    print("|" + "---|" * (1 + len(C.DATASETS) * len(C.SEEDS)))
+    for base in C.BASE_ORDER:
+        cells = []
         for dataset in C.DATASETS:
-            item = per_dataset[dataset]
-            cells = []
-            for name in SMALL_METRICS:
-                value = item["mean"][name]
-                cells.append("pending" if value is None else f"{value:+.3f}")
-            lines.append(f"| {base} | {dataset} | {cells[0]} | {cells[1]} | {cells[2]} | "
-                         f"{note if dataset == C.DATASETS[0] else ''} |")
-    lines.append("")
-    payload["small_object_gate"] = small_payload
+            for seed in C.SEEDS:
+                entry = rows[(base, dataset)][seed]["validation"]
+                cells.append("pending" if entry is None else f"{entry['val_f1']:.2f}")
+        print(f"| {base} | " + " | ".join(cells) + " |")
 
-    # final module-level gate: every candidate against the control, plus floors
-    lines += ["## Final gate (candidate vs control)", "",
-              "| arm | SYSU mean | SYSU both seeds positive | LEVIR mean | verdict |",
-              "|---|---|---|---|---|"]
-    final = {}
-    floor = C.FINAL_GATE["other_dataset_floor"]
-    for base in C.BASE_ORDER[1:]:
-        deltas = {dataset: paired_delta(rows, base, dataset, C.FINAL_GATE["versus"])
-                  for dataset in C.DATASETS}
-        means = {dataset: deltas[dataset]["mean"] for dataset in C.DATASETS}
-        primary, other = means[C.DATASETS[0]], means[C.DATASETS[1]]
-        same_positive = deltas[C.DATASETS[0]]["same_positive"]
-        small_note = small_notes[base]
-        small_ok = small_note.startswith("pass")
-        if primary is None or other is None:
-            note = "pending_or_unpaired"
-        elif (primary >= C.FINAL_GATE["minimum"] and same_positive and other >= floor
-              and small_ok):
-            note = (f"pass (SYSU {primary:+.2f} >= {C.FINAL_GATE['minimum']:.2f}, "
-                    f"both seeds positive; LEVIR {other:+.2f} >= {floor:+.2f}; "
-                    f"tiny objects hold)")
-        elif primary >= C.FINAL_GATE["minimum"] and same_positive and other >= floor:
-            note = f"F1 gate met but blocked by small-object gate ({small_note})"
-        elif abs(primary) <= C.FINAL_GATE["noise"]:
-            note = f"inside noise (SYSU {primary:+.2f})"
-        elif primary >= C.FINAL_GATE["minimum"] and not same_positive:
-            note = f"directional only (SYSU {primary:+.2f}, seeds not both positive)"
-        else:
-            note = f"fail (SYSU {primary:+.2f}, LEVIR {other:+.2f})"
-        final[base] = dict(sums=means, same_positive=same_positive,
-                           small_object=small_note, verdict=note)
-        left = f"{means[C.DATASETS[0]]:+.4f}" if means[C.DATASETS[0]] is not None else "pending"
-        right = f"{means[C.DATASETS[1]]:+.4f}" if means[C.DATASETS[1]] is not None else "pending"
-        lines.append(f"| {base} | {left} | {same_positive} | {right} | {note} |")
-    payload["final_gate"] = final
-    print("\n".join(lines))
-    Path(args.markdown).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print("\n## Pre-registered contrasts (candidate minus reference, pp)")
+    results = {}
+    for item in C.CONTRASTS:
+        result = contrast(rows, item)
+        results[item["name"]] = result
+        print(f"\n### {item['name']}: {item['candidate']} - {item['versus']} "
+              f"(SYSU >= {result['limits'][0]:+.2f}, LEVIR >= {result['limits'][1]:+.2f})")
+        print("| dataset | " + " | ".join(f"seed {seed}" for seed in C.SEEDS) + " | verdict |")
+        print("|---|" + "---|" * (len(C.SEEDS) + 1))
+        for dataset, threshold in zip(C.DATASETS, result["limits"]):
+            deltas = result["cells"][dataset]
+            verdict = "pending" if any(v is None for v in deltas.values()) else (
+                "pass" if all(v >= threshold for v in deltas.values()) else "fail")
+            print(f"| {dataset} | " + " | ".join(
+                "pending" if v is None else f"{v:+.2f}" for v in deltas.values())
+                + f" | {verdict} (>= {threshold:+.2f}) |")
+        if result["failures"]:
+            print("Failures: " + "; ".join(result["failures"]))
+        print(f"Verdict: {result['status']}")
 
-    # TEST: descriptive per-seed table, never a decision input
-    test_lines = ["# Run1 TEST (descriptive only, threshold 0.5)", "",
-                  "| dataset | arm | seed | test F1 | recall | precision | OA | IoU | Kappa | params (M) |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
-    test_rows = []
+    edge_result = edge(rows)
+    print("\n## Edge protection (boundary F1, pp)")
+    print("| metric | dataset | " + " | ".join(f"seed {seed}" for seed in C.SEEDS) + " |")
+    print("|---|---|" + "---|" * len(C.SEEDS))
+    for metric in C.EDGE_GATE["limits"]:
+        for dataset in C.DATASETS:
+            deltas = edge_result["cells"][metric][dataset]
+            print(f"| {metric} | {dataset} | " + " | ".join(
+                "pending" if v is None else f"{v:+.2f}" for v in deltas.values()) + " |")
+    if edge_result["failures"]:
+        print("Failures: " + "; ".join(edge_result["failures"]))
+    print(f"Verdict: {edge_result['status']}")
+
+    protect = small_object(rows, C.EDGE_GATE["candidate"])
+    print("\n## Tiny-object protection (1-16 px stratum, pp, candidate minus reference)")
+    print("| metric | dataset | " + " | ".join(f"seed {seed}" for seed in C.SEEDS) + " |")
+    print("|---|---|" + "---|" * len(C.SEEDS))
+    for metric in SMALL_METRICS:
+        for dataset in C.DATASETS:
+            deltas = protect["cells"][metric][dataset]
+            print(f"| {metric} | {dataset} | " + " | ".join(
+                "pending" if v is None else f"{v:+.2f}" for v in deltas.values()) + " |")
+    if protect["failures"]:
+        print("Failures: " + "; ".join(protect["failures"]))
+    print(f"Verdict: {protect['status']}")
+
+    print("\n## Run1 roll-up")
+    mechanism = {name: results[name]["status"] for name in
+                 ("SSR", "attention", "guide_prototypes", "reparameterized_values")}
+    final_status = results["final"]["status"]
+    overall = _rollup(*mechanism.values(), final_status, edge_result["status"],
+                      protect["status"])
+    print(f"- mechanism gates: " + ", ".join(f"{name}={status}" for name, status in mechanism.items()))
+    print(f"- final F1 gate: {final_status}")
+    print(f"- edge protection: {edge_result['status']}")
+    print(f"- tiny-object protection: {protect['status']}")
+    print(f"- overall (STRAC_FULL): {overall}")
+    if overall == "pass":
+        print("  Every pre-registered gate passed on every seed and both libraries.")
+    elif overall == "fail":
+        print("  At least one gate failed; do not describe the arm as accepted.")
+    else:
+        print("  Some runs or measurements are missing; wait for the full matrix.")
+
+    print("\n## TEST (descriptive only; validation decided the gates)")
+    print("| dataset | arm | seed | test F1 | recall | precision | OA | IoU | Kappa | train M | deploy M |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
     for dataset in C.DATASETS:
         for base in C.BASE_ORDER:
             for seed in C.SEEDS:
-                entry = rows[(base, dataset)][seed]["test"]
+                cell = rows[(base, dataset)][seed]
+                entry = cell["test"]
                 if entry is None:
-                    test_lines.append(f"| {dataset} | {base} | {seed} | pending | - | - | - | - | - | - |")
+                    print(f"| {dataset} | {base} | {seed} | pending | | | | | | | |")
                     continue
-                test_lines.append(
-                    f"| {dataset} | {base} | {seed} | {entry['test_f1']:.4f} | {entry['recall']:.2f} | "
-                    f"{entry['precision']:.2f} | {entry['oa']:.2f} | {entry['iou']:.2f} | "
-                    f"{entry['kappa']:.2f} | {entry['total_params_m']:.6f} |")
-                test_rows.append(dict(dataset=dataset, arm=base, seed=seed, **entry))
-    print("\n".join(test_lines))
-    Path(args.test_markdown).write_text("\n".join(test_lines) + "\n", encoding="utf-8")
-    Path(args.test_json).write_text(json.dumps(dict(protocol=C.PROTOCOL,
-                                                    note="descriptive only; threshold 0.5",
-                                                    rows=test_rows), indent=2), encoding="utf-8")
+                print(f"| {dataset} | {base} | {seed} | {entry['test_f1']:.2f} | "
+                      f"{entry['recall']:.2f} | {entry['precision']:.2f} | {entry['oa']:.2f} | "
+                      f"{entry['iou']:.2f} | {entry['kappa']:.2f} | "
+                      f"{entry['trainable_params_m']:.6f} | {entry['deploy_params_m']:.6f} |")
+
+    print("\n## Structural notes")
+    noted = False
+    for dataset in C.DATASETS:
+        for base in C.BASE_ORDER:
+            for seed in C.SEEDS:
+                cell = rows[(base, dataset)][seed]
+                if cell["problems"]:
+                    noted = True
+                    print(f"- {C.arm_name(base, seed)}/{dataset}: " + "; ".join(cell["problems"]))
+    if not noted:
+        print("- every present manifest matches the protocol, arm system, seed and step budget")
 
 
 if __name__ == "__main__":

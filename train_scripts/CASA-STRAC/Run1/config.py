@@ -113,8 +113,9 @@ GATES = {
                        note="single axis: the attention stage on top of SSR"),
 }
 # Every pre-registered contrast, candidate minus reference.  Positive means the
-# candidate is better.  The primary library needs both seeds positive; the other
-# library may not drop below ``other_dataset_floor``.
+# candidate is better.  Verdicts are per seed and per dataset, never averaged:
+# ``LIMITS[name] = (SYSU threshold, LEVIR threshold)`` in percentage points and
+# each of the 1024 possible (contrast, dataset, seed) cells has to clear it.
 CONTRASTS = (
     dict(name="SSR", candidate="REFINE", versus="LEGACY", minimum=0.36, noise=0.39),
     dict(name="attention", candidate="STRAC_FULL", versus="REFINE", minimum=0.36, noise=0.39),
@@ -124,6 +125,9 @@ CONTRASTS = (
          minimum=0.36, noise=0.39),
     dict(name="final", candidate="STRAC_FULL", versus="LEGACY", minimum=0.59, noise=0.39),
 )
+LIMITS = {"SSR": (0.36, -0.36), "attention": (0.36, 0.36),
+          "guide_prototypes": (0.36, 0.36),
+          "reparameterized_values": (0.36, 0.36), "final": (0.59, -0.36)}
 # Every candidate also has to clear the module-level gate against the control,
 # and no arm may lose more than 0.36 pp on the other dataset.
 FINAL_GATE = dict(versus="LEGACY", minimum=0.59, other_dataset_floor=-0.36, noise=0.39)
@@ -137,15 +141,20 @@ PRIMARY_CONTRAST = ("STRAC_FULL", "REFINE")
 # loss of tiny-object recall.  Deltas are candidate minus the control, in
 # percentage points of the metric; ``recall_floor`` applies to both component and
 # pixel recall of the 1-16 px stratum, ``background_fp_ceiling`` caps the increase
-# of the background false-positive rate.  The gate has to hold on both libraries.
+# of the background false-positive rate.  The gate has to hold per seed and per
+# library, and the report always lists detected/total so 1 pp is not mistaken for
+# statistical significance.
 SMALL_OBJECT_GATE = dict(stratum="1-16", coverage=0.5, versus=REFERENCE,
                          recall_floor=-1.0, background_fp_ceiling=0.05,
                          note="no F1/recall trade-off on tiny objects")
-# Edge gate: the paired boundary F1 at a two-pixel tolerance has to improve,
-# while the one-pixel tolerance may not fall behind the control; the other
-# library may not lose more than one noise unit at two pixels.
-EDGE_GATE = dict(candidate="STRAC_FULL", versus="LEGACY", radius=2, minimum=0.36,
-                 floor_radius=1, floor=0.0, other_dataset_floor=-0.36, noise=0.39)
+# Edge protection, also per seed and per library: boundary F1@2 px must gain
+# +0.36 pp on SYSU and may not lose more than 0.36 pp on LEVIR; BF1@1 px may not
+# lose more than 0.36 pp on either library.  A tie on SYSU does not count as an
+# edge gain.
+EDGE_GATE = dict(candidate="STRAC_FULL", versus="LEGACY",
+                 limits={"boundary_f1_2": (0.36, -0.36),
+                         "boundary_f1_1": (-0.36, -0.36)},
+                 radii=(1, 2), noise=0.39)
 
 
 def experiments():
@@ -168,7 +177,8 @@ def train_script():
 def context_kwargs(arm):
     """Constructor options for CASANet, shared by prepare/validate/benchmark."""
     spec = ARMS[arm]
-    options = dict(module=spec["module"], tar_variant="cg", decoder_variant="reparam")
+    options = dict(module=spec["module"], tar_variant="cg", decoder_variant="reparam",
+                   context_seed=seed_for(arm))
     if spec["module"] == "strac":
         options.update(kv_mode=spec["kv_mode"], source_rep=spec["source_rep"],
                        chunk_windows=CHUNK_WINDOWS,
@@ -199,7 +209,8 @@ def reservation_for(arm):
 
 
 # Measured step/val time -> epochs (SYSU 375 steps/epoch, 107 epochs;
-# LEVIR 223 steps/epoch, 181 epochs) plus a 20% margin.
+# LEVIR floor(7120/32) = 222 steps/epoch, 181 epochs = 40182 steps) plus a 20%
+# margin.
 FORECAST_HOURS = {(arm, dataset): ((2.8, 2.4) if base_of(arm) == "LEGACY"
                                    else (3.7, 3.3) if base_of(arm) == "REFINE"
                                    else (4.7, 4.2))[0 if dataset.startswith("SYSU") else 1]

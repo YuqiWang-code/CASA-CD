@@ -23,7 +23,7 @@ from torch.nn import functional as F
 
 from model.layers.compress_kv import (cell_weights, fixed_cell_weights,
                                       global_tokens, local_windows,
-                                      pool_with_weights, prototype_summary,
+                                      pool_with_weights,
                                       q_windows, undo_q_windows)
 from model.layers.diff_guide import channel_norm
 from model.layers.temporal_spatial_rep import BiTemporalSpatialRep
@@ -66,8 +66,13 @@ class STRAC(nn.Module):
         self.kv_mode = kv_mode
         self.source_rep = source_rep
         self.chunk_windows = int(chunk_windows)
+        if not 1 <= self.chunk_windows <= 64:
+            raise ValueError("chunk_windows must be an integer in [1, 64]")
         self.attention_checkpoint = bool(attention_checkpoint)
         self.last_diag = {}
+        # Set by STRACContext during an explicit diagnostics window; never during
+        # ordinary training or prediction.
+        self.diag_sink = None
 
         self.q_norm_in = nn.LayerNorm(16)
         self.q_proj = nn.Conv2d(16 + dim + 2, dim, 1)
@@ -141,8 +146,11 @@ class STRAC(nn.Module):
         if self.kv_mode == "change":
             if guide is None:
                 raise ValueError("change-aware compression requires the guide logits")
-            if guide.shape[0] != batch:
-                raise ValueError("the guide batch does not match the features")
+            size = 64 if scale == 1 else 32
+            if guide.dim() != 4 or guide.shape[0] != batch or guide.shape[1] != 1 \
+                    or tuple(guide.shape[-2:]) != (size, size):
+                raise ValueError(f"the level-{scale} guide must be [B,1,{size},{size}], "
+                                 f"got {tuple(guide.shape)}")
             return cell_weights(guide, LEVEL1_CELL if scale == 1 else LEVEL2_CELL, "change")
         grid = 16 if scale == 1 else 4
         return fixed_cell_weights(LEVEL1_CELL if scale == 1 else LEVEL2_CELL, batch,
@@ -182,7 +190,7 @@ class STRAC(nn.Module):
     def _sdpa(q, k, v):
         return F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
 
-    def forward(self, stem_a, stem_b, levels_a, levels_b, u, semantics, guide=None):
+    def forward(self, stem_a, stem_b, levels_a, levels_b, u, semantics, guide=None, drop=()):
         """Return ``C`` [B,32,128,128] for the SSR fusion.
 
         ``levels_a``/``levels_b`` are the 64x64 and 32x32 features of each date,
@@ -191,6 +199,11 @@ class STRAC(nn.Module):
         """
         if len(levels_a) != 2 or len(levels_b) != 2 or len(semantics) != 2:
             raise ValueError("STRAC reads exactly the 64x64 and 32x32 source levels")
+        unknown = set(drop) - {"local", "global", "swap", "sem"}
+        if unknown:
+            raise ValueError(f"unknown STRAC counterfactual {sorted(unknown)}")
+        if "sem" in drop:
+            u = torch.zeros_like(u)
         batch, device = stem_a.shape[0], stem_a.device
         weights1 = self.weights_for(guide[0] if guide is not None else None, 1,
                                     batch, device)
@@ -215,15 +228,22 @@ class STRAC(nn.Module):
         local_v = torch.cat((v1_ab, v1_ba), dim=0)
         global_k = torch.cat((k2_b, k2_a), dim=0)
         global_v = torch.cat((v2_ab, v2_ba), dim=0)
+        if "swap" in drop:  # retrieve from the same date instead of the partner
+            local_k, global_k = torch.cat((k1_a, k1_b), dim=0), torch.cat((k2_a, k2_b), dim=0)
+            local_v, global_v = torch.cat((v1_ba, v1_ab), dim=0), torch.cat((v2_ba, v2_ab), dim=0)
+        if "local" in drop:
+            local_k = torch.zeros_like(local_k)
+            local_v = torch.zeros_like(local_v)
+        if "global" in drop:
+            global_k = torch.zeros_like(global_k)
+            global_v = torch.zeros_like(global_v)
 
         merged = self.attend(qw, local_k, local_v, global_k, global_v)
         context = undo_q_windows(merged)
         ab, ba = context.chunk(2, dim=0)
-        self.last_diag = dict(
-            level1=prototype_summary(weights1),
-            level2=prototype_summary(weights2),
-            chunk_windows=self.chunk_windows,
-            checkpoint=bool(self.attention_checkpoint and self.training))
+        if self.diag_sink is not None:
+            self.diag_sink("compression.level1", weights1)
+            self.diag_sink("compression.level2", weights2)
         return self.out((ab + ba) * 0.5)
 
     def switch_to_deploy(self):
@@ -235,10 +255,13 @@ class STRAC(nn.Module):
     def axis_report(self):
         """Truthful structure report for the run manifest."""
         return dict(
-            mode="strac", prototypes=True, query_hw=[128, 128], query_tokens=2 * 128 * 128,
+            mode="strac", prototypes=True, prototypes_per_cell=2,
+            query_hw=[128, 128], query_tokens=2 * 128 * 128,
             source_hw=[64, 32], pool_sizes=[LEVEL1_CELL, LEVEL2_CELL],
-            tokens_per_cell=[LEVEL1_CELL ** 2, LEVEL2_CELL ** 2],
+            positions_per_cell=[LEVEL1_CELL ** 2, LEVEL2_CELL ** 2],
             unique_kv_tokens=[16 * 16 * 2, 4 * 4 * 2],
+            kv_tokens=sum([16 * 16 * 2, 4 * 4 * 2]),
+            grid_sizes=[16, 4],
             per_query_kv=KV_PER_QUERY, heads=HEADS, head_dim=HEAD_DIM,
             cross_date=True, cross_level=True, source_rep=self.source_rep,
             kv_mode=self.kv_mode, chunk_windows=self.chunk_windows,

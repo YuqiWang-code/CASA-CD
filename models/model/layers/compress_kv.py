@@ -15,6 +15,8 @@ K/V level 2        32x32       8          4x4         4*4*2   = 32
 queries            128x128     16          8x8         8*8*256 = 16384
 =================  ==========  =========  ==========  ======================
 """
+import math
+
 import torch
 
 
@@ -108,13 +110,39 @@ def undo_q_windows(x):
     return x.reshape(b, 8, 8, 16, 16, c).permute(0, 5, 1, 3, 2, 4).reshape(b, c, 128, 128)
 
 
-def prototype_summary(weights):
-    """Cheap diagnostics: normalised entropy and prototype separation."""
+def prototype_stats(weights):
+    """Per-cell diagnostics as device tensors (no ``.item()``, no sync).
+
+    Every returned value has one entry per cell.  Entropy is normalised by
+    ``log(p*p)`` in ``[0, 1]``; participation is ``1 / sum(w^2)`` in
+    ``[1, p*p]`` and equals ``p*p`` for a uniform prototype; ``separation`` is
+    the L1 distance between the two prototypes.  Both prototypes are reported
+    separately so ``w-`` is never silently dropped.
+    """
     w = weights.detach().float()
     positive, negative = w[..., 0, :], w[..., 1, :]
-    entropy = -(positive.clamp_min(1e-12).log() * positive).sum(-1)
-    normaliser = torch.log(torch.tensor(float(positive.shape[-1]),
-                                        device=w.device, dtype=w.dtype))
-    return dict(entropy=(entropy / normaliser.clamp_min(1e-12)).mean().item(),
-                separation=(positive - negative).abs().sum(-1).mean().item(),
-                degenerate=(positive - negative).abs().sum(-1).lt(1e-4).float().mean().item())
+    positions = positive.shape[-1]
+    normaliser = math.log(float(positions))
+
+    def _entropy(x):
+        return -(x.clamp_min(1e-12).log() * x).sum(-1) / normaliser
+
+    def _participation(x):
+        return 1.0 / x.square().sum(-1).clamp_min(1e-12)
+
+    separation = (positive - negative).abs().sum(-1)
+    return dict(entropy_pos=_entropy(positive), entropy_neg=_entropy(negative),
+                participation_pos=_participation(positive),
+                participation_neg=_participation(negative),
+                separation=separation,
+                degenerate=separation.lt(1e-4).float(),
+                cells=torch.ones_like(separation))
+
+
+def prototype_summary(weights):
+    """CPU summary of :func:`prototype_stats` for tools and reports."""
+    stats = prototype_stats(weights)
+    summary = {key: float(value.mean().item()) for key, value in stats.items()
+               if key != "cells"}
+    summary["cells"] = float(stats["cells"].sum().item())
+    return summary

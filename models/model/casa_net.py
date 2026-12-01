@@ -35,7 +35,10 @@ class STRACContext(GuideContext):
     """
 
     mode = "strac"
-    geometry = "compressed_kv_cross_attention"
+    # The attention lives on the ordinary 2-D grid; the compression is the
+    # mechanism, not a separate geometry.  Keep this value plain so the manifest
+    # never implies a non-Euclidean space.
+    geometry = "euclidean"
     writeback = "ssr_context_fusion"
 
     def __init__(self, channels=64, kv_mode="change", source_rep="rep",
@@ -47,8 +50,23 @@ class STRACContext(GuideContext):
                            chunk_windows=chunk_windows,
                            attention_checkpoint=attention_checkpoint)
 
-    def diagnostics(self):
-        return dict(self.strac.last_diag)
+    # ------------------------------------------------------------------ diagnostics
+    def begin_diagnostics(self):
+        super().begin_diagnostics()
+        self.strac.diag_sink = self._note_compression
+
+    def finish_diagnostics(self):
+        self.strac.diag_sink = None
+        return super().finish_diagnostics()
+
+    def _note_compression(self, prefix, weights):
+        from model.layers.compress_kv import prototype_stats
+        stats = prototype_stats(weights)
+        for key, value in stats.items():
+            if key == "cells":
+                self.note(f"{prefix}.{key}", value.numel(), 1)
+            else:
+                self.note(f"{prefix}.{key}", value.sum(), value.numel())
 
     def axis_report(self):
         report = super().axis_report()

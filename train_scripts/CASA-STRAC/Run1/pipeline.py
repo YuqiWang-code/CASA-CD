@@ -100,6 +100,56 @@ def pending_runs(previous):
     return pending, ['/'.join(job) for job in completed]
 
 
+def verify_readiness(readiness):
+    """Refuse stale or partial readiness; the frozen tree must still be the one tested."""
+    import hashlib
+
+    if readiness.get('protocol') != PROTOCOL:
+        raise RuntimeError(f"readiness protocol {readiness.get('protocol')!r} is not {PROTOCOL!r}")
+    if not readiness.get('passed'):
+        raise RuntimeError('Run1 requires passing server preflight')
+    if readiness.get('preflight_skipped'):
+        raise RuntimeError('readiness.json came from a rehearsal with --skip-preflight; '
+                           'refusing to schedule untested arms')
+    expected = [job_key(job) for job in experiments()]
+    if sorted(readiness.get('jobs', [])) != sorted(expected):
+        raise RuntimeError(f"readiness lists {len(readiness.get('jobs', []))} jobs, "
+                           f"the matrix has {len(expected)}")
+    failed = [name for name, value in (readiness.get('checks') or {}).items() if not value]
+    if failed:
+        raise RuntimeError(f"readiness checks failed: {failed}")
+    if len(readiness.get('preflight') or []) != len(expected):
+        raise RuntimeError('readiness must carry one production preflight per job')
+    files = readiness.get('runtime_files') or {}
+    if not files:
+        raise RuntimeError('readiness was not written against a fingerprinted runtime')
+    models = C.RUNTIME / 'models'
+    if not models.is_dir():
+        raise RuntimeError(f'the staged runtime is missing at {models}')
+    for relative, digest in files.items():
+        path = models / relative
+        if not path.is_file():
+            raise RuntimeError(f'the staged runtime lost {relative}')
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        if actual != digest:
+            raise RuntimeError(f'the staged runtime changed after the preflight: {relative}')
+    if not C.train_script().is_file():
+        raise RuntimeError(f'the staged train script is missing at {C.train_script()}')
+    print(f'[QUEUE] readiness verified for {len(expected)} jobs, '
+          f'{len(files)} frozen files unchanged')
+
+
+def resume_flag(job):
+    """Resume only when a checkpoint exists; a fresh job must not inherit one."""
+    checkpoint = C.checkpoint_dir(*job) / 'last.pth'
+    log = ROOT.joinpath(*job) / 'train_log.txt'
+    if checkpoint.exists():
+        return True
+    if log.exists():
+        raise RuntimeError(f'{job_key(job)} has a log but no checkpoint; inspect it before retrying')
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--resume', action='store_true', help='continue existing Run1 artifacts')
@@ -136,11 +186,7 @@ def main():
             if b'run_one.py' in cmd and b'CASA-STRAC' in cmd:
                 raise RuntimeError(f'existing Run1 child: PID {pid}')
         readiness = json.loads((ROOT / 'readiness.json').read_text())
-        if readiness['protocol'] != PROTOCOL or not readiness['passed']:
-            raise RuntimeError('Run1 requires passing server preflight')
-        if readiness.get('preflight_skipped'):
-            raise RuntimeError('readiness.json came from a rehearsal with --skip-preflight; '
-                               'refusing to schedule untested arms')
+        verify_readiness(readiness)
         schedule = json.loads((ROOT / 'scheduling.json').read_text())
         budgets = {gpu: schedule['gpu_budget_mib'][str(gpu)] for gpu in GPUS}
         reservations = schedule['variant_reserved_mib']
@@ -191,7 +237,9 @@ def main():
                     pending.remove(job)
                     arm, dataset = job
                     command = [sys.executable, str(HERE / 'run_one.py'), arm, dataset, '--gpu', str(gpu)]
-                    if args.resume:
+                    # Resume only jobs that already own a checkpoint; a fresh job must
+                    # not be started with --resume (run_one refuses both wrong ways).
+                    if resume_flag(job):
                         command.append('--resume')
                     process = subprocess.Popen(command, start_new_session=True)
                     reserved = reservation_mib(arm)

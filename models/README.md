@@ -33,13 +33,18 @@ A,B (256², RGB)
   `reparam` 解码器）。TAR 输出的四级差分量同时供 guide 监督。
 - **SSR**（`model/fine_refine.py`）：`P_fuse` 为 112→32（`refine` 臂 80→32）1×1 无 bias +
   BN，`out` 为 32→4；主输出直接由 128² 的 4 通道子像素拼成 256²，**没有** coarse-logit
-  旁路、没有零初始化 γ、也不再对主输出做一次 bilinear。新增头按 Kaiming 正常初始化。
+  旁路、没有零初始化 γ、也不再对主输出做一次 bilinear。新增 conv 用 PyTorch 默认 bias，
+  `P_fuse` 前 80 列由专用生成器（0x5F0）生成、新增 32 列用 0x5F1 并缩放到公共列标准差的
+  0.25 倍，因此 80 列与 112 列两条路径的前 80 列逐位相同。
 - **STRAC**（`model/layers/strac.py`）：Q 在 128² 全网格（16,384 个 query/方向，16×16
   窗口 ×64）；K 取 64²/32² 两级、两日期共享投影；V 取双向 `BiTemporalSpatialRep` 与
   对应尺度语义。两级 K/V 都按 **两个软原型** 压缩：`z=clip((g−ḡ)/max(σ,0.25),−3,3)`，
   `w⁺=softmax(z)`、`w⁻=softmax(−z)`，同一 assign 同时服务两日期 K 与两方向 V；每个
-  query 读 8 个局部 token + 32 个全局 token = 40 个 KV。4 头 × 8 维，`F.scaled_dot_product_attention`，
-  单次 `1/√8`。`--kv-mode fixed` 用棋盘格 `(−1)^(i+j)` 取代 guide 打分（消融）。
+  query 读 8 个局部 token + 32 个全局 token = 40 个 KV；每方向 512+32=544 个唯一 token。
+  4 头 × 8 维，`F.scaled_dot_product_attention`，单次 `1/√8`。
+  `--kv-mode fixed` 用棋盘格 `(−1)^(i+j)` 取代 guide 打分（消融）。
+  `axis_report()` 的 `geometry` 在 guide/refine 臂为 `"none"`、STRAC 为 `"euclidean"`，
+  `kv_tokens=544`、`positions_per_cell=[16,64]`、`grid_sizes=[16,4]`。
 - **guide**：`DiffGuide` 对四级 `D_s` 各做 `LayerNorm + 1×1→1`，面积 BCE 权重 0.1；
   `change` 模式下同一份 G 还驱动 KV 原型，`G` 不 detach。
 

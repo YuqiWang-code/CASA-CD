@@ -485,6 +485,130 @@ def test_no_op_guard_switches_change_the_output():
             module.weight.sub_(noise)
 
 
+def expect_error(function, *args, **kwargs):
+    """Assert that a call raises, without relying on ``pytest.raises``."""
+    try:
+        function(*args, **kwargs)
+    except Exception:
+        return
+    raise AssertionError(f"{function} was expected to raise")
+
+
+# ------------------------------------------------- review-driven checks (S13-S18)
+def test_structure_report_matches_each_arm():
+    legacy = build("legacy").context.axis_report()
+    assert legacy["mode"] == "guide" and legacy["geometry"] == "none"
+    assert legacy["kv_tokens"] == 0 and legacy["prototypes"] is False
+    refine = build("refine").context.axis_report()
+    assert refine["geometry"] == "none" and refine["kv_tokens"] == 0
+    for arm in (("strac", "fixed", "rep"), ("strac", "change", "plain"),
+                ("strac", "change", "rep")):
+        report = build(*arm).context.axis_report()
+        assert report["mode"] == "strac" and report["geometry"] == "euclidean"
+        assert report["kv_tokens"] == 544 == sum(report["unique_kv_tokens"])
+        assert report["prototypes_per_cell"] == 2
+        assert report["positions_per_cell"] == [16, 64]
+        assert report["grid_sizes"] == [16, 4]
+        assert report["per_query_kv"] == 40
+        assert "tokens_per_cell" not in report
+
+
+def test_chunk_windows_and_guide_shapes_are_validated():
+    expect_error(STRAC, chunk_windows=0)
+    expect_error(STRAC, chunk_windows=65)
+    strac = build("strac").context.strac
+    weights = strac.weights_for(torch.zeros(1, 1, 64, 64), 1, 1, torch.device("cpu"))
+    assert tuple(weights.shape) == (1, 16, 16, 2, 16)
+    expect_error(strac.weights_for, torch.zeros(1, 1, 32, 32), 1, 1, torch.device("cpu"))
+
+
+def test_diagnostics_are_opt_in_and_never_change_predictions():
+    a, b = batch()
+    net = build("strac").eval()
+    import model.layers.compress_kv as compress_kv
+
+    with torch.no_grad():
+        reference = net(a, b)[0].clone()
+        assert net.context.diagnostics() == {}
+        # A plain predict must not touch the prototype statistics at all.
+        original = compress_kv.prototype_stats
+        compress_kv.prototype_stats = None
+        try:
+            quiet = net(a, b)[0].clone()
+        finally:
+            compress_kv.prototype_stats = original
+        assert torch.equal(reference, quiet)
+        net.context.collect_diag = True
+        net.context.begin_diagnostics()
+        during = net(a, b)[0].clone()
+        stats = net.context.finish_diagnostics()
+        net.context.collect_diag = False
+    assert torch.equal(reference, during)
+    assert stats, stats
+    assert all(math.isfinite(value) for value in stats.values()), stats
+    assert stats["compression.level1.cells"] == 256
+    assert stats["compression.level2.cells"] == 16
+    assert 0 < stats["compression.level1.entropy_pos"] < 1
+    assert net.context.diagnostics() == stats
+
+
+def test_main_loss_reaches_the_guide_only_when_the_assignment_needs_it():
+    a, b = batch()
+    target = (a[:, :1] > b[:, :1]).float()
+    for mode, expected in (("change", True), ("fixed", False)):
+        net = build("strac", mode, "rep").train()
+        logits = net(a, b)[0]
+        net.zero_grad()
+        F.binary_cross_entropy_with_logits(logits, target).backward()
+        gradient = net.context.guide.guide.weight.grad
+        reached = gradient is not None and float(gradient.abs().max()) > 1e-9
+        assert reached is expected, mode
+
+
+def test_identical_dates_are_finite_and_the_raw_evidence_is_constant():
+    a, _ = batch(batch_size=2, seed=5)
+    net = build("strac").eval()
+    with torch.no_grad():
+        outputs, _ = net(a, a, return_aux=True)
+        raw = net.fine.raw(F.pixel_unshuffle((a - a).abs(), 2))
+    assert all(torch.isfinite(value).all() for value in outputs)
+    assert float(raw.std(dim=(2, 3)).max()) < 1e-6  # only the bias survives
+
+
+def test_each_subpixel_phase_maps_to_its_own_output_channel():
+    a, b = batch()
+    net = build("refine").eval()
+    original = net.fine.out.weight.detach().clone()
+    with torch.no_grad():
+        features = net._features(a, b)
+        for channel in range(4):
+            row, column = divmod(channel, 2)
+            net.fine.out.weight.zero_()
+            net.fine.out.bias.zero_()
+            net.fine.out.weight[channel].fill_(1.0)
+            logits = net._primary(features, a, b)
+            mask = torch.zeros_like(logits)
+            mask[:, :, row::2, column::2] = 1.0
+            assert torch.allclose(logits * mask, logits), channel
+            assert float((logits * (1.0 - mask)).abs().max()) == 0.0, channel
+    with torch.no_grad():
+        net.fine.out.weight.copy_(original)
+
+
+def test_batch_samples_share_no_context():
+    generator = torch.Generator().manual_seed(19)
+    a = torch.randn(3, 3, 256, 256, generator=generator)
+    b = torch.randn(3, 3, 256, 256, generator=generator)
+    net = build("strac").eval()
+    with torch.no_grad():
+        full = net(a, b)[0]
+        single = net(a[:1], b[:1])[0]
+        swapped = net.predict(b, a)
+        direct = net.predict(a, b)
+    assert torch.allclose(full[:1], single, atol=1e-6)
+    assert not torch.allclose(swapped, direct, atol=1e-7)
+
+
 def run_all():
     """Run every test function in this module without pytest (server fallback)."""
     passed = 0

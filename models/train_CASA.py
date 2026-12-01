@@ -171,6 +171,8 @@ def evaluate(model, loader, device, return_diagnostics=False, operating_point=No
     losses = []
     spatial = SpatialMetrics(device) if return_diagnostics else None
     components = ComponentRecall() if return_diagnostics else None
+    if return_diagnostics:
+        set_diagnostics(model, True)
     for image, target in loader:
         image, target = image.to(device).float(), target.to(device).float()
         outputs, _ = model(image[:, :3], image[:, 3:], return_aux=True,
@@ -204,6 +206,7 @@ def evaluate(model, loader, device, return_diagnostics=False, operating_point=No
         return result
     diagnostics = spatial.scores()
     diagnostics["components"] = components.scores()
+    diagnostics["context"] = set_diagnostics(model, False)
     return (*result, diagnostics)
 
 
@@ -322,6 +325,13 @@ def strict_fold_precision():
 
 @torch.no_grad()
 def verify_deployment(model, image):
+    """Fold a copy and compare every output scale in strict FP32 precision.
+
+    The first probabilistic level is the contract (tolerance ``2e-4`` and zero
+    binarisation disagreement); the remaining levels, ``predict`` versus
+    ``forward`` and repeated folding are recorded so a trained BatchNorm
+    pathology cannot hide behind the untrained check.
+    """
     model.eval()
     deploy = copy.deepcopy(model).switch_to_deploy().eval()
     with strict_fold_precision():
@@ -329,13 +339,21 @@ def verify_deployment(model, image):
         folded = deploy(image[:, :3], image[:, 3:])
         if not all(torch.isfinite(x).all() for x in (*original, *folded)):
             raise FloatingPointError("non-finite deployment verification output")
-        differences = [float((a-b).abs().max()) for a, b in zip(original, folded)]
+        differences = [float((a - b).abs().max()) for a, b in zip(original, folded)]
         disagreement = int(((original[0] > 0.5) != (folded[0] > 0.5)).sum())
+        primary = model.predict(image[:, :3], image[:, 3:])
+        predict_gap = float((primary - original[0]).abs().max())
+        once = copy.deepcopy(deploy)
+        twice = once.switch_to_deploy()
+        idempotent = bool(all(torch.equal(a, b) for a, b in zip(once.state_dict().values(),
+                                                             twice.state_dict().values())))
     report = dict(policy=DEPLOY_POLICY, tolerance=2e-4, max_diff=differences[0],
-                  per_scale_max_diff=differences, binary_disagreement=disagreement)
+                  per_scale_max_diff=differences, binary_disagreement=disagreement,
+                  first_level_xor=disagreement, predict_forward_gap=predict_gap,
+                  fold_idempotent=idempotent)
     print(f"[DEPLOY-VERIFICATION] {json.dumps(report)}", flush=True)
-    if differences[0] > 2e-4:
-        raise RuntimeError(f"deploy folding mismatch: {differences[0]}")
+    if differences[0] > 2e-4 or disagreement:
+        raise RuntimeError(f"deploy folding mismatch: {differences[0]} / {disagreement}")
     return deploy, report
 
 
@@ -345,13 +363,21 @@ def source_files():
 
 
 def set_diagnostics(model, enabled):
-    """Start/stop whole-validation context diagnostics; guide-only arms are a no-op."""
-    if hasattr(model.context, "collect_diag"):
-        model.context.collect_diag = bool(enabled)
+    """Start/stop whole-validation context diagnostics; guide-only arms are a no-op.
+
+    With ``enabled=True`` the context starts a device-side accumulation window;
+    with ``False`` it freezes the window and returns the finished means.  Normal
+    training and prediction never enter this path, so they never synchronise.
+    """
     if enabled and hasattr(model.context, "begin_diagnostics"):
+        model.context.collect_diag = True
         model.context.begin_diagnostics()
-    elif not enabled and hasattr(model.context, "finish_diagnostics"):
-        model.context.finish_diagnostics()
+        return {}
+    if not enabled and hasattr(model.context, "finish_diagnostics"):
+        collected = model.context.finish_diagnostics()
+        model.context.collect_diag = False
+        return collected
+    return {}
 
 
 def main():
@@ -386,7 +412,12 @@ def main():
     parser.add_argument("--tar-variant", choices=("cg",), default="cg")
     parser.add_argument("--decoder-variant", choices=("reparam",), default="reparam")
     parser.add_argument("--selection-split", choices=("test", "val"), default="val")
+    parser.add_argument("--device", default="cuda:0",
+                        help="training device; the queue always uses cuda:0, the CLI "
+                             "integration smoke uses cpu")
     args = parser.parse_args()
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        parser.error("CUDA is not available on this host")
     if args.interior_positive_weight < 1:
         parser.error("interior positive weight must be at least 1")
     if args.guide_weight <= 0:
@@ -405,7 +436,7 @@ def main():
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cuda.matmul.allow_tf32 = False
-    device = torch.device("cuda:0")
+    device = torch.device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.checkpoint_dir / "last.pth"
@@ -472,7 +503,9 @@ def main():
                     context_grid_sizes=list(model.context.grid_sizes),
                     kv_tokens=(0 if args.module != "strac"
                                else sum(axis.get("unique_kv_tokens", []))),
-                    reliability_prior=("area_bce_change_guide" if args.module == "strac"
+                    reliability_prior=("fixed_checkerboard" if (args.module == "strac"
+                                                                and args.kv_mode == "fixed")
+                                       else "area_bce_change_guide" if args.module == "strac"
                                        else "not_used"),
                     context_readout=("ssr_context_fusion" if args.module == "strac"
                                      else "identity" if args.module == "refine"
@@ -489,6 +522,7 @@ def main():
                     warmup_steps=200, evaluation_split=args.selection_split,
                     precision=dict(input="float32", amp=False, cudnn_tf32=True,
                                    matmul_tf32=False, cudnn_benchmark=True),
+                    device=str(device),
                     source_archive=str(args.output_dir.parents[1] / "source_code.tar.gz"),
                     dataset=str(args.dataset_root), pretrained=args.pretrained,
                     deploy_verification=DEPLOY_POLICY)
@@ -545,7 +579,7 @@ def main():
     print(f"[MAX-STEPS] requested={args.max_steps} actual={actual_steps} epochs={epochs} train_batches={len(train_loader)}", flush=True)
     session_start_step = step
     started = time.time()
-    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.reset_peak_memory_stats() if device.type == "cuda" else None
     for epoch in range(start_epoch, epochs):
         model.train()
         epoch_loss, main_sum, auxiliary_sum, tick = 0.0, 0.0, 0.0, time.time()
@@ -590,7 +624,7 @@ def main():
         eval_loss, score, spatial = evaluate(model, select_loader, device, return_diagnostics=True)
         set_diagnostics(model, False)
         print(f"Epoch {epoch}/{epochs} | Loss={eval_loss:.6f} | Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | Kappa={score['Kappa']:.6f} | t={time.time()-tick:.1f}s", flush=True)
-        if model.context.geometry != "none":
+        if model.module == "strac":
             print(f"[MODULE-DIAG] {json.dumps(model.diagnostics())}", flush=True)
         print(f"[SPATIAL-DIAG] {json.dumps(dict(epoch=epoch, split=args.selection_split, **spatial))}", flush=True)
         improved = score["F1"] >= best_f1
@@ -680,7 +714,8 @@ def main():
     if "components" in spatial:
         print(f"[SMALL-OBJECT] {json.dumps(spatial['components'])}", flush=True)
     print(f"[TIME-SCOPE] {result['elapsed_scope']}", flush=True)
-    print(f"[TIME] {time.time()-started:.1f}s [PEAK-MEMORY] {torch.cuda.max_memory_allocated()/1024**2:.0f} MiB", flush=True)
+    peak = (torch.cuda.max_memory_allocated() / 1024**2) if device.type == "cuda" else 0.0
+    print(f"[TIME] {time.time()-started:.1f}s [PEAK-MEMORY] {peak:.0f} MiB", flush=True)
     print("=== END TEST RESULTS ===", flush=True)
 
 

@@ -1,6 +1,6 @@
 """CPU audit for Run1: job matrix, CLI, parameters, folding, attention, gradients.
 
-The five arms differ by one factor at a time: ``LEGACY`` is the frozen Run1
+The five arms differ by one factor at a time: ``LEGACY`` is the frozen Run13
 guide-mode FineRefine, ``REFINE`` swaps in the sub-pixel semantic refinement
 (SSR), ``STRAC_FIXED`` adds attention whose two prototypes come from a
 checkerboard, ``STRAC_PLAIN`` uses a plain value source, and ``STRAC_FULL``
@@ -9,13 +9,27 @@ combines the guide-driven prototypes with the reparameterised value source.
 The audit checks that the frozen trunk is bit-identical across arms, that every
 arm is folded to the same function before training (so the deploy graph is not a
 surprise), that the attention report describes the real tensor shapes, and that
-a task loss reaches every new projection.
+the production task loss and the guide objective reach every new projection.
+
+Two checks go beyond pure in-process construction:
+
+* ``check_structure_through_cli`` runs the real ``train_CASA.py`` command line on
+  a synthetic fixture and reads back ``run_manifest.json``/``arch.json``/
+  ``evaluation_manifest.json``/``result.json`` plus the ``=== TEST RESULTS ===``
+  block, including a resume, so a missing manifest field or a construction path
+  that only works in-process fails here.
+* ``check_gradients`` back-propagates the production ``training_losses`` (not a
+  hand-written surrogate), separates primary-only and guide-only updates, and
+  prints a per-module gradient/update table.
 """
 import copy
+import json
 import os
+import shutil
 import subprocess
 import sys
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -43,11 +57,14 @@ def batch(size=1):
     return a, b
 
 
-def open_control_output(model):
-    """Open FineRefine's zero-initialised output so the LEGACY head is audible."""
-    with torch.no_grad():
-        model.fine.out.weight.normal_(0, 0.02)
-        model.fine.out.bias.fill_(0.01)
+def probe_root():
+    override = os.environ.get("STRAC_PROBE")
+    return C.Path(override) if override else C.ROOT / "probe"
+
+
+def training_script():
+    script = C.train_script()
+    return script if script.is_file() else C.SCRIPTS.parents[2] / "models" / "train_CASA.py"
 
 
 def check_matrix():
@@ -77,25 +94,34 @@ def check_matrix():
     assert pairs == {("REFINE", "LEGACY"), ("STRAC_FULL", "REFINE"),
                      ("STRAC_FULL", "STRAC_FIXED"), ("STRAC_FULL", "STRAC_PLAIN"),
                      ("STRAC_FULL", "LEGACY")}, pairs
+    # Every pre-registered contrast carries one threshold per library and the
+    # verdict is per seed; averaging seeds would hide a single-seed failure.
+    assert set(C.LIMITS) == {item["name"] for item in C.CONTRASTS}, C.LIMITS
+    assert C.LIMITS["SSR"] == (0.36, -0.36), C.LIMITS["SSR"]
+    assert C.LIMITS["final"] == (0.59, -0.36), C.LIMITS["final"]
+    for item in C.CONTRASTS:
+        assert C.LIMITS[item["name"]][0] == item["minimum"], (item, C.LIMITS)
     assert C.FINAL_GATE["versus"] == "LEGACY"
     assert C.PRIMARY_CONTRAST == ("STRAC_FULL", "REFINE"), C.PRIMARY_CONTRAST
     assert C.ATTENTION_GATE["candidate"] == "STRAC_FULL"
-    assert C.EDGE_GATE["radius"] == 2 and C.EDGE_GATE["floor_radius"] == 1
+    assert C.EDGE_GATE["limits"] == {"boundary_f1_2": (0.36, -0.36),
+                                     "boundary_f1_1": (-0.36, -0.36)}, C.EDGE_GATE
+    assert C.EDGE_GATE["radii"] == (1, 2), C.EDGE_GATE
     assert C.SMALL_OBJECT_GATE["versus"] == "LEGACY"
-    print("[VALIDATE] matrix: 5 arms x 2 seeds x 2 datasets = 20 jobs, no reused arm")
+    assert C.SMALL_OBJECT_GATE["recall_floor"] == -1.0
+    assert C.SMALL_OBJECT_GATE["background_fp_ceiling"] == 0.05
+    print("[VALIDATE] matrix: 5 arms x 2 seeds x 2 datasets = 20 jobs, per-seed gates")
 
 
 def check_cli():
-    script = str(C.train_script())
-    if not os.path.isfile(script):
-        script = os.path.join(LOCAL_MODELS, "train_CASA.py")
+    script = str(training_script())
     help_text = subprocess.run([sys.executable, script, "--help"],
                                capture_output=True, text=True, check=True).stdout
     for flag in ("--module {legacy,refine,strac}", "--tar-variant {cg}",
                  "--decoder-variant {reparam}", "--selection-split {test,val}",
                  "--kv-mode {fixed,change}", "--source-rep {plain,rep}",
                  "--chunk-windows", "--attention-checkpoint", "--ds-weights",
-                 "--per-image-metrics", "--guide-weight"):
+                 "--per-image-metrics", "--guide-weight", "--device"):
         assert flag in help_text, flag
     print("[VALIDATE] CLI")
 
@@ -172,17 +198,24 @@ def check_fairness():
         if base == "REFINE":
             assert report["kv_tokens"] == 0 and report["prototypes"] is False, (base, report)
             assert report["query_tokens"] == 0, (base, report)
+            assert report["positions_per_cell"] == [], (base, report)
         else:
             assert report["mode"] == "strac", (base, report)
+            assert report["geometry"] == "euclidean", (base, report)
             assert report["query_hw"] == [128, 128], (base, report)
             assert report["query_tokens"] == 2 * 16384, (base, report)
             assert report["per_query_kv"] == 40, (base, report)
             assert report["unique_kv_tokens"] == [512, 32], (base, report)
+            assert report["kv_tokens"] == 544, (base, report)
             assert report["heads"] == 4 and report["head_dim"] == 8, (base, report)
             assert report["cross_date"] is True and report["cross_level"] is True, (base, report)
             assert report["writeback"] == "ssr_context_fusion", (base, report)
-            assert sum(report["unique_kv_tokens"]) == 544, (base, report)
             assert report["prototypes"] is True, (base, report)
+            assert report["prototypes_per_cell"] == 2, (base, report)
+            assert report["positions_per_cell"] == [16, 64], (base, report)
+            assert report["grid_sizes"] == [16, 4], (base, report)
+            assert "tokens_per_cell" not in report, (base, report)
+    assert models["REFINE"].context.axis_report()["geometry"] == "none"
     assert models["STRAC_FIXED"].context.axis_report()["kv_mode"] == "fixed"
     assert models["STRAC_PLAIN"].context.axis_report()["source_rep"] == "plain"
     refine = models["REFINE"].state_dict()
@@ -191,6 +224,131 @@ def check_fairness():
         "the SSR common columns are not shared between REFINE and STRAC"
     assert torch.equal(refine["fine.out.weight"], full["fine.out.weight"])
     print("[VALIDATE] fairness: frozen trunk/guide/SSR columns identical, attention report real")
+
+
+def _fixture():
+    """Synthetic A/B/label fixture with a loadable MobileNetV2 checkpoint."""
+    import cv2
+
+    root = probe_root() / "fixture"
+    rng = np.random.RandomState(7)
+    for split, amount in (("train", 2), ("val", 2), ("test", 2)):
+        names = []
+        for index in range(amount):
+            name = f"{split}-{index:02d}.png"
+            first = rng.randint(0, 256, (256, 256, 3)).astype(np.uint8)
+            second = first.copy()
+            second[64:192, 64:192] = rng.randint(0, 256, (128, 128, 3)).astype(np.uint8)
+            label = np.zeros((256, 256), np.uint8)
+            label[64:192, 64:192] = 255
+            for sub, image in (("A", first), ("B", second), ("label", label)):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(root / sub / name), image)
+            names.append(name)
+        (root / "list").mkdir(parents=True, exist_ok=True)
+        (root / "list" / f"{split}.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
+    checkpoint = root / "pretrained.pth"
+    if not checkpoint.is_file():
+        from model.mobilenet_v2 import mobilenet_v2
+        torch.save(mobilenet_v2(None).state_dict(), checkpoint)
+    return root
+
+
+def _run_cli(arm, fixture, output, max_steps, resume=False):
+    spec = C.ARMS[arm]
+    seed = C.seed_for(arm)
+    command = [sys.executable, str(training_script()),
+               "--dataset-root", str(fixture),
+               "--output-dir", str(output),
+               "--checkpoint-dir", str(output / "checkpoints"),
+               "--pretrained", str(fixture / "pretrained.pth"),
+               "--module", spec["module"],
+               "--seed", str(seed), "--context-seed", str(seed),
+               "--batch-size", "2", "--max-steps", str(max_steps),
+               "--num-workers", "0", "--device", "cpu",
+               "--per-image-metrics", "--selection-split", "val"]
+    if spec["module"] == "strac":
+        command += ["--kv-mode", spec["kv_mode"], "--source-rep", spec["source_rep"]]
+    if resume:
+        command.append("--resume")
+    environment = dict(os.environ, PYTHONUNBUFFERED="1")
+    result = subprocess.run(command, capture_output=True, text=True, env=environment)
+    assert result.returncode == 0, (arm, result.returncode,
+                                    result.stdout[-3000:], result.stderr[-3000:])
+    return result.stdout
+
+
+def check_structure_through_cli():
+    """The real CLI must emit every manifest the comparator reads back."""
+    fixture = _fixture()
+    for base in C.BASE_ORDER:
+        arm = C.arm_name(base, C.SEEDS[0])
+        spec = C.ARMS[arm]
+        output = probe_root() / "cli" / base / str(C.seed_for(arm))
+        shutil.rmtree(output, ignore_errors=True)
+        stdout = _run_cli(arm, fixture, output, max_steps=2)
+        assert "=== TEST RESULTS ===" in stdout and "=== END TEST RESULTS ===" in stdout, arm
+        manifest = json.loads((output / "run_manifest.json").read_text(encoding="utf-8"))
+        arch = json.loads((output / "arch.json").read_text(encoding="utf-8"))
+        evaluation = json.loads((output / "evaluation_manifest.json").read_text(encoding="utf-8"))
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert manifest["protocol"] == C.PROTOCOL, (arm, manifest["protocol"])
+        assert manifest["module"] == spec["module"], (arm, manifest["module"])
+        assert manifest["device"] == "cpu", (arm, manifest["device"])
+        assert manifest["context_geometry"] == ("euclidean" if spec["module"] == "strac"
+                                                else "none"), (arm, manifest["context_geometry"])
+        axis = manifest["context_axis"]
+        assert axis["mode"] == ("strac" if spec["module"] == "strac" else "guide"), (arm, axis)
+        assert manifest["head"] == ("legacy_finerefine" if spec["module"] == "legacy"
+                                    else "subpixel_semantic_refine"), (arm, manifest["head"])
+        assert manifest["context_readout"] == (
+            "ssr_context_fusion" if spec["module"] == "strac"
+            else "identity" if spec["module"] == "refine" else "coarse_logit_residual"), arm
+        assert manifest["context_values"] == (
+            "bidirectional_temporal_spatial_pair" if spec["module"] == "strac"
+            else "not_used"), arm
+        assert manifest["reliability_prior"] == (
+            "fixed_checkerboard" if (spec["module"] == "strac" and spec["kv_mode"] == "fixed")
+            else "area_bce_change_guide" if spec["module"] == "strac" else "not_used"), arm
+        assert manifest["kv_mode"] == spec["kv_mode"], (arm, manifest["kv_mode"])
+        assert manifest["source_rep"] == spec["source_rep"], (arm, manifest["source_rep"])
+        assert manifest["kv_tokens"] == (544 if spec["module"] == "strac" else 0), arm
+        assert manifest["attention"] == (axis if spec["module"] == "strac" else None), arm
+        assert arch["context_axis"] == axis, (arm, "arch.json and manifest disagree")
+        assert evaluation["protocol"] == C.PROTOCOL, (arm, evaluation["protocol"])
+        assert result["protocol"] == C.PROTOCOL and result["module"] == spec["module"], arm
+        assert result["selection_split"] == "val" and result["independent_test"] is True, arm
+        assert abs(result["total_params_m"] * 1e6 - C.TRAINABLE_PARAMS[arm]) < 0.5, \
+            (arm, result["total_params_m"], C.TRAINABLE_PARAMS[arm])
+        assert abs(result["deploy_params_m"] * 1e6 - C.DEPLOY_PARAMS[arm]) < 0.5, \
+            (arm, result["deploy_params_m"], C.DEPLOY_PARAMS[arm])
+        assert result["deploy_binary_disagreement"] == 0, (arm, result["deploy_binary_disagreement"])
+        assert result["deploy_max_diff"] <= 2e-4, (arm, result["deploy_max_diff"])
+        assert result["optimizer_steps"] == manifest["actual_steps"], arm
+        for name in ("per_image_cm.npz", "operating_point.json", "deploy_check.json",
+                     "auxiliary_validation.json"):
+            assert (output / name).is_file(), (arm, name)
+        for name in ("last.pth", "best_model.pth"):
+            assert (output / "checkpoints" / name).is_file(), (arm, name)
+        print(f"[VALIDATE] CLI structure {arm}: steps={result['optimizer_steps']} "
+              f"params={result['total_params_m']:.6f}/{result['deploy_params_m']:.6f} "
+              f"fold={result['deploy_max_diff']:.2e}")
+
+    # Resume: re-enter the finished LEGACY run through the checkpoint path.  The
+    # budget guard requires the same actual_steps, so this proves that the
+    # manifest/rng/optimizer state reload and the continuation record work; the
+    # extra epochs themselves are exercised by the preflight.
+    arm = C.arm_name("LEGACY", C.SEEDS[0])
+    output = probe_root() / "cli" / "LEGACY" / str(C.seed_for(arm))
+    stdout = _run_cli(arm, fixture, output, max_steps=2, resume=True)
+    assert "[RESUME]" in stdout, arm
+    result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+    assert result["continuation"] is not None, (arm, "resume was not recorded")
+    assert result["continuation"]["start_step"] == 2, (arm, result["continuation"])
+    assert result["continuation"]["remaining_steps"] == 0, (arm, result["continuation"])
+    assert result["optimizer_steps"] == 2, (arm, result["optimizer_steps"])
+    assert (output / "continuations.json").is_file(), arm
+    print(f"[VALIDATE] CLI resume {arm}: {result['continuation']}")
 
 
 def check_predict_skips_the_guide():
@@ -227,60 +385,148 @@ def check_bridge_is_a_competition():
     print("[VALIDATE] TAR change gate is a competition at initialisation")
 
 
+REQUIRED = {
+    "LEGACY": ("fine.fuse.weight", "fine.out.weight", "fine.dw.weight"),
+    "REFINE": ("fine.sem.weight", "fine.fuse.weight", "fine.raw.weight",
+               "fine.mix.dw.dw3.weight", "fine.mix.pw.pw_main.weight", "fine.out.weight",
+               "fine.local.temporal.proj_c.weight", "fine.local.temporal.proj_s.weight",
+               "fine.local.spatial.dw3.weight", "fine.local.spatial.dw13.weight"),
+    "STRAC_FIXED": ("context.strac.q_proj.weight", "context.strac.k_proj1.weight",
+                    "context.strac.k_proj2.weight", "context.strac.v_proj.weight",
+                    "context.strac.out.weight", "context.strac.v_rep1.temporal.proj_c.weight",
+                    "context.strac.v_rep1.temporal.proj_s.weight",
+                    "context.strac.v_rep1.temporal.proj_d.weight",
+                    "context.strac.v_rep1.spatial.dw3.weight",
+                    "context.strac.v_rep1.spatial.dw13.weight",
+                    "context.strac.v_rep2.temporal.proj_c.weight"),
+    "STRAC_PLAIN": ("context.strac.q_proj.weight", "context.strac.k_proj1.weight",
+                    "context.strac.k_proj2.weight", "context.strac.v_proj.weight",
+                    "context.strac.out.weight", "context.strac.v_rep1.temporal.proj_c.weight"),
+    "STRAC_FULL": ("context.strac.q_proj.weight", "context.strac.k_proj1.weight",
+                   "context.strac.k_proj2.weight", "context.strac.v_proj.weight",
+                   "context.strac.out.weight", "context.strac.v_rep1.temporal.proj_c.weight",
+                   "context.strac.v_rep1.temporal.proj_s.weight",
+                   "context.strac.v_rep1.temporal.proj_d.weight",
+                   "context.strac.v_rep1.spatial.dw3.weight",
+                   "context.strac.v_rep1.spatial.dw13.weight",
+                   "context.strac.v_rep2.temporal.proj_c.weight"),
+}
+
+
+def _named_grads(model):
+    return {name: float(p.grad.abs().max()) for name, p in model.named_parameters()
+            if p.grad is not None}
+
+
 def check_gradients():
-    """A real task loss must reach every new projection after a few steps."""
+    """The production losses must reach every new projection, per module."""
+    from train_CASA import guide_terms, make_optimizer, training_losses
+
     a, b = batch(size=2)
     target = (torch.rand(2, 1, 256, 256, generator=torch.Generator().manual_seed(22)) > 0.7).float()
-    from train_CASA import guide_loss  # noqa: E402  (runtime models tree)
-    required = {
-        "REFINE": ("fine.sem.weight", "fine.fuse.weight", "fine.raw.weight",
-                   "fine.mix.dw.dw3.weight", "fine.out.weight",
-                   "fine.local.temporal.proj_c.weight"),
-        "STRAC_FULL": ("context.strac.q_proj.weight", "context.strac.k_proj1.weight",
-                       "context.strac.k_proj2.weight", "context.strac.v_proj.weight",
-                       "context.strac.out.weight",
-                       "context.strac.v_rep1.temporal.proj_c.weight"),
-    }
-    for base in ("REFINE", "STRAC_FIXED", "STRAC_PLAIN", "STRAC_FULL"):
+    level_weights = (1.0, 0.5, 0.25, 0.125)
+    for base in ("LEGACY", "REFINE", "STRAC_FIXED", "STRAC_PLAIN", "STRAC_FULL"):
         arm = C.arm_name(base, C.SEEDS[0])
         model = build(arm).train()
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-        trace = []
+        optimizer = make_optimizer(model)
+        initial = {name: p.detach().clone() for name, p in model.named_parameters()
+                   if name in REQUIRED[base]}
         for _ in range(4):
             optimizer.zero_grad(set_to_none=True)
             outputs, auxiliary = model(a, b, return_aux=True)
-            loss = F.binary_cross_entropy(outputs[0].clamp(1e-6, 1 - 1e-6), target)
-            loss = loss + 0.1 * guide_loss(auxiliary["guide_logits"], target)
+            loss, _, _ = training_losses(outputs, auxiliary, target,
+                                         interior_positive_weight=1.0,
+                                         level_weights=level_weights)
             loss.backward()
-            trace.append({name: float(p.grad.abs().max()) for name, p in model.named_parameters()
-                          if p.grad is not None})
             optimizer.step()
-        probe = "STRAC_FULL" if base.startswith("STRAC") else base
-        for name in required[probe]:
-            assert name in trace[-1], (arm, name, "no gradient tensor")
-            assert trace[-1][name] > 0, (arm, name, trace[-1][name])
-        assert trace[-1]["context.guide.guide.weight"] > 0, (arm, "guide has no gradient")
-        print(f"[VALIDATE] gradients {arm}: guide {trace[-1]['context.guide.guide.weight']:.2e}, "
-              f"head {trace[-1].get('fine.fuse.weight', 0):.2e}, "
-              f"q {trace[-1].get('context.strac.q_proj.weight', 0):.2e}")
+        grads = _named_grads(model)
+        for name in REQUIRED[base]:
+            assert name in grads, (arm, name, "no gradient tensor")
+            if name.endswith(("proj_s.weight", "proj_d.weight", "dw13.weight")):
+                # Zero-initialised auxiliary branches may start silent but have to
+                # be reached by the task loss within the first few steps.
+                assert grads[name] > 0, (arm, name, grads[name])
+            else:
+                assert grads[name] > 0, (arm, name, grads[name])
+        assert grads["context.guide.guide.weight"] > 0, (arm, "guide has no task gradient")
+        table = []
+        for name in REQUIRED[base]:
+            parameter = dict(model.named_parameters())[name]
+            if initial[name].norm() < 1e-6:
+                ratio = float("nan")
+                ratio_text = "new-branch"
+            else:
+                ratio = float((parameter.detach() - initial[name]).norm()
+                              / initial[name].norm())
+                ratio_text = f"{ratio:.1e}"
+            label = ".".join(name.split(".")[-4:])
+            table.append(f"{label}={grads[name]:.1e}/{ratio_text}")
+        print(f"[VALIDATE] gradients {arm}: " + " ".join(table))
+        del model, optimizer
+
+    # Primary-only and guide-only updates are checked separately: a joint loss can
+    # hide a projection that only reacts to the auxiliary objective.
+    for base in ("REFINE", "STRAC_FULL"):
+        arm = C.arm_name(base, C.SEEDS[0])
+        model = build(arm).train()
+        outputs, auxiliary = model(a, b, return_aux=True)
+        F.binary_cross_entropy(outputs[0].clamp(1e-6, 1 - 1e-6), target).backward()
+        primary = _named_grads(model)
+        for name in REQUIRED[base]:
+            assert primary.get(name, 0.0) > 0, (arm, name, "primary loss does not reach it")
+        model.zero_grad(set_to_none=True)
+        outputs, auxiliary = model(a, b, return_aux=True)
+        guide_terms(auxiliary, target)["guide"].backward()
+        guided = _named_grads(model)
+        assert guided["context.guide.guide.weight"] > 0, arm
+        del model
+
+    # The assignment path: FIXED must not receive a guide gradient from the main
+    # objective, the change arms must.
+    for base in ("STRAC_FIXED", "STRAC_FULL", "STRAC_PLAIN"):
+        arm = C.arm_name(base, C.SEEDS[0])
+        model = build(arm).train()
+        outputs, _ = model(a, b, return_aux=True)
+        F.binary_cross_entropy(outputs[0].clamp(1e-6, 1 - 1e-6), target).backward()
+        gradient = dict(model.named_parameters())["context.guide.guide.weight"].grad
+        magnitude = 0.0 if gradient is None else float(gradient.abs().max())
+        if base == "STRAC_FIXED":
+            assert magnitude == 0.0, (arm, "the checkerboard assignment uses the guide", magnitude)
+        else:
+            assert magnitude > 1e-9, (arm, "the guide is not on the assignment path", magnitude)
+        print(f"[VALIDATE] assignment path {arm}: guide gradient {magnitude:.2e}")
+        del model
 
 
 def check_no_op_guard():
-    """Perturbing the new projections must change the deployed-free logits."""
+    """Perturbing each new projection separately must move the logits."""
     a, b = batch()
-    model = build(C.arm_name("STRAC_FULL", C.SEEDS[0])).eval()
+    arm = C.arm_name("STRAC_FULL", C.SEEDS[0])
+    model = build(arm).eval()
     with torch.no_grad():
-        before, _ = model(a, b, return_aux=True)
+        before = model(a, b)[0]
     generator = torch.Generator().manual_seed(11)
+    modules = (("context.strac.q_proj", model.context.strac.q_proj),
+               ("context.strac.k_proj1", model.context.strac.k_proj1),
+               ("context.strac.k_proj2", model.context.strac.k_proj2),
+               ("context.strac.v_proj", model.context.strac.v_proj),
+               ("context.strac.out", model.context.strac.out),
+               ("fine.sem", model.fine.sem),
+               ("fine.raw", model.fine.raw),
+               ("fine.mix.dw.dw3", model.fine.mix.dw.dw3),
+               ("fine.fuse", model.fine.fuse))
+    for name, module in modules:
+        original = module.weight.detach().clone()
+        with torch.no_grad():
+            module.weight.copy_(original + torch.randn(original.shape, generator=generator) * 0.05)
+            after = model(a, b)[0]
+            module.weight.copy_(original)
+        delta = float((after - before).abs().max())
+        assert delta > 1e-7, (name, "is a no-op", delta)
+        print(f"[VALIDATE] no-op guard {name}: logit change {delta:.2e}")
     with torch.no_grad():
-        for module in (model.context.strac.q_proj, model.context.strac.k_proj1,
-                       model.context.strac.v_proj, model.context.strac.out,
-                       model.fine.mix.dw.dw3, model.fine.fuse):
-            module.weight.add_(torch.randn(module.weight.shape, generator=generator) * 0.05)
-        after, _ = model(a, b, return_aux=True)
-    delta = float((after[0] - before[0]).abs().max())
-    assert delta > 1e-7, ("the new projections are a no-op", delta)
-    print(f"[VALIDATE] no-op guard: logit change {delta:.2e}")
+        restored = model(a, b)[0]
+    assert torch.equal(restored, before), "the perturbation was not rolled back"
 
 
 def main():
@@ -288,6 +534,7 @@ def main():
     check_cli()
     check_models()
     check_fairness()
+    check_structure_through_cli()
     check_predict_skips_the_guide()
     check_bridge_is_a_competition()
     check_gradients()

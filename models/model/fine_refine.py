@@ -32,6 +32,11 @@ class SubpixelSemanticRefine(nn.Module):
 
     def __init__(self, with_context=False, dim=32, stem_channels=16):
         super().__init__()
+        # Run1 fixes this interface; the channel arithmetic below assumes it.
+        if dim != 32:
+            raise ValueError("Run1 fixes the SSR width at 32")
+        if stem_channels != 16:
+            raise ValueError("Run1 fixes the 128x128 stem at 16 channels")
         self.with_context = bool(with_context)
         self.dim = dim
         self.deploy = False
@@ -72,18 +77,35 @@ class SubpixelSemanticRefine(nn.Module):
                              f"{feature.shape[1]}")
         return F.silu(self.sem(feature))
 
-    def forward(self, a, b, stem_a, stem_b, u, context=None):
+    def forward(self, a, b, stem_a, stem_b, u, context=None, drop=()):
+        """Fuse ``[U, T0, R(, C)]``; ``drop`` is a diagnostics-only switch.
+
+        ``drop`` never changes the default path (the empty tuple is bit-exact with
+        the trained model); ``tools/CASA-STRAC/Run1/branch_probe.py`` uses it for
+        the published counterfactuals instead of re-implementing the head.
+        """
         if tuple(a.shape[-2:]) != (256, 256) or tuple(stem_a.shape[-2:]) != (128, 128):
             raise ValueError("Run1 fixes the input at 256x256 and the stem at 128x128")
         if tuple(u.shape[1:]) != (self.dim, 128, 128):
             raise ValueError(f"the semantic condition must be [B,32,128,128], got "
                              f"{tuple(u.shape)}")
+        unknown = set(drop) - {"U", "T0", "R", "C"}
+        if unknown:
+            raise ValueError(f"unknown SSR counterfactual {sorted(unknown)}")
         local = self.local.average(stem_a, stem_b)
         raw = F.silu(self.raw(F.pixel_unshuffle((a - b).abs(), 2)))
+        if "U" in drop:
+            u = torch.zeros_like(u)
+        if "T0" in drop:
+            local = torch.zeros_like(local)
+        if "R" in drop:
+            raw = torch.zeros_like(raw)
         parts = [u, local, raw]
         if self.with_context:
             if context is None or context.shape != u.shape:
                 raise ValueError("the STRAC context must match the 32x128x128 condition")
+            if "C" in drop:
+                context = torch.zeros_like(context)
             parts.append(context)
         elif context is not None:
             raise ValueError("the REFINE head does not accept an attention context")

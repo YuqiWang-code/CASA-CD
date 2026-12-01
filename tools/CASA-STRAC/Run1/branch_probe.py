@@ -1,167 +1,220 @@
-"""Counterfactual branch probe for a trained Run1 arm.
+"""Branch counterfactuals of one trained Run1 arm on validation data.
 
-Each variant switches off exactly one evidence path of the 128² head and scores
-the same validation images, so a report can attribute the delta to U, T0, R, C,
-the guide-driven assignment or one attention half.  ``--dry-run`` skips the
-checkpoint and only proves the plumbing on random weights.
+A variant is produced with the default-off switches the model itself exposes
+(``SubpixelSemanticRefine.forward(drop=...)`` and ``STRAC.forward(drop=...)``) or
+by replacing the compression weights, never by re-implementing a forward.  That
+keeps every variant inside the trained parameter space and makes the ``full``
+variant a bit-exact check of the patches.
+
+Coverage: the probe walks the whole validation split by default (``--limit``
+truncates the last batch to an exact image count).  For every variant it reports
+F1/precision/recall, absolute and RMS logit change with the 0.5 XOR count,
+boundary F1 at 1/2 px, the four 256² area strata and the background FP rate, and
+saves the full variant's per-image TP/FP/FN to ``<name>-per-image.npy``.
+
+Variant availability is per arm: LEGACY has no U/T0/R and no attention, so it
+reports only ``full``; REFINE reports the SSR branches; the STRAC arms report the
+SSR, attention and assignment variants.  Unavailable variants are absent instead
+of carrying fabricated zeros.
 """
-import contextlib
-import json
-import sys
-
+import numpy as np
 import torch
 
 import common
-from model.layers.compress_kv import fixed_cell_weights
-from model.layers.strac import _merge_heads, _split_heads
+from model.metric_tool import ComponentRecall
+
+# name -> (kind, argument)
+SSR_VARIANTS = {
+    "full": ("none", None),
+    "no_U_direct": ("fine", ("U",)),
+    "no_T0": ("fine", ("T0",)),
+    "no_R": ("fine", ("R",)),
+    "only_U": ("fine", ("T0", "R")),
+    "only_detail": ("fine", ("U", "T0")),
+}
+FUSION_VARIANTS = {"no_C": ("fine", ("C",)), **SSR_VARIANTS}
+STRAC_VARIANTS = {
+    "no_sem_condition": ("strac", ("sem",)),
+    "local_only": ("strac", ("global",)),
+    "global_only": ("strac", ("local",)),
+    "swap_kv_direction": ("strac", ("swap",)),
+    "fixed_assignment": ("weights", "fixed"),
+    "uniform_assignment": ("weights", "uniform"),
+}
 
 
-class Zero(torch.nn.Module):
-    """Zeros with the channel count the replaced module would emit."""
-
-    def __init__(self, channels):
-        super().__init__()
-        self.channels = channels
-
-    def forward(self, x, *args, **kwargs):
-        return x.new_zeros(x.shape[0], self.channels, x.shape[-2], x.shape[-1])
+def variants_for(arm, with_context):
+    table = dict(FUSION_VARIANTS if with_context else SSR_VARIANTS)
+    if arm.startswith("STRAC"):
+        table.update(STRAC_VARIANTS)
+    return table
 
 
-def _zero_average(a, b):
-    return b.new_zeros(b.shape[0], 32, b.shape[-2], b.shape[-1])
+def _patch_fine(model, drop):
+    original = model.fine.forward
+
+    def patched(a, b, stem_a, stem_b, u, context=None):
+        return original(a, b, stem_a, stem_b, u, context, drop=drop)
+    model.fine.forward = patched
+    return lambda: setattr(model.fine, "forward", original)
 
 
-def attend_variant(strac, qw, local_k, local_v, global_k, global_v, mode):
-    """One attention pass with the requested subset of KV (same chunking)."""
-    import torch.nn.functional as F
+def _patch_strac_drop(model, drop):
+    strack = model.context.strac
+    original = strack.forward
 
-    def swap(tensor):
-        return torch.cat((tensor[1::2], tensor[0::2]), dim=0)
-
-    if mode == "swap_dates":
-        local_k, local_v = swap(local_k), swap(local_v)
-        global_k, global_v = swap(global_k), swap(global_v)
-    pieces = []
-    for first in range(0, 64, strac.chunk_windows):
-        last = min(first + strac.chunk_windows, 64)
-        width = last - first
-        local = (local_k[:, first:last], local_v[:, first:last])
-        global_ = (global_k[:, None].expand(-1, width, -1, -1),
-                   global_v[:, None].expand(-1, width, -1, -1))
-        if mode == "local_only":
-            keys, values = local
-        elif mode == "global_only":
-            keys, values = global_
-        else:
-            keys = torch.cat((local[0], global_[0]), dim=2)
-            values = torch.cat((local[1], global_[1]), dim=2)
-        query = qw[:, first:last]
-        merged = F.scaled_dot_product_attention(_split_heads(query), _split_heads(keys),
-                                                _split_heads(values), dropout_p=0.0,
-                                                is_causal=False)
-        pieces.append(_merge_heads(merged, width))
-    return torch.cat(pieces, dim=1)
+    def patched(*args, **kwargs):
+        return original(*args, drop=drop, **kwargs)
+    strack.forward = patched
+    return lambda: setattr(strack, "forward", original)
 
 
-def _zero_weights(scale, batch, device, dtype, fixed):
-    cell, grid = (4, 16) if scale == 1 else (8, 4)
-    if fixed:
-        return fixed_cell_weights(cell, batch, grid, grid, device, dtype)
-    return torch.full((batch, grid, grid, 2, cell * cell), 1.0 / (cell * cell),
-                      device=device, dtype=dtype)
+def _patch_weights(model, mode):
+    """Replace the learned assignment by fixed/checkerboard or uniform prototypes."""
+    strack = model.context.strac
+    original = strack.weights_for
+
+    def patched(guide, scale, batch, device, dtype=None):
+        height = width = 128 // (2 ** scale)
+        cell = 4 * scale
+        cells = height // cell, width // cell
+        shape = (batch, cells[0], cells[1], 2, cell * cell)
+        if mode == "fixed":
+            from model.layers.compress_kv import fixed_cell_weights
+            return fixed_cell_weights(cell, batch, cells[0], cells[1], device,
+                                      dtype or torch.float32)
+        return torch.full(shape, 0.5, device=device, dtype=dtype or torch.float32)
+    strack.weights_for = patched
+    return lambda: setattr(strack, "weights_for", original)
 
 
-@contextlib.contextmanager
-def patched(model, variant):
-    undo = []
-    fine = model.fine
-    strac = getattr(model.context, "strac", None)
-
-    def replace(obj, name, value):
-        undo.append((obj, name, getattr(obj, name)))
-        setattr(obj, name, value)
-
-    def wrap_forward(u_zero, zero_context):
-        original = fine.forward
-
-        def forward(a, b, stem_a, stem_b, u, context=None):
-            if u_zero:
-                u = torch.zeros_like(u)
-            if zero_context and context is not None:
-                context = torch.zeros_like(context)
-            return original(a, b, stem_a, stem_b, u, context)
-
-        replace(fine, "forward", forward)
-
-    if variant in {"no_R", "only_U"}:
-        replace(fine, "raw", Zero(16))
-    if variant in {"no_T0", "only_U"}:
-        replace(fine.local, "average", _zero_average)
-    if variant in {"no_U", "only_detail"}:
-        wrap_forward(u_zero=True, zero_context=variant == "only_detail")
-    if variant in {"no_C", "only_U"}:
-        wrap_forward(u_zero=False, zero_context=True)
-    if variant in {"fixed_assignment", "uniform_assignment"} and strac is not None:
-        fixed = variant == "fixed_assignment"
-        reference_dtype = next(strac.parameters()).dtype
-
-        def weights_for(guide, scale, batch, device, dtype=None):
-            return _zero_weights(scale, batch, device, dtype or reference_dtype, fixed)
-
-        replace(strac, "weights_for", weights_for)
-    if variant in {"local_only", "global_only", "swap_dates"} and strac is not None:
-        replace(strac, "attend",
-                lambda qw, lk, lv, gk, gv: attend_variant(strac, qw, lk, lv, gk, gv, variant))
-    try:
-        yield model
-    finally:
-        for obj, name, original in reversed(undo):
-            setattr(obj, name, original)
+def apply_variant(model, spec):
+    kind, argument = spec
+    if kind == "none":
+        return lambda: None
+    if kind == "fine":
+        return _patch_fine(model, argument)
+    if kind == "strac":
+        return _patch_strac_drop(model, argument)
+    if kind == "weights":
+        return _patch_weights(model, argument)
+    raise ValueError(f"unknown variant kind {kind!r}")
 
 
-VARIANTS = ("full", "no_U", "no_T0", "no_R", "no_C", "only_U", "only_detail",
-            "fixed_assignment", "uniform_assignment", "local_only", "global_only", "swap_dates")
-ATTENTION_ONLY = {"local_only", "global_only", "swap_dates"}
+def counts(logits, target):
+    predicted = logits > 0
+    truth = target > 0.5
+    return (float((predicted & truth).sum()), float((predicted & ~truth).sum()),
+            float((~predicted & truth).sum()))
+
+
+def band_counts(logits, target, radius, module):
+    """Counts restricted to the boundary band (pixels outside are forced negative)."""
+    region = module.mask_boundary(target, radius=radius) > 0
+    return counts(logits.masked_fill(~region, -1e4), target.masked_fill(~region, 0))
+
+
+def dataset_pass(model, arm, batches, device, module):
+    variants = variants_for(arm, hasattr(model.fine, "with_context") and model.fine.with_context)
+    tally = {name: dict(tp=0.0, fp=0.0, fn=0.0, abs=0.0, sq=0.0, xor=0.0, n=0.0,
+                        band1=[0.0, 0.0, 0.0], band2=[0.0, 0.0, 0.0],
+                        components=ComponentRecall(), images=0)
+             for name in variants}
+    per_image = []
+    for image, target in batches:
+        image, target = image.to(device), target.to(device)
+        with torch.no_grad():
+            reference = model(image[:, :3], image[:, 3:], return_aux=False)[0]
+        for name, spec in variants.items():
+            undo = apply_variant(model, spec)
+            with torch.no_grad():
+                logits = model(image[:, :3], image[:, 3:], return_aux=False)[0]
+            undo()
+            entry = tally[name]
+            tp, fp, fn = counts(logits, target)
+            entry["tp"] += tp
+            entry["fp"] += fp
+            entry["fn"] += fn
+            delta = logits - reference
+            entry["abs"] += float(delta.abs().sum())
+            entry["sq"] += float((delta ** 2).sum())
+            entry["xor"] += float(((logits > 0) != (reference > 0)).sum())
+            entry["n"] += float(logits.numel())
+            for radius, key in ((1, "band1"), (2, "band2")):
+                band_tp, band_fp, band_fn = band_counts(logits, target, radius, module)
+                entry[key][0] += band_tp
+                entry[key][1] += band_fp
+                entry[key][2] += band_fn
+            entry["components"].update((logits > 0).cpu().numpy()[:, 0],
+                                       (target > 0.5).cpu().numpy()[:, 0])
+            entry["images"] += logits.shape[0]
+            if name == "full":
+                per_image.append(dict(tp=tp, fp=fp, fn=fn))
+    results = {}
+    for name, entry in tally.items():
+        tp, fp, fn = entry["tp"], entry["fp"], entry["fn"]
+        scores = entry["components"].scores()
+        tiny = scores["by_area"]["1-16"]
+        total_pixels = entry["n"]
+        predicted = entry["components"].predicted_pixels
+        truth_pixels = entry["components"].gt_positive_pixels
+        background = max(total_pixels - truth_pixels, 1)
+        results[name] = dict(
+            images=entry["images"],
+            f1=2 * tp / (2 * tp + fp + fn) if tp + fp + fn else None,
+            precision=tp / (tp + fp) if tp + fp else None,
+            recall=tp / (tp + fn) if tp + fn else None,
+            mean_abs_logit=entry["abs"] / entry["n"],
+            rms_logit=(entry["sq"] / entry["n"]) ** 0.5,
+            xor_fraction=entry["xor"] / entry["n"],
+            boundary_f1_1=2 * entry["band1"][0] / (2 * entry["band1"][0]
+                                                   + entry["band1"][1] + entry["band1"][2]),
+            boundary_f1_2=2 * entry["band2"][0] / (2 * entry["band2"][0]
+                                                   + entry["band2"][1] + entry["band2"][2]),
+            tiny_component_recall=tiny["component_recall"],
+            tiny_pixel_recall=tiny["pixel_recall"],
+            tiny_detected=f"{tiny['detected']}/{tiny['components']}",
+            background_fp_rate=(predicted - entry["components"].tp_pixels.sum()) / background)
+    return results, per_image
+
+
+def pairing_check(model, device):
+    """Batch pairing must not leak context between samples (B=2, then swap)."""
+    torch.manual_seed(0)
+    a = torch.randn(2, 3, 256, 256, device=device)
+    b = torch.randn(2, 3, 256, 256, device=device)
+    with torch.no_grad():
+        batch = model(a, b, return_aux=False)[0]
+        single = model(a[:1], b[:1], return_aux=False)[0]
+        swapped = model.predict(torch.cat((a[1:], a[:1])), torch.cat((b[1:], b[:1])))
+    return dict(same_sample_batch_gap=float((batch[:1] - single).abs().max()),
+                distinct_sample_gap=float((batch[:1] - batch[1:]).abs().max()),
+                swapped_output_gap=float((swapped[:1] - swapped[1:]).abs().max()),
+                swapped_vs_original=float((swapped[:1] - batch[:1]).abs().max()))
 
 
 def main():
     parser = common.common_parser(__doc__)
-    parser.add_argument("--variants", nargs="*", default=None)
     args = parser.parse_args()
-    model = common.load(args.arm, args.checkpoint, args.seed,
-                        trained=not args.dry_run, device=args.device)
+    torch.manual_seed(args.seed)
+    checkpoint = common.resolve_checkpoint(args)
+    model = common.load(args.arm, checkpoint, args.seed, trained=not args.dry_run,
+                        device=args.device, kind=args.checkpoint_kind)
     module = common.training_module()
-    loader = (common.synthetic_loader(args.batch_size, args.synthetic)
-              if args.synthetic else common.val_loader(args.dataset, args.batch_size))
-    has_attention = getattr(model.context, "strac", None) is not None
-    variants = args.variants or [v for v in VARIANTS if has_attention or v not in ATTENTION_ONLY]
-    reference_batch = next(iter(loader))
-    with torch.no_grad():
-        reference_logits, _ = model(reference_batch[0][:, :3].to(args.device),
-                                    reference_batch[0][:, 3:].to(args.device), return_aux=True)
-    payload = dict(protocol="casa_strac_run1_v1", arm=args.arm, dataset=args.dataset,
-                   checkpoint=args.checkpoint, dry_run=args.dry_run, variants={})
-    for variant in variants:
-        rows = []
-        with patched(model, variant):
-            with torch.no_grad():
-                loss, score = module.evaluate(model, loader, args.device, per_image=rows)
-        with patched(model, variant), torch.no_grad():
-            variant_logits, _ = model(reference_batch[0][:, :3].to(args.device),
-                                      reference_batch[0][:, 3:].to(args.device), return_aux=True)
-        delta = float((variant_logits[0] - reference_logits[0]).abs().mean())
-        payload["variants"][variant] = dict(loss=float(loss), f1=float(score["F1"]),
-                                            precision=float(score["precision"]),
-                                            recall=float(score["recall"]),
-                                            mean_logit_delta=delta)
-        print(f"[BRANCH] {variant:18s} f1={score['F1']:.4f} "
-              f"p={score['precision']:.4f} r={score['recall']:.4f} "
-              f"|dlogit|={delta:.3e}")
-        if variant == "full" and rows:
-            import numpy as np
-            np.save(str(common.output_path(args, "branch-per-image")).replace(".json", ".npy"),
-                    np.asarray(rows, dtype=np.int64))
-    common.write(common.output_path(args, "branch"), payload)
+    loader = (common.synthetic_loader(args.batch_size, args.synthetic) if args.synthetic
+              else common.val_loader(args.dataset, args.batch_size, workers=2))
+    batches = list(common.batches(loader, args.limit))
+    results, per_image = dataset_pass(model, args.arm, batches, args.device, module)
+    payload = dict(common.provenance(args, model),
+                   evaluated_images=results["full"]["images"],
+                   batch_size=args.batch_size, variants=list(results),
+                   results=results, pairing=pairing_check(model, args.device),
+                   note="variants share the trained weights; full must be bit-exact")
+    stem = common.output_path(args, "branch")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    np.save(str(stem.with_suffix(".npy")), np.asarray(
+        [(row["tp"], row["fp"], row["fn"]) for row in per_image], dtype=np.float64))
+    common.write(stem, payload)
 
 
 if __name__ == "__main__":
