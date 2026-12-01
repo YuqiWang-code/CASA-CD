@@ -1,8 +1,8 @@
 # CASA-CD
 
-普通RGB双时相影像的全监督遥感二值变化检测。**当前主线是 CASA-MinorGoal / Run13 的 HRA-LSD**（协议 `casa_minor_run13_lsd_v1`）：共享 MobileNetV2 + `cg` 竞争门 TAR + 可折叠 DCR + 128² FineRefine 不变；新增模块只在 128² stem 上做**语义约束的局部变化分解**——用 3×3 局部质心构造共同锚，把两时相差异拆成区域变化 `L` 与局部细节 `H`，平行移动到原点切空间取模长，再由 DCR 最细层 `d1` 的语义条件与零初始化的 γ 写回 FineRefine 的 64ch 隐特征。欧氏版与 Lorentz 版参数、窗口、初始化完全匹配，几何是否值得保留由同一轮对照决定。更早的 `models/`（Run10 全局检索、Run11 三轴、Run12/Run12R 直接差分）已从工作树删除，需要时从 git 历史取回；几何与压缩的历史对照线归档在 **CASA-Pyramid / Run12–Run16**。
+普通RGB双时相影像的全监督遥感二值变化检测。**当前主线是 CASA-STRAC / Run1**（协议 `casa_strac_run1_v1`）：共享 MobileNetV2 + `cg` 竞争门 TAR + 可折叠 DCR 不变；128² 主预测头换成 **SSR**（语义 U、时相 T0、原始差分 R、注意力 C 四路融合，经 1×1 + RepLocalBlock + PixelShuffle 直接出 256² logits），注意力换成 **STRAC**——完整 Q（每方向 16384 个位置）、两级压缩 KV（512 + 32 个软原型 token，每个 query 只看 8 局部 + 32 全局）、双向跨时相（A→B / B→A）。Run13 的 HRA-LSD 与双曲几何已从工作树删除：诊断显示局部变化分解在 val 上没有可测贡献；更早的 Run10 全局检索、Run11 三轴、Run12/Run12R 直接差分同样只在 git 历史中备查。
 
-**代码口径与 Run13 一致**：`models/` 只保留 HRA-LSD 一条线（`--module {guide,lsd}`、`--tar-variant cg`、`--decoder-variant reparam`），Run8 的 CD²-TAR、Run9 的换骨干、Run10 的全局原型检索与 Run11/Run12 的旧上下文模块都只在 git 历史与 `train_scripts/` 中备查。Run7–Run12R 的读数都是各自主干口径，不能与本轮直接拼表。
+**代码口径**：`models/` 只保留 STRAC 一条线（`--module {legacy,refine,strac}`、`--kv-mode {fixed,change}`、`--source-rep {plain,rep}`、`--tar-variant cg`、`--decoder-variant reparam`），五个臂 `LEGACY` / `REFINE` / `STRAC_FIXED` / `STRAC_PLAIN` / `STRAC_FULL` 同一协议、同一初始化与优化设置；Run1 的 20 个任务（5 臂 × 2 数据集 × 2 seed）已预注册，尚未训练。Run7–Run13 的读数都是各自主干口径，不能与本轮直接拼表。
 
 三 seed 配对结果（WHU/SYSU，验证集选模）：差分 KV 相对 CTRL **+0.679 / +0.750 pp**（t-LCB +0.460 / +0.474），是唯一在双库显著的效果；多尺度窗口本身不承载收益（`spp1` 单 1×1 与 `diff` 无 SPP 都在噪声内）。双曲几何无稳定精度收益：Run14 十二对配对均值 −0.167 pp。检索结构始终是完整 Q（5,440 个位置）+ 压缩 KV（224 个类条件原型），[模型说明](models/README.md)。
 
@@ -30,6 +30,21 @@
 | 独立的 MoE 探索线 | [README_MoE.md](README_MoE.md) 与 [models_v1/](models_v1/) |
 
 代码仓库为 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器为 RSML-3。
+
+## 变化感知的压缩 KV 交叉注意力：CASA-STRAC / Run1
+
+Run13 的诊断结论是：128² 主预测阶段的证据只有"stem 差值 + DCR 最细层语义上采样"，时间是单向的（`|A−B|`），空间是局部的（3×3），再换一种差异表示不会改变这个结构缺陷。Run1 因此重写 128² 头：
+
+- **SSR**：`Concat(U, T0, R, C)`（112 通道）→ `1×1 + BN → SiLU → RepLocalBlock(32) → 1×1(32→4) → PixelShuffle`，主 logits 直接是 256²，没有 coarse logits 旁路、没有零初始化 γ、没有额外插值。
+  - `U = bilinear(SiLU(P_sem(d1)))`，`P_sem` 是所有尺度共享的 64→32 1×1；
+  - `T0 = (T_AB + T_BA)/2`，来自 `BiTemporalSpatialRep(16→32)`（可重参数化的 `cat/sum/diff` + 3×3 深度卷积）；
+  - `R = SiLU(Conv1×1(12→16, PixelUnshuffle₂(|A−B|)))`；
+  - `C` 是 STRAC 的输出（REFINE 臂不建 C 列，也不建任何 STRAC 参数）。
+- **STRAC**：`Q = LN32(P_Q([LN16(S_t), U, coord]))` 覆盖全部 16384 个位置；`K_s = LN32(P_K^s([LN(F_s,t), coord_s]))`、`V_s = P_V([BiTSR(F_s,A,F_s,B), S_s])` 由 G1/G2 的变化引导打分做**两个软原型** per cell 池化（64²：4×4 cell → 512 token；32²：8×8 cell → 32 token；两个日期的 K 与两个方向的 V 共享同一组权重）。128² 切成 8×8 个 16×16 窗口，每个 query 用 8 个局部 + 32 个全局 KV，4 头 × 8 维，`F.scaled_dot_product_attention`，双向输出取平均后 `P_O` 回写 128²。
+- **五臂单因子**：`LEGACY`（Run13 FineRefine，同协议对照）、`REFINE`（只换 SSR）、`STRAC_FIXED`（棋盘格固定分配）、`STRAC_PLAIN`（关掉双向时相重参数化值）、`STRAC_FULL`。部署参数 2,025,667 / 2,030,422 / 2,042,758，STRAC 三臂训练参数 2,096,540（`plain` 2,092,060）。
+- **预注册门限**（val，两 seed 同号）：REFINE−LEGACY ≥ +0.36 pp（SYSU；LEVIR ≥ −0.36 pp）、STRAC_FULL−REFINE ≥ +0.36 pp、FULL−FIXED ≥ +0.36 pp、FULL−PLAIN ≥ +0.36 pp、FULL−LEGACY SYSU ≥ +0.59 pp；小目标与边界另有保护门。20 个任务（5 臂 × 2 库 × 2 seed）已写好但**尚未训练**，服务器只做预检与诊断。
+
+[预注册协议](train_scripts/CASA-STRAC/Run1/PROTOCOL.md) · [模型说明](models/README.md) · [诊断工具](tools/CASA-STRAC/Run1/) · [调度脚本](train_scripts/CASA-STRAC/Run1/)。
 
 ## 语义约束的局部变化分解：CASA-MinorGoal / Run13（HRA-LSD）
 

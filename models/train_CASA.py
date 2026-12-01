@@ -1,10 +1,14 @@
-"""Train CASA-CD with the Run13 context heads.
+"""Train CASA-CD with the Run1 heads.
 
-Two heads are available: ``guide`` (the CTRL arm: a single-layer change guide on
-the four temporal-difference maps, no feature write-back) and ``lsd`` (HRA-LSD:
-shared local low-pass/detail decomposition on the 128x128 stem, written into the
-FineRefine hidden features through a semantic condition).  Both share the same
-MobileNetV2 encoder, competitive TAR, DCR and FineRefine.
+Three heads share the same MobileNetV2 encoder, competitive TAR and DCR body:
+
+``legacy``  the frozen Run13 guide-mode FineRefine (same-round control);
+``refine``  the sub-pixel semantic refinement (SSR) without attention;
+``strac``   SSR plus the cross-date / cross-level compressed-KV attention.
+
+The change guide on the four temporal-difference maps is supervised in every arm
+with the unchanged area BCE.  In the ``change`` compression mode the guide also
+drives the two soft KV prototypes, which is the change-aware component.
 """
 import argparse
 import copy
@@ -26,7 +30,7 @@ from model.casa_net import CASANet
 from model.metric_tool import ComponentRecall, ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
-PROTOCOL = "casa_minor_run13_lsd_v1"
+PROTOCOL = "casa_strac_run1_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -341,7 +345,7 @@ def source_files():
 
 
 def set_diagnostics(model, enabled):
-    """Start/stop whole-validation HRA diagnostics; the guide-only CTRL is a no-op."""
+    """Start/stop whole-validation context diagnostics; guide-only arms are a no-op."""
     if hasattr(model.context, "collect_diag"):
         model.context.collect_diag = bool(enabled)
     if enabled and hasattr(model.context, "begin_diagnostics"):
@@ -356,19 +360,22 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--pretrained", required=True)
-    parser.add_argument("--module", choices=("guide", "lsd"), required=True)
+    parser.add_argument("--module", choices=("legacy", "refine", "strac"), required=True,
+                        help="finest head: frozen Run13 control, SSR, or SSR + STRAC")
     parser.add_argument("--max-steps", type=int, default=40000)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=1)
     parser.add_argument("--encoder-lr-mult", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=2333)
     parser.add_argument("--context-seed", type=int, default=2333)
-    parser.add_argument("--lsd-geometry", choices=("euclidean", "lorentz"), default="euclidean",
-                        help="local low-pass/detail decomposition geometry")
-    parser.add_argument("--lsd-detail", action=argparse.BooleanOptionalAction, default=True,
-                        help="keep the local detail block (E_FULL/H_FULL); disable for E_LOW")
-    parser.add_argument("--lsd-dim", type=int, default=16,
-                        help="shared embedding width before the local decomposition")
+    parser.add_argument("--kv-mode", choices=("fixed", "change"), default="change",
+                        help="STRAC compression scores: fixed checkerboard or change guide")
+    parser.add_argument("--source-rep", choices=("plain", "rep"), default="rep",
+                        help="STRAC value source: plain 1x1 or foldable pair block")
+    parser.add_argument("--chunk-windows", type=int, default=8,
+                        help="query windows per attention chunk (memory knob)")
+    parser.add_argument("--attention-checkpoint", action="store_true",
+                        help="checkpoint the pure attention block; keep it equal across arms")
     parser.add_argument("--per-image-metrics", action="store_true",
                         help="store test-time per-image TP/FP/FN in per_image_cm.npz")
     parser.add_argument("--interior-positive-weight", type=float, default=1.0)
@@ -384,8 +391,10 @@ def main():
         parser.error("interior positive weight must be at least 1")
     if args.guide_weight <= 0:
         parser.error("guide weight must be positive")
-    if args.lsd_dim < 1:
-        parser.error("the local embedding width must be positive")
+    if args.module != "strac" and (args.kv_mode != "change" or args.source_rep != "rep"):
+        parser.error("--kv-mode/--source-rep are only valid with --module strac")
+    if args.chunk_windows < 1:
+        parser.error("the attention chunk must cover at least one window")
     args.level_weights = parse_level_weights(args.ds_weights)
 
     torch.set_num_threads(4)
@@ -415,8 +424,9 @@ def main():
             loader.sampler.generator = generator
     model = CASANet(args.pretrained, module=args.module, context_seed=args.context_seed,
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
-                    lsd_geometry=args.lsd_geometry, lsd_detail=args.lsd_detail,
-                    lsd_dim=args.lsd_dim).to(device)
+                    kv_mode=args.kv_mode, source_rep=args.source_rep,
+                    chunk_windows=args.chunk_windows,
+                    attention_checkpoint=args.attention_checkpoint).to(device)
     optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
@@ -450,34 +460,28 @@ def main():
                     label_threshold=128,
                     context_geometry=model.context.geometry,
                     context_axis=axis,
-                    lsd_geometry=args.lsd_geometry if args.module == "lsd" else None,
-                    lsd_detail=args.lsd_detail if args.module == "lsd" else None,
-                    lsd_dim=args.lsd_dim if args.module == "lsd" else None,
-                    lsd_evidence_channels=axis.get("evidence_channels", 0),
-                    lsd_input_stem=axis.get("input_stem"),
-                    lsd_input_channels=axis.get("input_channels"),
-                    lsd_neighbourhood=axis.get("neighbourhood"),
-                    lsd_writeback=axis.get("writeback"),
-                    lsd_local_mix=axis.get("local_mix"),
-                    lsd_semantic_condition=axis.get("semantic_condition"),
-                    lsd_gamma_shape=(list(model.context.residual.gamma.shape)
-                                     if args.module == "lsd" else None),
-                    lsd_prototypes=False,
-                    lsd_global_attention=False,
+                    kv_mode=args.kv_mode if args.module == "strac" else None,
+                    source_rep=args.source_rep if args.module == "strac" else None,
+                    head=("legacy_finerefine" if args.module == "legacy"
+                          else "subpixel_semantic_refine"),
+                    head_context_fusion=args.module == "strac",
+                    attention=axis if args.module == "strac" else None,
+                    chunk_windows=(args.chunk_windows if args.module == "strac" else None),
+                    attention_checkpoint=(bool(args.attention_checkpoint)
+                                          if args.module == "strac" else None),
                     context_grid_sizes=list(model.context.grid_sizes),
-                    kv_tokens=0, compression_power=0, support_power=0,
-                    reliability_prior=("not_used" if args.module == "guide"
-                                       else "local_lowpass_reference_not_a_class_prior"),
-                    context_readout=("identity" if args.module == "guide"
-                                     else "semantic_conditioned_local_spatial_split_on_finerefine"),
-                    context_values=("not_used" if args.module == "guide"
-                                    else "local_regional_change_plus_local_detail"),
+                    kv_tokens=(0 if args.module != "strac"
+                               else sum(axis.get("unique_kv_tokens", []))),
+                    reliability_prior=("area_bce_change_guide" if args.module == "strac"
+                                       else "not_used"),
+                    context_readout=("ssr_context_fusion" if args.module == "strac"
+                                     else "identity" if args.module == "refine"
+                                     else "coarse_logit_residual"),
+                    context_values=("bidirectional_temporal_spatial_pair"
+                                    if args.module == "strac" else "not_used"),
                     guide_objective=GUIDE_OBJECTIVE,
                     guide_effective_coefficients=dict(raw=args.guide_weight),
                     auxiliary_weights=weights,
-                    hyperbolic_radius=("asinh(norm(projected_stem) / sqrt(d))"
-                                       if args.module == "lsd" and args.lsd_geometry == "lorentz"
-                                       else None),
                     interior_positive_weight=args.interior_positive_weight,
                     interior_weighting=dict(output=0, gt_boundary_radius=2,
                                             normalization="sum_weighted_bce/sum_pixel_weights"),
@@ -496,7 +500,8 @@ def main():
         for name in ("seed", "context_seed", "auxiliary_weights", "guide_objective",
                      "interior_positive_weight", "tar_variant", "decoder_variant",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
-                     "lsd_geometry", "lsd_detail", "lsd_dim", "module"):
+                     "kv_mode", "source_rep", "module", "chunk_windows",
+                     "attention_checkpoint"):
             stored = checkpoint["manifest"].get(name, manifest[name])
             if stored != manifest[name]:
                 raise RuntimeError(f"checkpoint training configuration differs: {name}")
@@ -515,7 +520,7 @@ def main():
                 json.dumps(manifest["continuations"], indent=2), encoding="utf-8")
         print(f"[RESUME] {json.dumps(continuation)}", flush=True)
         train_loader.generator.set_state(checkpoint["loader_rng_state"]["train"])
-        select_loader.generator.set_state(checkpoint["loader_rng_state"]["evaluation"])
+        select_loader.generator.set_state(checkpoint["loader_rng_state"]["select"])
         del checkpoint
     else:
         for parent in [args.output_dir, args.checkpoint_dir]:
@@ -596,7 +601,7 @@ def main():
                              optimizer=optimizer.state_dict(), best_f1=best_f1, best_epoch=best_epoch,
                              best_state_dict=best_weights, manifest=manifest, rng_state=rng_state(),
                              loader_rng_state=dict(train=train_loader.generator.get_state(),
-                                                   evaluation=test_loader.generator.get_state())), checkpoint_path)
+                                                   select=select_loader.generator.get_state())), checkpoint_path)
         if improved:
             save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
     val_loader.generator = torch.Generator().manual_seed(args.seed + 1)

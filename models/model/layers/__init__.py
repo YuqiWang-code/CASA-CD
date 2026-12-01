@@ -1,19 +1,15 @@
-"""Run13 modules: the training-only difference guide and the HRA-LSD decomposition."""
+"""Run1 modules: the training-only guide, the bidirectional pair block and STRAC."""
 
-from model.layers.hra_lsd import (  # noqa: F401
-    DiffGuide,
-    DiffGuideContext,
-    HRALocalDecomposition,
-    HRALSDContext,
+from model.layers.compress_kv import (  # noqa: F401
+    cell_weights,
+    fixed_cell_weights,
+    global_tokens,
+    local_windows,
+    pool_with_weights,
+    q_windows,
+    to_cells,
+    undo_q_windows,
 )
-from model.layers.lorentz_ops import (  # noqa: F401
-    acosh1p_squared,
-    avg3,
-    centroid_map,
-    lift_map,
-    log_map,
-    point_displacement_and_sq_distance,
-    point_sq_distance,
-    pt_origin_space,
-    spatial_change_split,
-)
+from model.layers.diff_guide import DiffGuide, DiffGuideContext, GuideContext, channel_norm  # noqa: F401
+from model.layers.strac import STRAC  # noqa: F401
+from model.layers.temporal_spatial_rep import BiTemporalSpatialRep  # noqa: F401

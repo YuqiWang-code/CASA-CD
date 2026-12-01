@@ -1,90 +1,83 @@
-"""CASA-CD network: shared MobileNetV2, competitive TAR, DCR and FineRefine.
+"""CASA-CD network: shared MobileNetV2, competitive TAR, DCR and a finest head.
 
-The 64x64 decoder output is refined once at 128x128 against the raw stem.  The
-Run13 local decomposition (``lsd``) writes a semantic-conditioned residual into
-the FineRefine hidden features, so the finest prediction only sees local
-structure after the semantic path has formed.
+Run1 keeps the shared encoder, the four-level ``cg`` TAR, the re-parameterised
+DCR body and the unchanged training protocol.  The active HRA-LSD / hyperbolic
+line is gone; the finest head is one of
+
+``legacy``  Run13 guide-mode FineRefine, frozen as the same-round control;
+``refine``  the new SSR (multi-channel semantics, T0, sub-pixel evidence);
+``strac``   SSR plus the cross-date / cross-level compressed-KV attention.
+
+Only the ``strac`` mode builds attention parameters.  ``forward`` keeps the
+four-level deep-supervision contract ``(a, b, return_aux=False, mask=None)`` and
+``predict`` returns the single primary probability.
 """
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from model.fine_refine import LegacyFineRefine, SubpixelSemanticRefine
+from model.layers.diff_guide import GuideContext
+from model.layers.strac import STRAC
 from model.mobilenet_v2 import mobilenet_v2
 from model.str_dcr import build_decoder
 from model.str_tar import MultiScaleTAR
-from model.layers.hra_lsd import DiffGuideContext, HRALSDContext
 
-MODULES = ("guide", "lsd")
+MODULES = ("legacy", "refine", "strac")
 
 
-class FineRefine(nn.Module):
-    """One 128x128 refinement of the change logits, fused with the raw stem.
+class STRACContext(GuideContext):
+    """Shared DiffGuide plus the STRAC attention module.
 
-    ``1x1(1 + stem) -> BN -> SiLU -> DW3x3 -> BN -> SiLU -> 1x1 -> 0``, added to
-    the upsampled logit.  The last 1x1 is zero-initialised, so the block starts
-    as an exact identity.  ``features``/``head`` expose the hidden map and the
-    final projection separately for the Run13 write-back.
+    The guide is constructed first, so every arm receives the same guide tensors
+    under the same context seed.  The attention block is part of ``context`` so
+    the existing context optimiser groups keep their meaning.
     """
 
-    def __init__(self, stem_channels=32, dim=64):
-        super().__init__()
-        self.stem_channels = stem_channels
-        self.dim = dim
-        self.deploy = False
-        self.fuse = nn.Conv2d(1 + stem_channels, dim, 1, bias=False)
-        self.norm = nn.BatchNorm2d(dim)
-        self.dw = nn.Conv2d(dim, dim, 3, padding=1, padding_mode="replicate",
-                            groups=dim, bias=False)
-        self.dw_norm = nn.BatchNorm2d(dim)
-        self.out = nn.Conv2d(dim, 1, 1)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
+    mode = "strac"
+    geometry = "compressed_kv_cross_attention"
+    writeback = "ssr_context_fusion"
 
-    def head_in(self, logits, stem):
-        """1x1 fusion -> BN -> SiLU: the 64-channel 128x128 feature map."""
-        x = self.fuse(torch.cat((logits, stem), dim=1))
-        if not self.deploy:
-            x = self.norm(x)
-        return F.silu(x)
+    def __init__(self, channels=64, kv_mode="change", source_rep="rep",
+                 chunk_windows=8, attention_checkpoint=False):
+        super().__init__(channels)
+        self.kv_mode = kv_mode
+        self.source_rep = source_rep
+        self.strac = STRAC(kv_mode=kv_mode, source_rep=source_rep,
+                           chunk_windows=chunk_windows,
+                           attention_checkpoint=attention_checkpoint)
 
-    def head_out(self, hidden):
-        """DW3x3 -> BN -> SiLU -> 1x1: spatial, non-linear read-out."""
-        x = self.dw(hidden)
-        if not self.deploy:
-            x = self.dw_norm(x)
-        return self.out(F.silu(x))
+    def diagnostics(self):
+        return dict(self.strac.last_diag)
 
-    def forward(self, logits, stem):
-        return logits + self.head_out(self.head_in(logits, stem))
-
-    def switch_to_deploy(self):
-        """Keep the two BatchNorms: folding them is numerically unsafe here.
-
-        The head runs at 128x128 where several channels are dead, so
-        ``running_var`` reaches 1e-45 and ``gamma / sqrt(var + eps)`` reaches
-        1e7.  A trained checkpoint showed a 4.8e-2 probability gap with the
-        folded graph, while the two BatchNorms cost far less than a deploy graph
-        that disagrees with the scored model.
-        """
-        return self
+    def axis_report(self):
+        report = super().axis_report()
+        report.update(self.strac.axis_report())
+        return report
 
 
 class CASANet(nn.Module):
-    """Shared encoder, TAR/DCR trunk and one of the Run13 context heads."""
+    """Shared encoder, TAR/DCR trunk and one of the three Run1 heads."""
 
-    def __init__(self, pretrained_path=None, module="guide", context_seed=2333,
+    def __init__(self, pretrained_path=None, module="strac", context_seed=2333,
                  tar_variant="cg", decoder_variant="reparam",
-                 lsd_geometry="euclidean", lsd_detail=True, lsd_dim=16):
+                 kv_mode="change", source_rep="rep", chunk_windows=8,
+                 attention_checkpoint=False):
         super().__init__()
         if module not in MODULES:
             raise ValueError(f"module must be one of {MODULES}, got {module!r}")
-        if tar_variant not in ("cg",):
-            raise ValueError("Run13 uses the competitive cg TAR")
-        if lsd_dim < 1:
-            raise ValueError("the local embedding width must be positive")
+        if tar_variant != "cg":
+            raise ValueError("Run1 uses the competitive cg TAR")
+        if decoder_variant != "reparam":
+            raise ValueError("Run1 uses the re-parameterised DCR decoder")
+        if module != "strac" and (kv_mode != "change" or source_rep != "rep"):
+            raise ValueError("--kv-mode/--source-rep are only valid with --module strac")
         self.module = module
         self.tar_variant = tar_variant
         self.decoder_variant = decoder_variant
+        self.kv_mode = kv_mode
+        self.source_rep = source_rep
+
         self.encoder = mobilenet_v2(pretrained_path)
         self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True,
@@ -93,69 +86,88 @@ class CASANet(nn.Module):
         self.decoder = build_decoder(dim=64, use_aux=True, use_residual=True,
                                      variant=decoder_variant)
         self.head = nn.Conv2d(64, 1, 1)
-        self.fine = FineRefine(stem_channels=32, dim=64)
+        # The head is built before the context, exactly like Run13, so the legacy
+        # control reproduces the frozen initial weights under the same seed.
+        if module == "legacy":
+            self.fine = LegacyFineRefine(stem_channels=32, dim=64)
+        else:
+            self.fine = SubpixelSemanticRefine(with_context=module == "strac")
         with torch.random.fork_rng():
             torch.manual_seed(context_seed)
-            if module == "guide":
-                self.context = DiffGuideContext(channels=64)
+            if module == "strac":
+                self.context = STRACContext(channels=64, kv_mode=kv_mode,
+                                            source_rep=source_rep,
+                                            chunk_windows=chunk_windows,
+                                            attention_checkpoint=attention_checkpoint)
             else:
-                self.context = HRALSDContext(channels=64, stem_channels=16,
-                                             geometry=lsd_geometry,
-                                             detail=lsd_detail, d=lsd_dim)
-
-    def _decode(self, a, b, return_aux=False):
-        features_a, features_b = self.encoder(a), self.encoder(b)
-        tar, difference = self.tar(features_a[1:], features_b[1:])
-        needs_auxiliary = self.training or return_aux
-        if self.module == "lsd":
-            enhanced = list(tar)
-            auxiliary = self.context.make_guide(difference) if needs_auxiliary else None
-        else:
-            enhanced, auxiliary = self.context(tar, difference,
-                                               return_aux=needs_auxiliary)
-        stem = torch.cat((features_a[0], features_b[0]), 1)
-        pyramid = self.decoder.forward_pyramid(enhanced)
-        return pyramid, auxiliary, stem, features_a[0], features_b[0]
+                self.context = GuideContext(channels=64)
 
     @staticmethod
     def _resize(logits, size):
         return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
 
-    def _primary(self, coarse, semantic, stem, stem_a, stem_b, mask=None):
-        """64x64 logit -> 128x128 FineRefine (plus optional HRA-LSD) -> logits.
+    def _features(self, a, b, return_aux=False):
+        """One shared encoder/TAR/DCR pass and the guide logits it needs."""
+        encoder_a, encoder_b = self.encoder(a), self.encoder(b)
+        tar, difference = self.tar(encoder_a[1:], encoder_b[1:])
+        pyramid = self.decoder.forward_pyramid(tar)
+        needs_auxiliary = self.training or return_aux
+        guide, auxiliary = None, None
+        if needs_auxiliary:
+            guide = self.context.guide(difference)
+            auxiliary = dict(guide_logits=guide)
+        elif self.module == "strac" and self.kv_mode == "change":
+            guide = self.context.guide(difference[:2])
+        return dict(encoder_a=encoder_a, encoder_b=encoder_b, pyramid=pyramid,
+                    difference=difference, guide=guide, auxiliary=auxiliary)
 
-        ``semantic`` is the DCR's finest fused map (64 channels at 64x64); it is
-        the only semantic condition the local decomposition may read.
-        """
-        base = self._resize(coarse, stem.shape[-2:])
-        hidden = self.fine.head_in(base, stem)
-        if self.module == "lsd":
-            # write-back happens before DW3x3 + BN + SiLU, so the update is
-            # reshaped by a spatial convolution and a non-linearity instead of
-            # being absorbed by the final linear 1x1 head.
-            hidden = self.context.refine(stem_a, stem_b, semantic, hidden, mask=mask)
-        return base + self.fine.head_out(hidden)
+    def _primary(self, features, a, b, mask=None):
+        """The single primary prediction shared by ``forward``, ``predict`` and probes."""
+        pyramid = features["pyramid"]
+        stem_a, stem_b = features["encoder_a"][0], features["encoder_b"][0]
+        if self.module == "legacy":
+            base = self._resize(self.head(pyramid[0]), stem_a.shape[-2:])
+            primary = self.fine(base, torch.cat((stem_a, stem_b), 1))
+            return self._resize(primary, a.shape[-2:])
+        semantic1 = self.fine.project_semantics(pyramid[0])
+        condition = self._resize(semantic1, stem_a.shape[-2:])
+        context = None
+        if self.module == "strac":
+            semantic2 = self.fine.project_semantics(pyramid[1])
+            guide = None
+            if self.kv_mode == "change":
+                guide = tuple(features["guide"][:2])
+            context = self.context.strac(stem_a, stem_b,
+                                         features["encoder_a"][1:3],
+                                         features["encoder_b"][1:3],
+                                         condition, (semantic1, semantic2), guide)
+        return self.fine(a, b, stem_a, stem_b, condition, context)
 
     def forward(self, a, b, return_aux=False, mask=None):
         """Return four probabilities, or raw logits and the guide supervision."""
-        pyramid, auxiliary, stem, stem_a, stem_b = self._decode(a, b, return_aux=return_aux)
-        primary = self._resize(self._primary(self.head(pyramid[0]), pyramid[0], stem,
-                                             stem_a, stem_b, mask=mask), a.shape[-2:])
+        if a.shape != b.shape:
+            raise ValueError("the two dates must share shape")
+        features = self._features(a, b, return_aux=return_aux)
+        primary = self._primary(features, a, b, mask=mask)
         logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
-                             for feature in pyramid[1:]))
-        return (logits, auxiliary) if return_aux else tuple(x.sigmoid() for x in logits)
+                             for feature in features["pyramid"][1:]))
+        return (logits, features["auxiliary"]) if return_aux else tuple(
+            value.sigmoid() for value in logits)
 
     def predict(self, a, b):
-        """Return the final change probability without auxiliary prediction heads."""
-        pyramid, _, stem, stem_a, stem_b = self._decode(a, b)
-        refined = self._primary(self.head(pyramid[0]), pyramid[0], stem, stem_a, stem_b)
-        return self._resize(refined, a.shape[-2:]).sigmoid()
+        """Return the primary change probability without the guide or extra heads."""
+        features = self._features(a, b)
+        return self._primary(features, a, b).sigmoid()
 
     def switch_to_deploy(self):
+        if getattr(self, "deploy", False):
+            return self
         self.tar.switch_to_deploy()
         self.decoder.switch_to_deploy()
         self.fine.switch_to_deploy()
-        # the guide is training-only; keep the parameters for auxiliary evaluation
+        if self.module == "strac":
+            self.context.strac.switch_to_deploy()
+        self.deploy = True
         return self
 
     def diagnostics(self):

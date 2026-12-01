@@ -1,3 +1,13 @@
+# 2026-12-01 · CASA-STRAC / Run1：模型重构 + Run1 套件 + 本地预检（尚未训练）
+
+- 模型树重写：`models/` 只保留 STRAC 线。新增 `layers/diff_guide.py`（guide 从 hra_lsd 抽出、语义不变）、`layers/temporal_spatial_rep.py`（`BiTemporalSpatialRep`）、`layers/compress_kv.py`（cell/权重/池化/窗口）、`layers/strac.py`（完整 Q + 两级压缩 KV 双向交叉注意力）、`fine_refine.py`（SSR + 保留 Run13 `LegacyFineRefine`）；`casa_net.py` 改为 `--module {legacy,refine,strac}`；删除 `layers/hra_lsd.py`、`layers/lorentz_ops.py`、`test_hra_lsd.py`（仅归档的 `tools/simulation/s8b_fix.py` 等在函数内引用旧符号，不在活跃路径上）。
+- 参数（eval）：`LEGACY` 2,072,276 / 2,025,667（与 Run13 CTRL 逐位一致）；`REFINE` 2,079,594 / 2,030,422；`STRAC_FIXED/FULL` 2,096,540 / 2,042,758，`STRAC_PLAIN` 2,092,060 / 2,042,758。折叠 maxdiff 5.96e−08..2.086e−07、二值差 0（CPU）。
+- 单元测试：`models/test_strac.py` 33 项全过（CPU，torch 2.9.0+cpu）；`train_CASA.py` 协议改为 `casa_strac_run1_v1`，manifest 去掉 `lsd_*`、加 `kv_mode/source_rep/attention/chunk_windows/attention_checkpoint` 等；`last.pth` 的 `loader_rng_state` 改为 `{train,select}` 并修复 Run13 恢复时用 test 生成器状态覆盖 val 生成器的 bug。
+- Run1 套件（`train_scripts/CASA-STRAC/Run1/`）：`config.py`（20 job、5 臂、门限/对照/边界/小目标门）、`PROTOCOL.md`、`validate.py`（8 项静态审计，本地全过：矩阵/CLI/参数/公平性/predict 跳过 guide/竞争门/4 步梯度/no-op 守卫）、`prepare.py`（单测→validate→逐臂 smoke→设备折叠→真实 batch32 20 步 + 全量 val 预检）、`bootstrap.py`（sftp 改走 `push_file.py` 执行通道）、`pipeline.py`（拒绝 `preflight_skipped` 的 readiness）、`run_one.py`、`compare.py`（预注册对照 + 边界门）、`collect_results.py`、`benchmark.py`、`environment.sh`、`environment_probe.py`。
+- 本地 CPU 演练：`prepare.py --skip-preflight --fold-device cpu` 10 个 arm-instance smoke 全部参数精确匹配、折叠通过，`[READY]` 写入 `.tmp/STRAC_Run1`（故意只做 rehearsal，pipeline 会拒绝调度）。
+- 诊断工具（`tools/CASA-STRAC/Run1/`）：`common.py`、`branch_probe.py`（12 种反事实分支 + |Δlogit|）、`token_probe.py`（原型熵/分离度/有效 token）、`discrimination.py`（128² AUC）、`baseline_probe.py`（同 val 配对 + bootstrap）、`report.py`（汇总 markdown）。全部 `--dry-run --synthetic` 冒烟通过。
+- 待办：服务器 `bootstrap.py` → `prepare.py`（GPU 真实预检，不训练）→ 拉回 `analysis/preflight` 与报告 → 文档/指标同步 → 提交推送；正式训练需用户另行批准。
+
 # 2026-12-01 · Run13 停训与 pre-Run14 诊断（四项测试，SYSU best 为主）
 
 - 停训：Run13 `pipeline.py` 与两条训练进程已 `kill -TERM`，GPU0 上他人任务未动；已完成 14 项 TEST 区块保留（缺 `H_FULL-2334/LEVIR`、`H_FULL-2335/LEVIR`）。
