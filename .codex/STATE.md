@@ -1,3 +1,11 @@
+
+## 2026-12-01 19:47 · Run1 正式训练启动（GPU0，20 任务排队）
+
+- 用户批准在 GPU0 排训练并尽量并行。首次启动时 20 个任务里 6 个立即 OOM：调度器在子进程还没真正分配显存时又启动了第二个任务，两张“空头”预留叠加超卖。
+- 修复 `pipeline.py`：新增 `STARTUP_GRACE=240 s`、`warming(active)`（未在 `nvidia-smi` 显示 ≥80% 预留的进程按整份预留计入占用）、`process_memory(pid)`；新增 `test_pipeline.py` 5 个用例（槽位上限/外部占用/启动竞态/宽限期过期），本地全过。
+- 失败尝试的日志保存在 `ROOT/attempt-1/`、`ROOT/attempt-2/`（未产出 checkpoint）。清空 readiness 后重新 `bootstrap.py` 冻结 **36** 个文件，重跑 `prepare.py` 20 项生产预检：20/20 通过（`readiness.json` 19:47，132,904 B），随后 `pipeline.py` 启动队列。
+- 当前状态：`[QUEUE] readiness verified for 20 jobs`、`[START] LEGACY-2334/SYSU-CD-256`（pipeline PID 2525876）。GPU0 上还有他人 15.5 GiB 任务、GPU1 已满，因此**当前只有 1 个槽**可跑；等外部任务释放后调度器会自动加第二个（`fit()` 每次循环复查）。
+- 首个任务进展：epoch 1/107，val F1 0.7935（LEGACY，SYSU），105 s/epoch，step 800/40125；`[SPATIAL-DIAG]`/`[LOSS-DIAG]` 每轮自动落日志。
 # 2026-12-01 · CASA-STRAC / Run1：按审核意见修复代码与统计口径（仍未训练）
 
 - 依据：`docs/temporary/CASA-STRAC_Run1_源码与模型设计审核意见.md`（对象 `8eb8c34`）。结论是设计方向保留、代码/统计需先修；本轮不改 SSR/STRAC 机制、不恢复 HRA/双曲、不加新损失或分支。

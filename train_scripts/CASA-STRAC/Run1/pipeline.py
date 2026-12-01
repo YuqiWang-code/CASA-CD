@@ -21,9 +21,42 @@ FORECAST_HOURS = {f"{arm}/{dataset}": hours
                    for (arm, dataset), hours in C.FORECAST_HOURS.items()}
 
 
+STARTUP_GRACE = 240.0
+WARMUP_FRACTION = 0.8
+
+
 def free_memory(gpu):
     return int(subprocess.check_output(['nvidia-smi', '-i', str(gpu), '--query-gpu=memory.free',
                                         '--format=csv,noheader,nounits'], text=True).strip())
+
+
+def process_memory(pid):
+    """Resident GPU memory of one PID; 0 while the process has not allocated yet."""
+    output = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid,used_memory',
+                                      '--format=csv,noheader,nounits'], text=True)
+    for line in output.splitlines():
+        pid_text, memory_text = [part.strip() for part in line.split(',')]
+        if pid_text.isdigit() and int(pid_text) == pid:
+            return int(memory_text)
+    return 0
+
+
+def warming(active):
+    """Reserve memory for jobs whose CUDA allocations are not visible yet.
+
+    A freshly launched process passes the free-memory test before PyTorch has
+    allocated anything, so a second launch on the same card can overcommit and
+    both jobs die with CUDA OOM. Until a job shows up in nvidia-smi with most of
+    its reservation, count that reservation against the card.
+    """
+    total = 0
+    now = time.time()
+    for item in active.values():
+        if now - item['started'] >= STARTUP_GRACE:
+            continue
+        if process_memory(item['process'].pid) < WARMUP_FRACTION * item['reserved']:
+            total += item['reserved']
+    return total
 
 
 def job_key(job):
@@ -54,7 +87,8 @@ def fit(pending, active, budget, gpu):
     """
     if not pending or len(active) >= SLOTS:
         return None
-    available = min(budget - sum(item['reserved'] for item in active.values()), free_memory(gpu) - HEADROOM)
+    available = min(budget - sum(item['reserved'] for item in active.values()),
+                    free_memory(gpu) - HEADROOM - warming(active))
     for job in pending:
         if reservation_mib(job[0]) <= available:
             return job
@@ -243,7 +277,8 @@ def main():
                         command.append('--resume')
                     process = subprocess.Popen(command, start_new_session=True)
                     reserved = reservation_mib(arm)
-                    per_gpu[gpu][process.pid] = dict(job=job, process=process, reserved=reserved)
+                    per_gpu[gpu][process.pid] = dict(job=job, process=process, reserved=reserved,
+                                                     started=time.time())
                     folder = ROOT.joinpath(*job)
                     folder.mkdir(parents=True, exist_ok=True)
                     write_json(folder / 'placement.json', dict(
