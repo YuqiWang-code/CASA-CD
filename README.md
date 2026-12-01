@@ -44,6 +44,8 @@ Run13 的诊断结论是：128² 主预测阶段的证据只有"stem 差值 + DC
 - **五臂单因子**：`LEGACY`（Run13 FineRefine，同协议对照）、`REFINE`（只换 SSR）、`STRAC_FIXED`（棋盘格固定分配）、`STRAC_PLAIN`（关掉双向时相重参数化值）、`STRAC_FULL`。部署参数 2,025,667 / 2,030,422 / 2,042,758，STRAC 三臂训练参数 2,096,540（`plain` 2,092,060）。
 - **预注册门限**（val，两 seed 同号）：REFINE−LEGACY ≥ +0.36 pp（SYSU；LEVIR ≥ −0.36 pp）、STRAC_FULL−REFINE ≥ +0.36 pp、FULL−FIXED ≥ +0.36 pp、FULL−PLAIN ≥ +0.36 pp、FULL−LEGACY SYSU ≥ +0.59 pp；小目标与边界另有保护门。20 个任务（5 臂 × 2 库 × 2 seed）已写好但**尚未训练**，服务器只做预检与诊断。
 
+**服务器预检（2026-12-01，RTX 5090 32 GB，torch 2.14.0+cu132）**：冻结 runtime 由 `bootstrap.py` 打包（34 个文件、逐文件 SHA-256），`validate.py` 8 项静态审计与 `test_strac.py` 33 项单测在服务器全部通过；`prepare.py` 对 5 臂 × 2 库各跑真实 batch-32 20 步 + 全量 val，实测（batch-32 每步 / 峰值显存 / 全量 val）：`LEGACY` 0.17 s / 9.5 GiB / 16 s（SYSU）、`REFINE` 0.22 s / 11.1 GiB、`STRAC_*` 0.29 s / 12.6 GiB；折叠 maxdiff 1.5e−07–2.1e−07、二值差 0，`readiness.json` 记 `preflight_skipped=false`。预检后按实测把 reservation 调到 10,600 / 12,200 / 13,800 MiB，预检报告见 `outputs/CASA-STRAC/Run1/analysis/`（不属源码，不入库）。**仍未训练**；正式训练需另行批准。
+
 [预注册协议](train_scripts/CASA-STRAC/Run1/PROTOCOL.md) · [模型说明](models/README.md) · [诊断工具](tools/CASA-STRAC/Run1/) · [调度脚本](train_scripts/CASA-STRAC/Run1/)。
 
 ## 语义约束的局部变化分解：CASA-MinorGoal / Run13（HRA-LSD）

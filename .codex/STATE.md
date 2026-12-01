@@ -6,7 +6,10 @@
 - Run1 套件（`train_scripts/CASA-STRAC/Run1/`）：`config.py`（20 job、5 臂、门限/对照/边界/小目标门）、`PROTOCOL.md`、`validate.py`（8 项静态审计，本地全过：矩阵/CLI/参数/公平性/predict 跳过 guide/竞争门/4 步梯度/no-op 守卫）、`prepare.py`（单测→validate→逐臂 smoke→设备折叠→真实 batch32 20 步 + 全量 val 预检）、`bootstrap.py`（sftp 改走 `push_file.py` 执行通道）、`pipeline.py`（拒绝 `preflight_skipped` 的 readiness）、`run_one.py`、`compare.py`（预注册对照 + 边界门）、`collect_results.py`、`benchmark.py`、`environment.sh`、`environment_probe.py`。
 - 本地 CPU 演练：`prepare.py --skip-preflight --fold-device cpu` 10 个 arm-instance smoke 全部参数精确匹配、折叠通过，`[READY]` 写入 `.tmp/STRAC_Run1`（故意只做 rehearsal，pipeline 会拒绝调度）。
 - 诊断工具（`tools/CASA-STRAC/Run1/`）：`common.py`、`branch_probe.py`（12 种反事实分支 + |Δlogit|）、`token_probe.py`（原型熵/分离度/有效 token）、`discrimination.py`（128² AUC）、`baseline_probe.py`（同 val 配对 + bootstrap）、`report.py`（汇总 markdown）。全部 `--dry-run --synthetic` 冒烟通过。
-- 待办：服务器 `bootstrap.py` → `prepare.py`（GPU 真实预检，不训练）→ 拉回 `analysis/preflight` 与报告 → 文档/指标同步 → 提交推送；正式训练需用户另行批准。
+- 服务器预检（2026-12-01，RTX 5090，torch 2.14.0+cu132 / CUDA 13.2 / driver 595.80）：`bootstrap.py` 冻结 34 个文件（base commit `ec09254`）到 `/home/yqwang/outputs/CASA-CD/CASA-STRAC/Run1/runtime`；服务器直接跑 `validate.py` 8 项、单测 33 项全过（无 pytest，`test_strac.py` 走内置 runner）；`prepare.py --fold-device cuda:0 --preflight-device cuda:0` 完成 5 臂 × 2 库 × 20 步 + 全量 val，`readiness.json` `passed=true`、`preflight_skipped=false`。
+- 实测（batch-32 每步 / 峰值 / 全量 val）：`LEGACY` 0.17 s / 9.5 GiB / 16–17 s（SYSU）、4.4 s（LEVIR）；`REFINE` 0.22 s / 11.1 GiB / 17.6 s、4.6 s；`STRAC_*` 0.27–0.30 s / 12.5–12.7 GiB / 20–22 s、5.6–5.9 s。SDPA flash/mem_efficient/math 三个后端均可用。折叠（cuda）maxdiff 1.19e−07–2.09e−07、二值差 0。按实测把 reservation 改为 10,600 / 12,200 / 13,800 MiB，`FORECAST_HOURS` 按 epoch 数与实测步时重估（SYSU 2.8/3.7/4.7 h，LEVIR 2.4/3.3/4.2 h）。
+- 诊断工具在服务器真实数据上冒烟（随机权重、`--limit 2`、GPU0）：`token_probe` 两级原型 entropy 0.845/0.896、separation 1.37/1.35、participation 8.0/27.7（`1/Σw²`，旧口径 "effective tokens" 实为活跃子像素数，已改）；`branch_probe` 12 种反事实 |Δlogit| 3.9e−06–1.4e−02（`no_R` 最大、`fixed/uniform` 最小）；`discrimination` 128² raw AUC 0.535 / context 0.467（随机初始化、仅作管道验证）。产物：`ROOT/analysis/preflight/*.json`、`ROOT/analysis/diagnostics/{REPORT.md,branch,token,discrimination}`，本地拉回到 `outputs/CASA-STRAC/Run1/analysis/`。
+- 预检报告：`docs/temporary/CASA-STRAC_Run1_preflight_report.md`。仍未训练；正式训练需用户另行批准。
 
 # 2026-12-01 · Run13 停训与 pre-Run14 诊断（四项测试，SYSU best 为主）
 

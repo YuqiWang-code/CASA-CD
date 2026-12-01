@@ -69,8 +69,8 @@ def main():
             labels.append(label.cpu())
             row = dict(index=index)
             for name in ("raw", "context"):
-                score = signals[name][-1][-1].numpy()
-                truth = label[-1].numpy()
+                score = signals[name][-1][-1].detach().cpu().numpy()
+                truth = label[-1].detach().cpu().numpy()
                 row[name] = auc(score, truth)
             per_image.append(row)
     payload = dict(protocol="casa_strac_run1_v1", arm=args.arm, dataset=args.dataset,
@@ -78,8 +78,8 @@ def main():
                    pooled={}, per_image=per_image, definition="128x128 max-pooled label")
     for name in ("raw", "context"):
         if signals[name]:
-            stacked = torch.cat(signals[name], dim=0).numpy()
-            truth = torch.cat(labels, dim=0).numpy() > 0.5
+            stacked = torch.cat(signals[name], dim=0).detach().cpu().numpy()
+            truth = torch.cat(labels, dim=0).detach().cpu().numpy() > 0.5
             payload["pooled"][name] = auc(stacked, truth)
     for name, value in payload["pooled"].items():
         print(f"[DISCRIMINATION] {name:8s} pooled AUC={value:.4f}")

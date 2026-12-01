@@ -57,14 +57,14 @@ def branch_section():
 
 def token_section():
     lines = ["", "## Prototype / KV usage", "",
-             "| arm | dataset | level | entropy | separation | degenerate | effective tokens |",
+             "| arm | dataset | level | entropy | separation | degenerate | participation (1..n) |",
              "|---|---|---|---|---|---|---|"]
     for path in sorted((ROOT / "analysis" / "diagnostics").glob("token-*.json")):
         value = read_json(path) or {}
         for scale, item in (value.get("levels") or {}).items():
             lines.append(f"| {value.get('arm')} | {value.get('dataset')} | {scale} | "
                          f"{item['entropy']:.3f} | {item['separation']:.3f} | "
-                         f"{item['degenerate']:.3f} | {item['effective_tokens_mean']:.1f} |")
+                         f"{item['degenerate']:.3f} | {item.get('participation_mean', float('nan')):.2f} |")
     return lines
 
 

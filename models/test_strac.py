@@ -21,10 +21,30 @@ S11 PixelShuffle/PixelUnshuffle round-trip and the 256x256 main output
 S12 labels, masks and ``return_aux`` do not move the primary logits
 """
 import math
+import os
 import sys
 from pathlib import Path
 
-import pytest
+try:
+    if os.environ.get("STRAC_TEST_RUNNER"):
+        raise ModuleNotFoundError("forced runner mode")
+    import pytest
+except ModuleNotFoundError:  # the frozen server runtime has no pytest
+    class _Parametrize:
+        """Record parametrisation so ``run_all`` can replay it without pytest."""
+
+        @staticmethod
+        def parametrize(argnames, argvalues):
+            def decorate(function):
+                function.__parametrize__ = (argnames, argvalues)
+                return function
+
+            return decorate
+
+    class _Pytest:
+        mark = _Parametrize
+
+    pytest = _Pytest()
 import torch
 from torch.nn import functional as F
 
@@ -465,5 +485,24 @@ def test_no_op_guard_switches_change_the_output():
             module.weight.sub_(noise)
 
 
+def run_all():
+    """Run every test function in this module without pytest (server fallback)."""
+    passed = 0
+    for name, value in list(globals().items()):
+        if not (name.startswith("test_") and callable(value)):
+            continue
+        spec = getattr(value, "__parametrize__", None)
+        cases = spec[1] if spec else [()]
+        for index, case in enumerate(cases):
+            arguments = case if isinstance(case, tuple) else (case,)
+            print(f"[TEST] {name}[{index}]")
+            value(*arguments)
+            passed += 1
+    print(f"[TESTS] {passed} passed")
+    return 0
+
+
 if __name__ == "__main__":
+    if not hasattr(pytest, "main"):
+        sys.exit(run_all())
     sys.exit(pytest.main([__file__, "-q"]))

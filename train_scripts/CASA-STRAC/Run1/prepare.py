@@ -73,7 +73,7 @@ def unit_tests():
     command = [sys.executable, "-m", "pytest", str(path), "-q"]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0 and "No module named pytest" in (result.stderr or ""):
-        print("[UNITTEST] pytest unavailable; running models/test_strac.py directly")
+        print("[UNITTEST] pytest unavailable; running the module runner")
         result = subprocess.run([sys.executable, str(path)], capture_output=True, text=True)
     tail = (result.stdout or "").strip().splitlines()[-3:]
     print("[UNITTEST] " + " | ".join(tail))

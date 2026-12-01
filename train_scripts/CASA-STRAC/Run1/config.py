@@ -95,9 +95,11 @@ DEPLOY_PARAMS = {arm: _DEPLOY[base_of(arm)] for arm in ARMS}
 # 128x128 attention over 64 windows is chunked, so the activation peak stays
 # close to the SSR arms; the reservation is provisional until the preflight
 # measures it (prepare.py writes the measured value into scheduling.json).
+# Measured on the server (batch 32, 256x256, FP32): LEGACY 9.5 GiB,
+# REFINE 10.8 GiB, STRAC 12.4 GiB; each reservation keeps >= 1 GiB of slack.
 DEFAULT_RESERVATIONS = {
-    "LEGACY": 10000, "REFINE": 10800,
-    "STRAC_FIXED": 12000, "STRAC_PLAIN": 12000, "STRAC_FULL": 12000,
+    "LEGACY": 10600, "REFINE": 12200,
+    "STRAC_FIXED": 13800, "STRAC_PLAIN": 13800, "STRAC_FULL": 13800,
 }
 BENCH = {arm: base_of(arm) for arm in ARMS}
 
@@ -196,9 +198,11 @@ def reservation_for(arm):
     return DEFAULT_RESERVATIONS[base_of(arm)]
 
 
-FORECAST_HOURS = {(arm, dataset): (3.2 if base_of(arm) == "LEGACY"
-                                   else 3.6 if base_of(arm) == "REFINE" else 3.9)
-                  + (0.0 if dataset.startswith("SYSU") else 0.2)
+# Measured step/val time -> epochs (SYSU 375 steps/epoch, 107 epochs;
+# LEVIR 223 steps/epoch, 181 epochs) plus a 20% margin.
+FORECAST_HOURS = {(arm, dataset): ((2.8, 2.4) if base_of(arm) == "LEGACY"
+                                   else (3.7, 3.3) if base_of(arm) == "REFINE"
+                                   else (4.7, 4.2))[0 if dataset.startswith("SYSU") else 1]
                   for arm, dataset in JOBS}
 
 

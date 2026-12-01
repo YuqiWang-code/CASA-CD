@@ -22,9 +22,11 @@ def summarise(weights):
     report["prototype_mass_imbalance"] = float((mass[..., 0] - mass[..., 1]).abs().mean())
     dominant = mass.argmax(dim=-1)
     report["dominant_fraction"] = float((dominant == 0).float().mean())
-    effective = (weights > 1e-3).float().sum(dim=-1)
-    report["effective_tokens_mean"] = float(effective.mean())
-    report["effective_tokens_min"] = float(effective.min())
+    # participation ratio 1/sum(w^2) in [1, n]: how many of the n cell pixels
+    # the two prototypes actually split the cell between
+    participation = 1.0 / (weights ** 2).sum(dim=-1).clamp_min(1e-12)
+    report["participation_mean"] = float(participation.mean())
+    report["participation_min"] = float(participation.min())
     return report
 
 
