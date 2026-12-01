@@ -1,6 +1,6 @@
 # CASA-CD 交接文档
 
-> 更新于 2026-12-01，对应 `HEAD = a8875c6`（`origin/main` 已同步）。
+> 更新于 2026-12-01，对应 Run13 停训后的状态（`origin/main` 已同步；HEAD 以 `git log -1` 为准）。
 > Run13（HRA-LSD）已跑完 14/16 项并停训，pre-Run14 诊断已完成；下一轮（Run14）方案尚未给出。
 > 更细的流水账在 `.codex/STATE.md`，对外叙述在 `README.md`；本文只讲「东西在哪、是干什么的、现在是什么状态、怎么用」。
 
@@ -27,7 +27,7 @@
 | `models_v1/` | 早期（CASA / CASA-TViM 时代）的代码树，只作历史参考，不再训练。 |
 | `train_scripts/` | 逐轮实验套件（见 §3）。**每一轮的 `pipeline.py` 就是那一轮的调度器**，不是全局服务。 |
 | `tools/` | 通用分析工具（见 §4）：下载日志、写指标表、源码快照、Run13 诊断套件、双曲仿真修正版。 |
-| `docs/` | 文档、指标表、PPT、快照、文献（见 §6）。 |
+| `docs/` | 文档、指标表、PPT、快照、文献（见 §6）。交接文档在 `docs/HANDOVER.md`。 |
 | `outputs/` | **不进 git**：本地日志镜像、分析产物、图片、远程命令脚本（见 §5）。 |
 | `.codex/` | 项目工具与上下文：SSH 连接、状态查询、服务器说明、逐轮流水账（见 §7.1）。 |
 | `.vscode/sftp.json` | **服务器凭据（host/port/user/password），已在 `.gitignore` 里，永不提交。** |
@@ -146,8 +146,9 @@ outputs/
 |---|---|
 | `experiment_metrics.xlsx` | **正式指标总表**（sheet `metrics`，475 行）。一行 = 一个 (tag, run, arm, dataset, seed) 的正式 TEST。跨轮比较只看这里。**注意 Run13 只有 6 行入库（14 项已完成），Run10 仍有 6 行 `Run=None` 的残留，需要重生成。** |
 | `CASA_总体模型结构.pptx` | 顶层结构图（历史遗留，仍写 MobileNetV2）。 |
+| `HANDOVER.md` | 本文件：目录结构、当前状态、服务器/GitHub 用法、踩坑与未结事项。 |
 | `temporary/` | 逐轮交付快照：`models_and_metrics_<tag>_<Run>/`、`run13_logs/`（压缩训练日志）、`run13_diagnostics/`（紧凑 CSV/JSON）、`CASA-MinorGoal_Run13_preRun14_diagnostics.md`（诊断报告全文）。 |
-| `temporary/过去的想法/` | 更早的设计草稿与交接文本（本文件在这里）。 |
+| `temporary/过去的想法/` | 更早的设计草稿与交接文本。 |
 | `simulation/hyperbolic_v6/` | 双曲仿真的原始结果与 `final_addendum/`（2026-11-27 修正版结论、撤回清单）。 |
 | `experiments/` | 按 tag 的实验记录（CASA-Pyramid / CASA-MoE），含曲线与阶段结论。 |
 | `参考文献/` | 文献 PDF 与索引（体积大，未全部入库）。 |
@@ -191,7 +192,7 @@ source /home/yqwang/outputs/CASA-CD/CASA-MinorGoal/Run13/runtime/train_scripts/C
 |---|---|
 | remote | `https://github.com/YuqiWang-code/CASA-CD.git`（`origin`） |
 | 分支 | `main`（无 PR 流程，直接提交推送） |
-| 当前 HEAD | `a8875c6` |
+| 当前 HEAD | 以 `git log -1` 为准（写文档时为 `a8875c6`） |
 | 凭据 | 必须显式指定 helper，否则弹 GUI 卡死：`GIT_TERMINAL_PROMPT=0 git -c credential.helper='!"/c/Program Files/Git/mingw64/bin/git-credential-manager.exe"' push` |
 | 入库 | 源码、`README`/`AGENTS`、`docs/experiment_metrics.xlsx`、`docs/temporary/**` 快照 |
 | 不入库 | `*.pth`/`*.pt`、`outputs/`、`.vscode/`、`.tmp/`、`__pycache__/`、数据集 |
