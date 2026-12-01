@@ -1,3 +1,13 @@
+# 2026-12-01 · Run13 训练进行中（13/16）与阶段性结果快照
+
+- 队列在 GPU1 双槽运行；16 项完成 13 项、0 失败。剩余 `E_FULL-2335/LEVIR`、`H_FULL-2334/LEVIR`、`H_FULL-2335/LEVIR`，预计 12 月 1 日 18:00–19:00 收尾。
+- 已完成：SYSU 8 项全部；LEVIR 的 CTRL×2、E_LOW×2、E_FULL-2334。
+- 关键观察（val 选模口径）：SYSU CTRL 81.340、E_LOW 81.355（+0.02 pp）、E_FULL 81.050、H_FULL 81.450；LEVIR CTRL 91.580、E_LOW 91.640（+0.06 pp）、E_FULL 91.560。功能门 `E_LOW−CTRL ≥ +0.59` 在 val 上未通过。
+- TEST（描述性）：SYSU CTRL 81.36、E_LOW 82.33（+0.97 pp）、E_FULL 82.31、H_FULL 82.54；LEVIR CTRL 91.03、E_LOW 90.99、E_FULL-2334 91.19。val 与 TEST 差距说明不能用 TEST 差值代替选模优势。
+- 小目标：1–16 px 组件召回在 E_LOW-2335（SYSU TEST 7.2% vs CTRL 8.7–10.1%）、E_FULL-2334（LEVIR val 4.6% vs CTRL 7.4–9.3%）下降，小目标门未过。
+- 产物：`docs/temporary/CASA-MinorGoal_Run13_partial_results.md`、`docs/temporary/run13_logs/<arm>/<dataset>/train_log.txt.gz`（15 份日志，1.3 MB）。
+- 部署折叠：各已完成项 `maxdiff ≤ 9.6e-07`、二值差 0。
+
 # 2026-11-30 · Run13 训练 OOM、并发收缩与 GPU0 排队等待（进行中）
 
 - 15:25 `E_LOW-2334/SYSU` 因 CUDA OOM 失败：GPU0 上外部进程占 8,178 MiB，我们两条 LSD 各约 12.3 GiB，合计 31.2/31.35 GiB，`dw_norm` 的 BN 再要 128 MiB 即崩（不是代码或数据问题）。
