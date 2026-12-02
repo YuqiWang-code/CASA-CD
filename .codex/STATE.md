@@ -10,6 +10,12 @@
 - 现有 SYSU val F1（选模轮）：LEGACY 80.92/81.12，REFINE 81.34(2335)，STRAC_FIXED 81.48/81.57，STRAC_PLAIN 81.69(2335)；TEST F1：LEGACY 81.60/81.17，REFINE 82.22，STRAC_FIXED 81.70/83.03，STRAC_PLAIN 82.51。REFINE−LEGACY 仅 +0.23 pp（低于 +0.36 门），FIXED−REFINE +0.23 pp，PLAIN−FIXED +0.12 pp；FULL 尚未出数，所有机制门仍 pending。
 - 部署折叠：训练后四尺度 maxdiff 5.4e−07–6.6e−07，`deploy_binary_disagreement=0`。best epoch 落在 10–33/107，后段 val 回落到 ~0.80。
 - 待办：FULL 两项 SYSU 出数后看 attention/guide/rep 门；队列结束后重跑两个 OOM 任务；再给 pipeline 加外部显存余量与失败自动重排队（不要在运行中改 runtime）。
+- 12-02 13:10 复核：完成 9/20（SYSU 七项含 FULL 两 seed + `LEGACY-2334/LEVIR`），在训 `LEGACY-2335/LEVIR`、`REFINE-2334/LEVIR`，仍失败 REFINE-2334/SYSU、STRAC_PLAIN-2334/SYSU；GPU0 两槽（23.1 GiB），GPU1 仍是他人 29.6 GiB。
+- SYSU val F1：LEGACY 80.92/81.12、REFINE 81.34(2335)、FIXED 81.48/81.57、PLAIN 81.69(2335)、**FULL 81.65/81.32**。对照（pp）：SSR +0.23；attention（FULL−REFINE）−0.02；guide（FULL−FIXED）+0.17/−0.25；rep（FULL−PLAIN）−0.36；final（FULL−LEGACY）+0.73/+0.21 —— **SYSU 上没有任何机制门通过，final 门在 seed 2335 上失败**。
+- SYSU TEST F1（描述性）：LEGACY 81.60/81.17、REFINE 82.22、FIXED 81.70/83.03、PLAIN 82.51、FULL 82.57/83.31；LEVIR LEGACY-2334 test 91.10 / val 91.57。
+- 保护门（FULL vs LEGACY，SYSU）：BF1@2 −1.55/−1.98 pp、BF1@1 −1.18/−1.71 pp（都变差）；1–16 px 组件召回 −4.08/+9.18、像素召回 −3.68/+2.72、背景 FP −0.46/+1.38（2335 超 +0.05 上限）。即 FULL 的 TEST 增益主要来自更高召回（predict 更松），边界与小目标保护未通过。
+- 部署折叠：训练后 maxdiff 5.4e−07–6.6e−07、`deploy_binary_disagreement=0`；LEGACY/LEVIR-2334 单任务 10255.9 s、峰值 9804 MiB。
+- 结论待 LEVIR 十项与两个重跑补齐；当前判断：SSR 与 STRAC 在 SYSU 上只有 +0.2–0.7 pp 的弱增益且方向不稳定，注意力本身相对 REFINE ≈ 0，guide 引导分配没有体现优势。
 # 2026-12-01 · CASA-STRAC / Run1：按审核意见修复代码与统计口径（仍未训练）
 
 - 依据：`docs/temporary/CASA-STRAC_Run1_源码与模型设计审核意见.md`（对象 `8eb8c34`）。结论是设计方向保留、代码/统计需先修；本轮不改 SSR/STRAC 机制、不恢复 HRA/双曲、不加新损失或分支。
