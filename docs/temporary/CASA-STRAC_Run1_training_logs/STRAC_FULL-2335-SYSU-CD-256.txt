@@ -1,0 +1,52 @@
+# CASA-STRAC Run1 · STRAC_FULL-2335 / SYSU-CD-256
+
+- 快照时间：2026-12-02 08:51 中国标准时间（快照只记录当前状态；队列仍在运行，最终日志以服务器 `outputs/CASA-STRAC/Run1/` 为准）
+- 原始日志：`/home/yqwang/outputs/CASA-CD/CASA-STRAC/Run1/STRAC_FULL-2335/SYSU-CD-256/train_log.txt`（服务器，不入库）
+
+## 运行配置
+```
+[PROTOCOL-VERSION] casa_strac_run1_v1
+[GUIDE-OBJECTIVE] raw_area_bce
+[CONFIG] {"protocol": "casa_strac_run1_v1", "module": "strac", "seed": 2335, "tar_variant": "cg", "decoder_variant": "reparam", "context_seed": 2335, "loader_randomness": "independent seeded sampler/worker generators", "train_loader_seed": 2335, "evaluation_loader_seed": 2336, "max_steps_requested": 40000, "actual_steps": 40125, "epochs": 107, "train_batches": 375, "batch_size": 32, "lr": 0.0005, "encoder_lr": 0.0005, "encoder_lr_mult": 1.0, "optimizer": "Adam(0.9,0.99),eps=1e-8", "weight_decay": 0.0001, "body_weight_decay_mode": "coupled_l2", "context_projection_weight_decay": 0.0001, "context_projection_weight_decay_mode": "decoupled", "context_other_weight_decay": 0.0, "context_projection_decay_parameters": ["context.guide.guide.weight", "context.strac.q_proj.weight", "context.strac.k_proj1.weight", "context.strac.k_proj2.weight", "context.strac.v_rep1.temporal.proj_c.weight", "context.strac.v_rep1.temporal.proj_s.weight", "context.strac.v_rep1.temporal.proj_d.weight", "context.strac.v_rep1.spatial.dw3.weight", "context.strac.v_rep1.spatial.dw13.weight", "context.strac.v_rep1.spatial.dw31.weight", "context.strac.v_rep2.temporal.proj_c.weight", "context.strac.v_rep2.temporal.proj_s.weight", "context.strac.v_rep2.temporal.proj_d.weight", "context.strac.v_rep2.spatial.dw3.weight", "context.strac.v_rep2.spatial.dw13.weight", "context.strac.v_rep2.spatial.dw31.weight", "context.strac.v_proj.weight", "context.strac.out.weight"], "optimizer_groups": [{"name": "encoder", "lr_scale": 1.0, "weight_decay": 0.0001, "lr": 0.0005, "decoupled_weight_decay": false}, {"name": "body_decay", "lr_scale": 1.0, "weight_decay": 0.0001, "lr": 0.0005, "decoupled_weight_decay": false}, {"name": "context_decay", "lr_scale": 1.0, "weight_decay": 0.0001, "lr": 0.0005, "decoupled_weight_decay": true}, {"name": "context_no_decay", "lr_scale": 1.0, "weight_decay": 0.0, "lr": 0.0005, "decoupled_weight_decay": false}], "selection": "best val F1 at threshold 0.5 each epoch, ties update", "selection_split": "val", "independent_test": true, "test_primary_threshold": 0.5, "calibration_split": "val", "validation_threshold_grid": [0.1, 0.105, 0.11, 0.115, 0.12, 0.125, 0.13, 0.135, 0.14, 0.145, 0.15, 0.155, 0.16, 0.165, 0.17, 0.175, 0.18, 0.185, 0.19, 0.195, 0.2, 0.205, 0.21, 0.215, 0.22, 0.225, 0.23, 0.235, 0.24, 0.245, 0.25, 0.255, 0.26, 0.265, 0.27, 0.275, 0.28, 0.285, 0.29, 0.295, 0.3, 0.305, 0.31, 0.315, 0.32, 0.325, 0.33, 0.335, 0.34, 0.345, 0.35, 0.355, 0.36, 0.365, 0.37, 0.375, 0.38, 0.385, 0.39, 0.395, 0.4, 0.405, 0.41, 0.415, 0.42, 0.425, 0.43, 0.435, 0.44, 0.445, 0.45, 0.455, 0.46, 0.465, 0.47, 0.475, 0.48, 0.485, 0.49, 0.495, 0.5, 0.505, 0.51, 0.515, 0.52, 0.525, 0.53, 0.535, 0.54, 0.545, 0.55, 0.555, 0.56, 0.565, 0.57, 0.575, 0.58, 0.585, 0.59, 0.595, 0.6, 0.605, 0.61, 0.615, 0.62, 0.625, 0.63, 0.635, 0.64, 0.645, 0.65, 0.655, 0.66, 0.665, 0.67, 0.675, 0.68, 0.685, 0.69, 0.695, 0.7], "preprocessing": {"color_order": "RGB", "input_size": [256, 256], "image_interpolation": "bilinear", "mask_interpolation": "nearest", "normalization_mean": [0.485, 0.456, 0.406], "normalization_std": [0.229, 0.224, 0.225], "label_threshold": 128, "train_crop_probability": 0.5, "train_crop_max_margin": 8, "horizontal_flip_probability": 0.5, "vertical_flip_probability": 0.5, "quarter_turns": [0, 1, 2, 3], "temporal_exchange_probability": 0.5, "independent_photometric_augmentation": false, "evaluation_augmentation": false}, "deep_supervision": 4, "label_threshold": 128, "context_geometry": "euclidean", "context_axis": {"mode": "strac", "geometry": "euclidean", "evidence_channels": 0, "writeback": "ssr_context_fusion", "neighbourhood": "none", "prototypes": true, "kv_tokens": 544, "grid_sizes": [16, 4], "query_hw": [128, 128], "query_tokens": 32768, "source_hw": [64, 32], "pool_sizes": [4, 8], "positions_per_cell": [16, 64], "unique_kv_tokens": [512, 32], "per_query_kv": 40, "heads": 4, "head_dim": 8, "cross_date": true, "cross_level": true, "source_rep": "rep", "kv_mode": "change", "prototypes_per_cell": 2, "chunk_windows": 8, "attention_checkpoint": false, "window": 16, "windows": 64}, "kv_mode": "change", "source_rep": "rep", "head": "subpixel_semantic_refine", "head_context_fusion": true, "attention": {"mode": "strac", "geometry": "euclidean", "evidence_channels": 0, "writeback": "ssr_context_fusion", "neighbourhood": "none", "prototypes": true, "kv_tokens": 544, "grid_sizes": [16, 4], "query_hw": [128, 128], "query_tokens": 32768, "source_hw": [64, 32], "pool_sizes": [4, 8], "positions_per_cell": [16, 64], "unique_kv_tokens": [512, 32], "per_query_kv": 40, "heads": 4, "head_dim": 8, "cross_date": true, "cross_level": true, "source_rep": "rep", "kv_mode": "change", "prototypes_per_cell": 2, "chunk_windows": 8, "attention_checkpoint": false, "window": 16, "windows": 64}, "chunk_windows": 8, "attention_checkpoint": false, "context_grid_sizes": [], "kv_tokens": 544, "reliability_prior": "area_bce_change_guide", "context_readout": "ssr_context_fusion", "context_values": "bidirectional_temporal_spatial_pair", "guide_objective": "raw_area_bce", "guide_effective_coefficients": {"raw": 0.1}, "auxiliary_weights": {"guide": 0.1}, "interior_positive_weight": 1.0, "interior_weighting": {"output": 0, "gt_boundary_radius": 2, "normalization": "sum_weighted_bce/sum_pixel_weights"}, "source_files": ["models/dataset/casa_transforms.py", "models/dataset/dataset.py", "models/model/casa_net.py", "models/model/edge_supervision.py", "models/model/fine_refine.py", "models/model/layers/__init__.py", "models/model/layers/compress_kv.py", "models/model/layers/diff_guide.py", "models/model/layers/strac.py", "models/model/layers/temporal_spatial_rep.py", "models/model/metric_tool.py", "models/model/mobilenet_v2.py", "models/model/str_dcr.py", "models/model/str_reparam.py", "models/model/str_tar.py", "models/operating_point.py", "models/test_strac.py", "models/train_CASA.py"], "warmup_steps": 200, "evaluation_split": "val", "precision": {"input": "float32", "amp": false, "cudnn_tf32": true, "matmul_tf32": false, "cudnn_benchmark": true}, "device": "cuda:0", "source_archive": "/home/yqwang/outputs/CASA-CD/CASA-STRAC/Run1/source_code.tar.gz", "dataset": "/share_datasets/CD/SYSU-CD-256", "pretrained": "/home/yqwang/projects/CASA-CD/pretrained_weight/mobilenet_v2-b0353104.pth", "deploy_verification": "strict_fp32_fold_v1"}
+[MAX-STEPS] requested=40000 actual=40125 epochs=107 train_batches=375
+```
+
+## 参数量
+```
+[TOTAL-PARAMS] 2.096540 M
+```
+
+## 验证集轨迹（每个 epoch，选模口径 val）
+
+| epoch | F1 | IoU | Kappa | 秒 |
+|---|---|---|---|---|
+| 0/107 | 0.773268 | 0.630348 | 0.712010 | 126.6 |
+| 1/107 | 0.789811 | 0.652634 | 0.736730 | 117.5 |
+| 2/107 | 0.794912 | 0.659629 | 0.743495 | 115.3 |
+| 3/107 | 0.805949 | 0.674970 | 0.756156 | 111.7 |
+| 4/107 | 0.796587 | 0.661940 | 0.745233 | 119.6 |
+| 5/107 | 0.803757 | 0.671902 | 0.753797 | 116.6 |
+
+## 空间诊断（每个 epoch 的验证集）
+
+| epoch | BF1@0 | BF1@1 | BF1@2 | BF1@3 | interior F1 | 1-16px 组件召回 | 1-16px 像素召回 | 背景 FP |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 0.0802 | 0.1499 | 0.2131 | 0.2696 | 0.7891 | 0.0612 | 0.0409 | 0.0582 |
+| 1 | 0.0960 | 0.1783 | 0.2510 | 0.3129 | 0.8078 | 0.0612 | 0.0232 | 0.0378 |
+| 2 | 0.1012 | 0.1894 | 0.2661 | 0.3301 | 0.8135 | 0.0612 | 0.0381 | 0.0349 |
+| 3 | 0.1147 | 0.2151 | 0.2999 | 0.3676 | 0.8239 | 0.0918 | 0.0559 | 0.0372 |
+| 4 | 0.1133 | 0.2130 | 0.2968 | 0.3648 | 0.8146 | 0.0918 | 0.0668 | 0.0360 |
+| 5 | 0.1195 | 0.2233 | 0.3094 | 0.3771 | 0.8216 | 0.0918 | 0.0559 | 0.0360 |
+
+## 训练步采样（每 500 步的 `[TRAIN]`）
+
+| step | loss | lr | encoder_lr |
+|---|---|---|---|
+| 500/40125 | 1.02159 | 0.00049440 | 0.00049440 |
+| 1000/40125 | 1.00600 | 0.00048878 | 0.00048878 |
+| 1500/40125 | 1.07567 | 0.00048316 | 0.00048316 |
+| 2000/40125 | 0.63193 | 0.00047752 | 0.00047752 |
+
+## TEST RESULTS
+
+队列仍在训练，尚无 `TEST RESULTS` 区块。
