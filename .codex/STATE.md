@@ -6,6 +6,10 @@
 - 失败尝试的日志保存在 `ROOT/attempt-1/`、`ROOT/attempt-2/`（未产出 checkpoint）。清空 readiness 后重新 `bootstrap.py` 冻结 **36** 个文件，重跑 `prepare.py` 20 项生产预检：20/20 通过（`readiness.json` 19:47，132,904 B），随后 `pipeline.py` 启动队列。
 - 当前状态：`[QUEUE] readiness verified for 20 jobs`、`[START] LEGACY-2334/SYSU-CD-256`（pipeline PID 2525876）。GPU0 上还有他人 15.5 GiB 任务、GPU1 已满，因此**当前只有 1 个槽**可跑；等外部任务释放后调度器会自动加第二个（`fit()` 每次循环复查）。
 - 首个任务进展：epoch 1/107，val F1 0.7935（LEGACY，SYSU），105 s/epoch，step 800/40125；`[SPATIAL-DIAG]`/`[LOSS-DIAG]` 每轮自动落日志。
+- 12 小时后（12-02 08:50）进度：SYSU 完成 6 项（LEGACY-2334/2335、REFINE-2335、STRAC_FIXED-2334/2335、STRAC_PLAIN-2335），`STRAC_FULL-2334` 跑到 30400/40125、`STRAC_FULL-2335` 刚开始；LEVIR 10 项排队。REFINE-2334/SYSU 与 STRAC_PLAIN-2334/SYSU 两项在第 12 小时前后 OOM 失败（邻居任务在调度判定后又涨显存，`Process 2635846 10.35 GiB` + 外部 `9.94 GiB` 占满），日志在各自目录、无 checkpoint，待队列结束后清目录重跑。
+- 现有 SYSU val F1（选模轮）：LEGACY 80.92/81.12，REFINE 81.34(2335)，STRAC_FIXED 81.48/81.57，STRAC_PLAIN 81.69(2335)；TEST F1：LEGACY 81.60/81.17，REFINE 82.22，STRAC_FIXED 81.70/83.03，STRAC_PLAIN 82.51。REFINE−LEGACY 仅 +0.23 pp（低于 +0.36 门），FIXED−REFINE +0.23 pp，PLAIN−FIXED +0.12 pp；FULL 尚未出数，所有机制门仍 pending。
+- 部署折叠：训练后四尺度 maxdiff 5.4e−07–6.6e−07，`deploy_binary_disagreement=0`。best epoch 落在 10–33/107，后段 val 回落到 ~0.80。
+- 待办：FULL 两项 SYSU 出数后看 attention/guide/rep 门；队列结束后重跑两个 OOM 任务；再给 pipeline 加外部显存余量与失败自动重排队（不要在运行中改 runtime）。
 # 2026-12-01 · CASA-STRAC / Run1：按审核意见修复代码与统计口径（仍未训练）
 
 - 依据：`docs/temporary/CASA-STRAC_Run1_源码与模型设计审核意见.md`（对象 `8eb8c34`）。结论是设计方向保留、代码/统计需先修；本轮不改 SSR/STRAC 机制、不恢复 HRA/双曲、不加新损失或分支。
