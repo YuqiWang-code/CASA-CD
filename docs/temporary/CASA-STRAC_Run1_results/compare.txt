@@ -1,0 +1,119 @@
+[COMPARE] protocol=casa_strac_run1_v1 root=/home/yqwang/outputs/CASA-CD/CASA-STRAC/Run1
+Verdicts are per seed and per dataset; an average never decides a gate.
+Validation cells present: 9 / 20
+Pending cells: REFINE-2334/SYSU-CD-256, STRAC_PLAIN-2334/SYSU-CD-256, LEGACY-2335/LEVIR-CD-256, REFINE-2334/LEVIR-CD-256, REFINE-2335/LEVIR-CD-256, STRAC_FIXED-2334/LEVIR-CD-256, STRAC_FIXED-2335/LEVIR-CD-256, STRAC_PLAIN-2334/LEVIR-CD-256 ...
+
+## Validation F1 (%) of the selected epoch
+| arm | SYSU-CD-256 2334 | SYSU-CD-256 2335 | LEVIR-CD-256 2334 | LEVIR-CD-256 2335 |
+|---|---|---|---|---|
+| LEGACY | 80.92 | 81.12 | 91.57 | pending |
+| REFINE | pending | 81.34 | pending | pending |
+| STRAC_FIXED | 81.48 | 81.57 | pending | pending |
+| STRAC_PLAIN | pending | 81.69 | pending | pending |
+| STRAC_FULL | 81.65 | 81.32 | pending | pending |
+
+## Pre-registered contrasts (candidate minus reference, pp)
+
+### SSR: REFINE - LEGACY (SYSU >= +0.36, LEVIR >= -0.36)
+| dataset | seed 2334 | seed 2335 | verdict |
+|---|---|---|---|
+| SYSU-CD-256 | pending | +0.23 | pending (>= +0.36) |
+| LEVIR-CD-256 | pending | pending | pending (>= -0.36) |
+Failures: SYSU-CD-256/2335 +0.23 < +0.36
+Verdict: pending
+
+### attention: STRAC_FULL - REFINE (SYSU >= +0.36, LEVIR >= +0.36)
+| dataset | seed 2334 | seed 2335 | verdict |
+|---|---|---|---|
+| SYSU-CD-256 | pending | -0.02 | pending (>= +0.36) |
+| LEVIR-CD-256 | pending | pending | pending (>= +0.36) |
+Failures: SYSU-CD-256/2335 -0.02 < +0.36
+Verdict: pending
+
+### guide_prototypes: STRAC_FULL - STRAC_FIXED (SYSU >= +0.36, LEVIR >= +0.36)
+| dataset | seed 2334 | seed 2335 | verdict |
+|---|---|---|---|
+| SYSU-CD-256 | +0.17 | -0.25 | fail (>= +0.36) |
+| LEVIR-CD-256 | pending | pending | pending (>= +0.36) |
+Failures: SYSU-CD-256/2334 +0.17 < +0.36; SYSU-CD-256/2335 -0.25 < +0.36
+Verdict: pending
+
+### reparameterized_values: STRAC_FULL - STRAC_PLAIN (SYSU >= +0.36, LEVIR >= +0.36)
+| dataset | seed 2334 | seed 2335 | verdict |
+|---|---|---|---|
+| SYSU-CD-256 | pending | -0.36 | pending (>= +0.36) |
+| LEVIR-CD-256 | pending | pending | pending (>= +0.36) |
+Failures: SYSU-CD-256/2335 -0.36 < +0.36
+Verdict: pending
+
+### final: STRAC_FULL - LEGACY (SYSU >= +0.59, LEVIR >= -0.36)
+| dataset | seed 2334 | seed 2335 | verdict |
+|---|---|---|---|
+| SYSU-CD-256 | +0.73 | +0.21 | fail (>= +0.59) |
+| LEVIR-CD-256 | pending | pending | pending (>= -0.36) |
+Failures: SYSU-CD-256/2335 +0.21 < +0.59
+Verdict: pending
+
+## Edge protection (boundary F1, pp)
+| metric | dataset | seed 2334 | seed 2335 |
+|---|---|---|---|
+| boundary_f1_2 | SYSU-CD-256 | -1.55 | -1.98 |
+| boundary_f1_2 | LEVIR-CD-256 | pending | pending |
+| boundary_f1_1 | SYSU-CD-256 | -1.18 | -1.71 |
+| boundary_f1_1 | LEVIR-CD-256 | pending | pending |
+Failures: SYSU-CD-256/2334 boundary_f1_2 -1.55 < +0.36; SYSU-CD-256/2335 boundary_f1_2 -1.98 < +0.36; SYSU-CD-256/2334 boundary_f1_1 -1.18 < -0.36; SYSU-CD-256/2335 boundary_f1_1 -1.71 < -0.36
+Verdict: pending
+
+## Tiny-object protection (1-16 px stratum, pp, candidate minus reference)
+| metric | dataset | seed 2334 | seed 2335 |
+|---|---|---|---|
+| component_recall | SYSU-CD-256 | -4.08 | +9.18 |
+| component_recall | LEVIR-CD-256 | pending | pending |
+| pixel_recall | SYSU-CD-256 | -3.68 | +2.72 |
+| pixel_recall | LEVIR-CD-256 | pending | pending |
+| background_fp | SYSU-CD-256 | -0.46 | +1.38 |
+| background_fp | LEVIR-CD-256 | pending | pending |
+Failures: SYSU-CD-256/2335 component_recall +9.18 > -1.00; SYSU-CD-256/2335 pixel_recall +2.72 > -1.00; SYSU-CD-256/2335 background_fp +1.38 > +0.05
+Verdict: pending
+
+## Run1 roll-up
+- mechanism gates: SSR=pending, attention=pending, guide_prototypes=pending, reparameterized_values=pending
+- final F1 gate: pending
+- edge protection: pending
+- tiny-object protection: pending
+- overall (STRAC_FULL): pending
+  Some runs or measurements are missing; wait for the full matrix.
+
+## TEST (descriptive only; validation decided the gates)
+| dataset | arm | seed | test F1 | recall | precision | OA | IoU | Kappa | train M | deploy M |
+|---|---|---|---|---|---|---|---|---|---|---|
+| SYSU-CD-256 | LEGACY | 2334 | 81.60 | 78.81 | 84.59 | 91.62 | 68.91 | 76.18 | 2.072276 | 2.025667 |
+| SYSU-CD-256 | LEGACY | 2335 | 81.17 | 75.64 | 87.58 | 91.73 | 68.31 | 75.91 | 2.072276 | 2.025667 |
+| SYSU-CD-256 | REFINE | 2334 | pending | | | | | | | |
+| SYSU-CD-256 | REFINE | 2335 | 82.22 | 78.45 | 86.36 | 92.00 | 69.80 | 77.07 | 2.079594 | 2.030422 |
+| SYSU-CD-256 | STRAC_FIXED | 2334 | 81.70 | 77.70 | 86.14 | 91.79 | 69.07 | 76.43 | 2.096540 | 2.042758 |
+| SYSU-CD-256 | STRAC_FIXED | 2335 | 83.03 | 80.22 | 86.03 | 92.26 | 70.98 | 78.03 | 2.096540 | 2.042758 |
+| SYSU-CD-256 | STRAC_PLAIN | 2334 | pending | | | | | | | |
+| SYSU-CD-256 | STRAC_PLAIN | 2335 | 82.51 | 79.63 | 85.61 | 92.04 | 70.22 | 77.36 | 2.092060 | 2.042758 |
+| SYSU-CD-256 | STRAC_FULL | 2334 | 82.57 | 78.80 | 86.71 | 92.15 | 70.31 | 77.52 | 2.096540 | 2.042758 |
+| SYSU-CD-256 | STRAC_FULL | 2335 | 83.31 | 82.54 | 84.10 | 92.20 | 71.40 | 78.23 | 2.096540 | 2.042758 |
+| LEVIR-CD-256 | LEGACY | 2334 | 91.10 | 90.47 | 91.74 | 99.10 | 83.66 | 90.63 | 2.072276 | 2.025667 |
+| LEVIR-CD-256 | LEGACY | 2335 | pending | | | | | | | |
+| LEVIR-CD-256 | REFINE | 2334 | pending | | | | | | | |
+| LEVIR-CD-256 | REFINE | 2335 | pending | | | | | | | |
+| LEVIR-CD-256 | STRAC_FIXED | 2334 | pending | | | | | | | |
+| LEVIR-CD-256 | STRAC_FIXED | 2335 | pending | | | | | | | |
+| LEVIR-CD-256 | STRAC_PLAIN | 2334 | pending | | | | | | | |
+| LEVIR-CD-256 | STRAC_PLAIN | 2335 | pending | | | | | | | |
+| LEVIR-CD-256 | STRAC_FULL | 2334 | pending | | | | | | | |
+| LEVIR-CD-256 | STRAC_FULL | 2335 | pending | | | | | | | |
+
+## Structural notes
+- STRAC_PLAIN-2334/SYSU-CD-256: missing run_manifest.json
+- REFINE-2335/LEVIR-CD-256: missing run_manifest.json
+- STRAC_FIXED-2334/LEVIR-CD-256: missing run_manifest.json
+- STRAC_FIXED-2335/LEVIR-CD-256: missing run_manifest.json
+- STRAC_PLAIN-2334/LEVIR-CD-256: missing run_manifest.json
+- STRAC_PLAIN-2335/LEVIR-CD-256: missing run_manifest.json
+- STRAC_FULL-2334/LEVIR-CD-256: missing run_manifest.json
+- STRAC_FULL-2335/LEVIR-CD-256: missing run_manifest.json

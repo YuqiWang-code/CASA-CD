@@ -1,0 +1,31 @@
+# CASA-STRAC Run1 · REFINE-2334 / SYSU-CD-256
+
+- 状态：中断（无 TEST 区块）
+- 快照时间：2026-12-02 13:20 (Asia/Shanghai)（用户于 12-02 13:20 停训，本文件记录停训时的最新日志）
+- 原始日志：`/home/yqwang/outputs/CASA-CD/CASA-STRAC/Run1/REFINE-2334/SYSU-CD-256/train_log.txt`（服务器）
+
+## 运行配置
+```
+[PROTOCOL-VERSION] casa_strac_run1_v1
+[GUIDE-OBJECTIVE] raw_area_bce
+```
+
+## 参数量
+```
+[TOTAL-PARAMS] 2.079594 M
+```
+
+## 验证集轨迹（每 epoch，选模口径 val）
+
+| epoch | F1 | IoU | Kappa | 秒 |
+|---|---|---|---|---|
+
+## 空间诊断（每 epoch，验证集）
+
+| epoch | BF1@0 | BF1@1 | BF1@2 | BF1@3 | interior F1 | 1-16px 组件召回 | 1-16px 像素召回 | 背景 FP |
+|---|---|---|---|---|---|---|---|---|
+
+## 训练步采样（每 1000 步）
+
+| step | loss | lr |
+|---|---|---|
