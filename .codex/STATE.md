@@ -1,3 +1,11 @@
+## 2026-12-02 13:20 · 停训、Run1 结果快照、`models/` 回滚到 Run7
+
+- 按用户决定停训：`kill -TERM/-KILL` 掉 pipeline 2525876、在训 PID 3276093/3295187 及 worker，GPU0 释放到 166 MiB；GPU1 他人 29.6 GiB 未触碰。完成 9/20，中断 2（`LEGACY-2335/LEVIR` 到 epoch 92/181 val 0.9121、`REFINE-2334/LEVIR` 到 51/181 val 0.9074，均有 `last.pth` 与完整日志），OOM 失败 2（`REFINE-2334/SYSU`、`STRAC_PLAIN-2334/SYSU`），未开始 7。
+- 结果快照：`docs/temporary/CASA-STRAC_Run1_results/`（README + 12 个逐任务 TXT + 服务器 `compare.py` 输出 `compare.txt`）。结论：SYSU 上没有任何机制门通过；attention（FULL−REFINE）−0.02 pp；guide（FULL−FIXED）+0.17/−0.25；rep（FULL−PLAIN）−0.36；final +0.73/+0.21（seed 2335 未过 +0.59）；边界 BF1@2 −1.55/−1.98 pp、背景 FP +1.38 pp（2335 超上限）。LEVIR 只有 `LEGACY-2334` 完整（val 91.57 / test 91.10）。
+- `models/` 回滚：`rm -rf models && git checkout a3e839d -- models`（Run7 最终树，46 个文件）。删除 STRAC 专有文件（`fine_refine.py`、`layers/{diff_guide,compress_kv,strac,temporal_spatial_rep}.py`、`test_strac.py`），恢复 `layers/{hyperbolic,manifold,pyramid,difference,euclidean}_context.py`、`lorentz_ops.py` 及 Run7 的测试/分析脚本。验证：CTRL 2,047,125 / 1,935,810；TAR_ONLY 2,093,461 / 2,043,842；HRA_ONLY 1,961,771 / 1,923,424；TAR_HRA 2,111,283 / 2,061,664，与 Run7 RESULTS 的 2.0471/1.9358、2.0935/2.0438、1.9618/1.9234、2.1113/2.0617 M 逐位一致；四臂前向均输出 4×256²。
+- `README.md` 首段与 Run1 小节、`AGENTS.md` 主线条目已改为“已回滚到 Run7、Run1 已停训”。`train_scripts/CASA-STRAC/Run1/`、`tools/CASA-STRAC/Run1/` 保留为归档，但依赖 STRAC 模型，当前不可直接运行（需要时 `git checkout 392f2db -- models`）。
+- 待办：若要重跑 Run7 线，需要重新冻结 runtime 并重跑对应 Run7 预检；Run1 的 LEVIR 十项与两个 OOM 重跑不再进行，除非用户改判。
+
 
 ## 2026-12-01 19:47 · Run1 正式训练启动（GPU0，20 任务排队）
 

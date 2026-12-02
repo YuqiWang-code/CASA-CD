@@ -1,8 +1,8 @@
 # CASA-CD
 
-普通RGB双时相影像的全监督遥感二值变化检测。**当前主线是 CASA-STRAC / Run1**（协议 `casa_strac_run1_v1`）：共享 MobileNetV2 + `cg` 竞争门 TAR + 可折叠 DCR 不变；128² 主预测头换成 **SSR**（语义 U、时相 T0、原始差分 R、注意力 C 四路融合，经 1×1 + RepLocalBlock + PixelShuffle 直接出 256² logits），注意力换成 **STRAC**——完整 Q（每方向 16384 个位置）、两级压缩 KV（512 + 32 个软原型 token，每个 query 只看 8 局部 + 32 全局）、双向跨时相（A→B / B→A）。Run13 的 HRA-LSD 与双曲几何已从工作树删除：诊断显示局部变化分解在 val 上没有可测贡献；更早的 Run10 全局检索、Run11 三轴、Run12/Run12R 直接差分同样只在 git 历史中备查。
+普通RGB双时相影像的全监督遥感二值变化检测。**当前主线已回滚到 CASA-MinorGoal / Run7**（协议 `casa_minor_run7_manifold_pooling_v1`：`--tar-variant cg` + `--module manifold`）：双曲空间内的原型压缩（先把成员像素提升到 Lorentz，再求 Klein 加权重心，K 与 V 都走这条路），同时去掉 TAR 中 `β·D_s` 的可学习缩放；四臂 `CTRL/TAR_ONLY/HRA_ONLY/TAR_HRA` 的读数见 [Run7 快照](docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/)。
 
-**代码口径**：`models/` 只保留 STRAC 一条线（`--module {legacy,refine,strac}`、`--kv-mode {fixed,change}`、`--source-rep {plain,rep}`、`--tar-variant cg`、`--decoder-variant reparam`），五个臂 `LEGACY` / `REFINE` / `STRAC_FIXED` / `STRAC_PLAIN` / `STRAC_FULL` 同一协议、同一初始化与优化设置；Run1 的 20 个任务（5 臂 × 2 数据集 × 2 seed）已预注册，尚未训练。Run7–Run13 的读数都是各自主干口径，不能与本轮直接拼表。
+**代码口径**：`models/` 在 2026-12-02 用 `git checkout a3e839d -- models` 恢复到 Run7 代码树（46 个文件，含 `layers/{hyperbolic,manifold,pyramid,difference,euclidean}_context.py`、`lorentz_ops.py`，参数 CTRL 2.0471M / 1.9358M 部署，与 Run7 文档逐位一致）。CASA-STRAC / Run1 已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；`train_scripts/CASA-STRAC/Run1/` 与 `tools/CASA-STRAC/Run1/` 作为归档保留，不能再对当前 `models/` 直接运行，需要时从 `392f2db` 取回 STRAC 模型。结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)。
 
 三 seed 配对结果（WHU/SYSU，验证集选模）：差分 KV 相对 CTRL **+0.679 / +0.750 pp**（t-LCB +0.460 / +0.474），是唯一在双库显著的效果；多尺度窗口本身不承载收益（`spp1` 单 1×1 与 `diff` 无 SPP 都在噪声内）。双曲几何无稳定精度收益：Run14 十二对配对均值 −0.167 pp。检索结构始终是完整 Q（5,440 个位置）+ 压缩 KV（224 个类条件原型），[模型说明](models/README.md)。
 
@@ -31,9 +31,9 @@
 
 代码仓库为 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器为 RSML-3。
 
-## 变化感知的压缩 KV 交叉注意力：CASA-STRAC / Run1
+## CASA-STRAC / Run1（已停训，模型树已回滚到 Run7）
 
-Run13 的诊断结论是：128² 主预测阶段的证据只有"stem 差值 + DCR 最细层语义上采样"，时间是单向的（`|A−B|`），空间是局部的（3×3），再换一种差异表示不会改变这个结构缺陷。Run1 因此重写 128² 头：
+Run13 的诊断结论是：128² 主预测阶段的证据只有"stem 差值 + DCR 最细层语义上采样"，时间是单向的（`|A−B|`），空间是局部的（3×3），再换一种差异表示不会改变这个结构缺陷。Run1 因此重写 128² 头（下述结构已归档，仅留作复现与审核记录）：
 
 - **SSR**：`Concat(U, T0, R, C)`（112 通道）→ `1×1 + BN → SiLU → RepLocalBlock(32) → 1×1(32→4) → PixelShuffle`，主 logits 直接是 256²，没有 coarse logits 旁路、没有零初始化 γ、没有额外插值。
   - `U = bilinear(SiLU(P_sem(d1)))`，`P_sem` 是所有尺度共享的 64→32 1×1；

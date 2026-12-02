@@ -1,126 +1,96 @@
-# CASA-STRAC 工作模型源码（Run1）
+# CASA-CD 工作模型源码
 
-本树只保留一条线：**CASA-STRAC**（Change-Aware Spatio-Temporal Reparameterized
-Asymmetric Cross-Attention）。协议 `casa_strac_run1_v1`。更早的 Run13 HRA-LSD /
-双曲实现已从本树删除，需要时从 git 历史取回。
+共享 MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ 四级 TAR（64 通道）→ 跨尺度检索/上下文 → DCR → 共享 1×1 预测头。检索始终保留**完整 Q（5,440 个位置）**，只把 KV 压缩成**224 个类条件原型**（128/32/32/32）。
 
-三条 head 共用同一 MobileNetV2、同一 `cg` TAR、同一 DCR 与同一训练协议：
+**本树对应 CASA-MinorGoal / Run7 的口径**（协议 `casa_minor_run7_manifold_pooling_v1`）：TAR 用 `--tar-variant cg` 的门控融合，检索用 `--module manifold`，原型池化轴为 `--prototype-pooling {euclidean,lorentz}`。更早的 `spp` / `difference`（Run1–Run3）、H/E 几何对照（CASA-Pyramid Run12–Run16）与 `qkv` 遗留臂都还在这棵树里、可复现。Run8 的尺寸无损分解（CD²-TAR）、Run9 的换骨干、Run10 的双曲层次原型**已从本树移除**，只在 `docs/`、`train_scripts/` 与 git 历史里留档。
 
-| `--module` | 说明 |
-|---|---|
-| `legacy` | Run13 guide 模式 FineRefine 原样冻结，作为同轮对照（含两个部署期保留的 BN） |
-| `refine` | 新的 SSR：多通道语义 + 双向时序对 + 子像素证据，**不建 STRAC 参数** |
-| `strac` | SSR + 跨日期/跨尺度压缩 KV 注意力写回 |
+## 组件与开关
 
-## 数据流
+### TAR：时相融合与通道投影（`model/str_tar.py`）
 
-```
-A,B (256², RGB)
-  └─ shared MobileNetV2 ── 128²(16) / 64²(24) / 32²(32) / 16²(96) / 8²(320)
-       ├─ 四级 (24/32/96/320) ─→ cg TAR ─→ DCR ─→ d1 (64ch,64²) … d4
-       │        └─ 各尺度差分量 D_s ─→ DiffGuide ─→ G_s（面积 BCE，0.1）
-       └─ stem (16ch,128²) ─┬─→ T0 = (T_AB+T_BA)/2        （双向时序对）
-                            └─→ Q_t（128²，供 STRAC 的 query）
-  U = bilinear(SiLU(1×1(64→32)(d1)))                32ch,128²
-  R = SiLU(1×1(12→16)(PixelUnshuffle₂(|A−B|)))     16ch,128²
-  C = STRAC(Q_A→K_B/V_AB, Q_B→K_A/V_BA)            32ch,128²  （仅 strac）
-  P0 = PixelShuffle₂(1×1(32→4)(RepLocalBlock(32)(
-         SiLU(BN(1×1([U, T0, R, C]))))))           → 256² 主 logits
-  → sigmoid（辅助输出：四级深监督 1/.5/.25/.125）
-```
+| `--tar-variant` | 每尺度结构 | 训练/部署参数* | 用途 |
+|---|---|---|---|
+| `reparam`（默认） | `TemporalRep1x1`（concat / P+Q / Q−P 三支 1×1+BN，可折叠）→ SiLU → `RepLocalBlock` | 2.047125 / 1.935810 M | 主线基线 |
+| `plain` | 单 1×1+BN → SiLU → `PlainLocalBlock` | 1.974157 / 1.935810 M | 去可折叠冗余的对照 |
+| `diff` | `(P−Q).abs()` → 1×1+BN → SiLU → `PlainLocalBlock` | 1.943949 / 1.905602 M | 去掉学习式时相混合 |
+| `spp` | 融合支 + `\|P−Q\|`→1×1→`RepSPPBlock`（1/3/5/7 DW 并行，可折叠成单个 7×7 DW + 1×1）→ 相加 → `RepLocalBlock` | 2.118293 / 1.995714 M | 多尺度差分池化 |
+| `spp1` | 同上，但 SPP 只有 1×1 窗口 | 2.095509 / 1.983426 M | 分离"多尺度窗口"本身 |
+| `cg` | `ChangeGateTARStage`：内容支 `SiLU(1×1[P,Q])`；差分支先把两期各除以 7×7 局部均值模长（曝光漂移抵消），再 `1×1[d⁺,d⁻]`；`σ` 门乘性调制内容、差分以单位权重相加（无 β 标量）→ `RepLocalBlock` | 2.093461 / 2.043842 M | Run4–Run7 主线 |
 
-- **TAR / DCR**：与 Run13 完全一致（`str_tar.py` 的 `cg` 竞争门、`str_dcr.py` 的可折叠
-  `reparam` 解码器）。TAR 输出的四级差分量同时供 guide 监督。
-- **SSR**（`model/fine_refine.py`）：`P_fuse` 为 112→32（`refine` 臂 80→32）1×1 无 bias +
-  BN，`out` 为 32→4；主输出直接由 128² 的 4 通道子像素拼成 256²，**没有** coarse-logit
-  旁路、没有零初始化 γ、也不再对主输出做一次 bilinear。新增 conv 用 PyTorch 默认 bias，
-  `P_fuse` 前 80 列由专用生成器（0x5F0）生成、新增 32 列用 0x5F1 并缩放到公共列标准差的
-  0.25 倍，因此 80 列与 112 列两条路径的前 80 列逐位相同。
-- **STRAC**（`model/layers/strac.py`）：Q 在 128² 全网格（16,384 个 query/方向，16×16
-  窗口 ×64）；K 取 64²/32² 两级、两日期共享投影；V 取双向 `BiTemporalSpatialRep` 与
-  对应尺度语义。两级 K/V 都按 **两个软原型** 压缩：`z=clip((g−ḡ)/max(σ,0.25),−3,3)`，
-  `w⁺=softmax(z)`、`w⁻=softmax(−z)`，同一 assign 同时服务两日期 K 与两方向 V；每个
-  query 读 8 个局部 token + 32 个全局 token = 40 个 KV；每方向 512+32=544 个唯一 token。
-  4 头 × 8 维，`F.scaled_dot_product_attention`，单次 `1/√8`。
-  `--kv-mode fixed` 用棋盘格 `(−1)^(i+j)` 取代 guide 打分（消融）。
-  `axis_report()` 的 `geometry` 在 guide/refine 臂为 `"none"`、STRAC 为 `"euclidean"`，
-  `kv_tokens=544`、`positions_per_cell=[16,64]`、`grid_sizes=[16,4]`。
-- **guide**：`DiffGuide` 对四级 `D_s` 各做 `LayerNorm + 1×1→1`，面积 BCE 权重 0.1；
-  `change` 模式下同一份 G 还驱动 KV 原型，`G` 不 detach。
+\* 指 `--module none` + `--decoder-variant reparam` 时的整网参数。`spp`/`spp1` 额外输出每尺度差分特征 `D_s`，供 `--module difference` 使用；`diff` 在 `return_difference=True` 时也直接给出 `D_s`。
 
-## 五臂（Run1）
+### 上下文：检索与写回（`model/layers/`）
 
-| 臂 | `--module` | `--kv-mode` | `--source-rep` | 说明 |
+| `--module` | 类 | 几何 | KV 来源 | context 参数 |
 |---|---|---|---|---|
-| LEGACY | `legacy` | — | — | Run13 FineRefine 冻结对照 |
-| REFINE | `refine` | — | — | SSR，无注意力 |
-| STRAC_FIXED | `strac` | `fixed` | `rep` | 固定棋盘格原型（消融） |
-| STRAC_PLAIN | `strac` | `change` | `plain` | V 源为普通 1×1（消融） |
-| STRAC_FULL | `strac` | `change` | `rep` | 完整模型 |
+| `none` | `AuxiliaryContext` | — | 无检索，只出 guide | 193 |
+| `hyperbolic` | `HyperbolicContext` | 曲率 −1 Lorentz 测地平方距离 | `T_s` 的类池化原型 | 11,477 |
+| `matched` | `MatchedEuclideanContext` | 同一空间坐标的欧氏平方距离 | 同 H（逐位同构） | 11,477 |
+| `difference` | `DifferenceContext` | 同 H | `\|P−Q\|` 的类池化原型（多一层 `LayerNorm(D_s)`） | 11,605 |
+| `manifold` | `ManifoldContext` | 同 H，聚合轴可切 `--aggregate {lorentz,euclidean}` | 网格原型，KV 内容跟随 TAR 变体（`cg`/`diff` 时是 `D_s`），另有独立 support 头与 level 通路 | 见速查表（整网） |
+| `qkv` | `EuclideanContext` | 欧氏 | Run5 遗留：压缩方式、读出、门控都不同 | 11,477 |
 
-## 开关
+共同实现（`pyramid_context.py` / `hyperbolic_context.py`）：`X=LN(T_s)`，`p=σ(guide(X))`；按 `p`、`1−p` 分别归一化池化得到 `P⁺/P⁻`；`K=L(W_qk P/√d)`、`V=W_v P`（K、V 共用同一内容统计，`V` 留在欧氏空间），`Q=L(W_qk X/√d)`。打分 `−d²/(2τ²)+log(support)+scale_bias−log(M)`，τ 可学习（初值 0.5）。读出 `U=W_out[gate·(AV−mean_hw(AV))]`，残差 `T'_s=T_s+γ_s·U_s+local_s`（`local` 只在最细两层）。`γ` 零初始化，因此**推理时模块与 CTRL 等价**；训练开始后自行打开。
 
-| 开关 | 含义 |
-|---|---|
-| `--module {legacy,refine,strac}` | 三条 head |
-| `--kv-mode {fixed,change}` | 仅 `strac`：原型打分来自棋盘格或 change guide |
-| `--source-rep {plain,rep}` | 仅 `strac`：V 的时序对来源用普通 1×1 还是可折叠 Rep 块 |
-| `--chunk-windows 8` | 注意力按窗口分块，显存旋钮（所有 attention 臂必须一致） |
-| `--attention-checkpoint` | 只对纯注意力块做 activation checkpoint；预检决定后各臂一致 |
-| `--tar-variant cg` / `--decoder-variant reparam` | 本轮固定，不再暴露其他变体 |
-| `--selection-split {val,test}` | 默认 `val`；test 选模必须注明"test 参与选模" |
+- `--support {mass,cell,pixel,none}`：类先验 `log(support)` 的来源；`cell` 是 `mass` 的别名。
+- `--kv-hierarchy {flat,nested}`：`flat` 为 8/4/4/4（224 KV）；`nested` 为 8/4/2/1 并做父子 2×2 聚合（170 KV）。
+- `--freeze-tau`：把 τ 冻结在实测中位数 0.4696。
+- `--prototype-pooling {euclidean,lorentz}`（默认 `euclidean`）：`lorentz` 先把每个像素特征 lift 到双曲面再做类条件加权重心（Klein 重心），原型严格落在双曲面上、零参数增量。Run7 单因子实测 `lorentz` 比切空间均值低 **0.387 pp**（SYSU 82.824 vs 83.212），故默认仍是欧氏池化。
+- `--aggregate {lorentz,euclidean}`（默认 `lorentz`）：`ManifoldContext` 的加权读出在哪个空间做；`euclidean` 只改聚合，打分仍在流形上。
+- `--edge-weight` / `--edge-dilate` / `--edge-detach {none,retrieval}`：GT Sobel 边缘监督的权重、膨胀半径与梯度落点。`retrieval`（**默认**）让检索回写的边缘头输入先 `detach()`，边缘梯度只经 TAR 的 `D_s` 回传；Run6 在 SYSU 上实测 `none` 82.01 → `retrieval` 83.09（+1.09 pp，噪声 0.32），因此默认切断。
+- `--context-heads {1,2,4}`：1 头 32 维（默认）；多头时 `head_dim=16`。
 
-## 优化器与训练
+### 解码器与预测头（`model/str_dcr.py`、`model/casa_net.py`）
 
-Adam `lr 5e-4, betas(0.9,0.99), eps 1e-8`；poly `(1−step/total)^0.9` + 200 步 warmup；
-encoder/body 耦合 L2 `1e-4`，`context.*` 的 Conv/Linear 解耦 `1e-4`，其余 0。四级
-BCE+Dice 加权 `1/.5/.25/.125`，guide 项 0.1。`max_steps` 40k（按 epoch 向上取整），
-bs 32，256²。val F1@0.5 选 best（同分更新），test 阈值 0.5；`last.pth` 保存
-`select_loader` 的生成器状态（修掉 Run13 存 test、恢复 val 的隐患）。
+| `--decoder-variant` | 结构 | 部署参数增量 |
+|---|---|---|
+| `reparam`（默认） | 三级 `RepPairFuse1x1`（concat/sum/diff，可折叠）+ `RepLocalBlock`，再 `refine` | 基线 |
+| `plain` | 融合换单 1×1+BN，局部块换普通 DW3+PW1 | −0.037 M |
+| `none` | `SingleLevelDecoder`：只在最粗尺度上采样，细尺度只做残差相加 | −0.072 M |
+
+预测头为 1×1（64→1），四级各算 BCE+Dice 深监督。**128² 细节头**（`--detail-head`）：两时相 128² 特征拼接 → 1×1(64) → DW3×3(replicate) → SiLU → 1×1(1，零初始化)，与上采样的 coarse 相加，新增 2,689 参数；`--detail-target {area,nearest-exact}` 决定 GT 下采样方式。guide 头只在训练期提供 0.1 系数（默认）的面积 BCE。
 
 ## 参数速查（训练 / 部署，M）
 
-| module | 训练 | 部署 |
-|---|---:|---:|
-| `legacy` | 2.072276 | 2.025667 |
-| `refine` | 2.079594 | 2.030422 |
-| `strac`（`change/rep`、`fixed/rep`） | 2.096540 | 2.042758 |
-| `strac`（`change/plain`） | 2.092060 | 2.042758 |
+| module | tar | decoder | train / deploy |
+|---|---|---|---:|
+| none | reparam | reparam | 2.047125 / 1.935810 |
+| none | spp | reparam | 2.118293 / 1.995714 |
+| none | spp1 | reparam | 2.095509 / 1.983426 |
+| none | diff | reparam | 1.943949 / 1.905602 |
+| none | reparam | none | 1.974730 / 1.900802 |
+| hyperbolic / matched | reparam | reparam | 2.058409 / 1.947094 |
+| hyperbolic | spp | reparam | 2.129577 / 2.006998 |
+| difference | spp | reparam | 2.129705 / 2.007126 |
+| difference | diff | reparam | 1.955361 / 1.917014 |
+| none | cg | reparam | 2.093461 / 2.043842 |
+| manifold | diff | reparam | 1.961771 / 1.923424 |
+| manifold | cg | reparam | 2.111283 / 2.061664 |
 
-新增注意力（相对 REFINE 的训练参数）约 6,946；SSR 相对 LEGACY 约 +7,318（legacy 头
-3,009 参数被替换）。部署侧 STRAC 全臂一致，因为 `plain` 只去掉训练期辅助分支。
+`--prototype-pooling`、`--aggregate`、`--support`、`--kv-hierarchy` 都是纯几何/统计选择，不改参数。
+
+所有组合的部署折叠 `max|Δlogit| ≤ 5.96e-8`（CPU）/ `1.19e-7`（GPU），二值预测零像素差。
+
+## 训练协议（`train_CASA.py`）
+
+`--module`、`--tar-variant`、`--decoder-variant` 之外，还有 `--selection-split {test,val}`、`--detail-head`、`--detail-target`、`--support`、`--kv-hierarchy`、`--freeze-tau`、`--edge-weight`、`--edge-dilate`、`--edge-detach`、`--per-image-metrics`、`--interior-positive-weight`、`--guide-weight`、`--retrieval-weight`、`--encoder-lr-mult`、`--context-heads`、`--resume`。
+
+- 每 epoch 在 `select_loader`（test 或 val，由 `--selection-split` 决定）上按阈值 0.5 的 F1 选权重，tie 时更新；manifest 记 `selection_split` / `independent_test`，val 选模才可称独立。
+- 训练结束后在 val 上做 121 点阈值校准（`operating_point.py`），再在 test 上复测主阈值 0.5 与校准阈值。
+- `--per-image-metrics` 在 test 时写 `per_image_cm.npz`（`index/tp/fp/fn` + `dataset/split/batch_size/threshold/list_sha256/protocol/seed/selection_split`），供图像级 bootstrap；`.dup-*` 中断目录没有 TEST 块，汇表时会被跳过。
+- `strict_fp32_fold_v1`：关 TF32/开最高精度的上下文里做部署折叠对比，写 `deploy_check.json`；`verify_deployment` 首级容差 2e-4。
+- forward 返回四级概率；`return_aux=True` 时返回 logits 与辅助量；`predict` 只出第一级；`diagnostics()` 给出半径、熵、尺度路由、门控与局部残差比例。
 
 ## 文件
 
-```
-models/
-  train_CASA.py            训练/评估/部署校验入口（protocol casa_strac_run1_v1）
-  operating_point.py       阈值工作点
-  dataset/                数据读取与同步几何增广
-  test_strac.py            Run1 检查（S01–S12 + 折叠/初始化/梯度/no-op）
-  model/
-    casa_net.py            CASANet、STRACContext、_features/_primary
-    mobilenet_v2.py        共享编码器
-    str_tar.py             cg TAR（ChangeGateTARStage / MultiScaleTAR）
-    str_dcr.py             可折叠 DCR 解码器
-    str_reparam.py         重参数化卷积块
-    fine_refine.py         SubpixelSemanticRefine（SSR）+ LegacyFineRefine
-    edge_supervision.py    （本轮 edge 权重恒 0，保留供历史协议）
-    metric_tool.py         混淆矩阵与连通域指标
-    layers/
-      diff_guide.py        DiffGuide / GuideContext
-      temporal_spatial_rep.py  BiTemporalSpatialRep（双向时序对）
-      compress_kv.py       细胞划分/原型权重/窗口 gather
-      strac.py             STRAC 注意力
-```
+- `model/casa_net.py`：整网、module/变体装配、128² 细节分支与部署折叠。
+- `model/str_tar.py`：`TemporalRep1x1`、`DifferenceTemporal1x1`、`RepSPPBlock`、`SPPTARStage`、`MultiScaleTAR`。
+- `model/str_dcr.py`：`RepPairFuse1x1`、`RepLocalBlock`、`PlainFuse1x1`、`PlainLocalBlock`、`SingleLevelDecoder`、`build_decoder`。
+- `model/str_reparam.py`：DW3/PW1x1/PairFuse 的 FP64 折叠实现。
+- `model/layers/pyramid_context.py`：池化、先验、尺度偏置、局部高通、诊断；`hyperbolic_context.py`：Lorentz 检索与门控写回；`difference_context.py`：差分 KV；`manifold_context.py`：独立 support 头、level 通路与流形聚合；`lorentz_ops.py`：提升与距离；`class_pooling.py`：一阶类池化。
+- `dataset/`：列表读取、BGR→RGB、同步增广、ImageNet 归一化；`model/metric_tool.py`：混淆矩阵与指标。
+- `train_CASA.py` / `operating_point.py` / `profile_CASA.py`：训练、阈值校准、显存与吞吐测量。
+- 测试：`test_CASA.py`、`test_ablation_variants.py`、`test_attribution.py`、`test_centered_readout.py`、`test_context_geometry.py`、`test_direct_geometry.py`、`test_hyperbolic_context.py`、`test_minor_goal.py`、`test_run4_modules.py`、`test_run7_modules.py`、`test_pyramid_context.py`、`test_interior_loss.py`、`test_data_pipeline.py`、`test_CASA_resume.py`（直接 `python <file>.py` 运行，全部通过；`check_run3_switches.py`、`check_per_image_metrics.py` 为在线检查脚本）。
+- 诊断脚本：`analyze_hyperbolic.py`（冻结干预）、`analyze_arm_diagnostics.py`、`analyze_geometry_degeneracy.py`、`analyze_selectivity_ablation.py`、`analyze_evidence_postproc.py`（后两个依赖 scipy）。
 
-## 验证
-
-```bash
-cd models && python train_CASA.py --help
-python -m pytest models/test_strac.py -q     # 33 项：形状、16484 query、40 KV、折叠、
-                                             # 初始化公平、梯度、no-op
-cd train_scripts/CASA-STRAC/Run1 && python validate.py
-```
-
-门限、预检与判定规则见 `../train_scripts/CASA-STRAC/Run1/PROTOCOL.md`。
+实验矩阵与结论见根目录 [README.md](../README.md)、[SOURCES.md](SOURCES.md)、[HYPERBOLIC_DESIGN.md](HYPERBOLIC_DESIGN.md)，以及 `train_scripts/CASA-MinorGoal/Run{1,2,3,4,5,6,7}/` 与 `train_scripts/CASA-Pyramid/Run13–Run16/`。
