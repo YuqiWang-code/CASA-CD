@@ -16,6 +16,7 @@ from torch.nn import functional as F
 from dataset.dataset import Dataset
 from dataset import casa_transforms as transforms
 from model.casa_net import CASANet
+from model.str_tar import MultiScaleTAR
 from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
@@ -369,6 +370,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--pretrained", required=True)
+    parser.add_argument("--device", default="cuda:0",
+                        help="torch device; the audit CLI uses cpu, the queue uses cuda:0")
     parser.add_argument("--module", choices=["none", "hyperbolic", "qkv", "matched", "difference", "manifold"],
                         required=True)
     parser.add_argument("--max-steps", type=int, default=40000)
@@ -393,7 +396,9 @@ def main():
     parser.add_argument("--guide-weight", type=float)
     parser.add_argument("--retrieval-weight", type=float)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--tar-variant", choices=("reparam", "plain", "diff", "spp", "spp1", "cg"),
+    parser.add_argument("--tar-variant",
+                        choices=("reparam", "plain", "diff", "spp", "spp1")
+                                + MultiScaleTAR.CHANGE_GATE_VARIANTS,
                         default="reparam")
     parser.add_argument("--decoder-variant", choices=("reparam", "plain", "none"), default="reparam")
     parser.add_argument("--selection-split", choices=("test", "val"), default="test")
@@ -414,7 +419,8 @@ def main():
         parser.error("interior positive weight must be at least 1")
     if args.edge_weight < 0:
         parser.error("edge weight must be non-negative")
-    if args.edge_weight > 0 and args.tar_variant not in ("cg",) and args.module not in ("manifold", "difference"):
+    if args.edge_weight > 0 and args.tar_variant not in MultiScaleTAR.CHANGE_GATE_VARIANTS \
+            and args.module not in ("manifold", "difference"):
         parser.error("edge supervision needs an edge head: use --tar-variant cg or --module manifold")
     weights = auxiliary_weights(args.module, args.guide_weight, args.retrieval_weight)
     if weights["guide"] <= 0 or weights["geometric_retrieval"] < 0:
@@ -423,8 +429,11 @@ def main():
         parser.error("retrieval supervision requires the matched H/E or difference context")
     if args.context_heads != 1 and args.module not in ("hyperbolic", "matched", "difference", "manifold"):
         parser.error("multihead ablation requires the matched H/E or difference context")
-    if args.module in ("difference", "manifold") and args.tar_variant not in ("spp", "spp1", "diff", "cg"):
-        parser.error("the difference context needs --tar-variant spp")
+    if args.module in ("difference", "manifold") and args.tar_variant not in (
+            "spp", "spp1", "diff", *MultiScaleTAR.CHANGE_GATE_VARIANTS):
+        parser.error("the difference context needs a temporal difference stream")
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -433,7 +442,7 @@ def main():
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cuda.matmul.allow_tf32 = False
-    device = torch.device("cuda:0")
+    device = torch.device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.checkpoint_dir / "last.pth"
@@ -462,6 +471,7 @@ def main():
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
     manifest = dict(protocol=PROTOCOL, module=args.module, seed=args.seed,
+                    device=str(device),
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
                     context_seed=args.context_seed,
                     loader_randomness="independent seeded sampler/worker generators",
@@ -497,7 +507,8 @@ def main():
                     edge_supervision=dict(weight=args.edge_weight, dilate=args.edge_dilate,
                                           detach=args.edge_detach,
                                           objective="sobel_edge_map_bce_plus_dice",
-                                          source=("tar_cg_change_evidence" if args.tar_variant == "cg"
+                                          source=("tar_cg_change_evidence"
+                                                  if args.tar_variant in MultiScaleTAR.CHANGE_GATE_VARIANTS
                                                   else "retrieval_writback")),
                     guide_objective=GUIDE_OBJECTIVE if args.module in ("hyperbolic", "matched", "difference", "manifold") else "raw_area_bce",
                     guide_effective_coefficients=guide_effective_coefficients(args.module, weights["guide"]),
@@ -604,7 +615,8 @@ def main():
     print(f"[MAX-STEPS] requested={args.max_steps} actual={actual_steps} epochs={epochs} train_batches={len(train_loader)}", flush=True)
     session_start_step = step
     started = time.time()
-    torch.cuda.reset_peak_memory_stats()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     for epoch in range(start_epoch, epochs):
         model.train()
         epoch_loss, main_sum, auxiliary_sum, tick = 0.0, 0.0, 0.0, time.time()
@@ -733,7 +745,8 @@ def main():
     print(f"[BEST-EPOCH] {best_epoch}", flush=True)
     print(f"[DEPLOY-CHECK] maxdiff={difference:.3e} binary_disagreement={disagreement}", flush=True)
     print(f"[TIME-SCOPE] {result['elapsed_scope']}", flush=True)
-    print(f"[TIME] {time.time()-started:.1f}s [PEAK-MEMORY] {torch.cuda.max_memory_allocated()/1024**2:.0f} MiB", flush=True)
+    peak_mib = torch.cuda.max_memory_allocated()/1024**2 if device.type == "cuda" else 0.0
+    print(f"[TIME] {time.time()-started:.1f}s [PEAK-MEMORY] {peak_mib:.0f} MiB", flush=True)
     print("=== END TEST RESULTS ===", flush=True)
 if __name__ == "__main__":
     main()

@@ -25,9 +25,10 @@ class CASANet(nn.Module):
                         "manifold": ManifoldContext,
                         "qkv": EuclideanContext, "matched": MatchedEuclideanContext,
                         "difference": DifferenceContext}[module]
-        if module in ("difference", "manifold") and tar_variant not in ("spp", "spp1", "diff", "cg"):
+        if module in ("difference", "manifold") and tar_variant not in (
+                "spp", "spp1", "diff", *MultiScaleTAR.CHANGE_GATE_VARIANTS):
             raise ValueError("the difference context needs a temporal difference stream "
-                             "(--tar-variant spp, spp1 or diff)")
+                             "(--tar-variant spp, spp1, diff or a change-gate variant)")
         self.module = module
         self.tar_variant = tar_variant
         self.decoder_variant = decoder_variant
@@ -36,7 +37,7 @@ class CASANet(nn.Module):
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
                                  variant=tar_variant,
                                  return_difference=module in ("difference", "manifold"),
-                                 edge_supervision=edge_supervision and tar_variant == "cg")
+                                 edge_supervision=edge_supervision and tar_variant in MultiScaleTAR.CHANGE_GATE_VARIANTS)
         self.decoder = build_decoder(dim=64, use_aux=True, use_residual=True,
                                      variant=decoder_variant)
         self.head = nn.Conv2d(64, 1, 1)

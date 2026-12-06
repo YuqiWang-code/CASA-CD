@@ -354,29 +354,55 @@ class ChangeGateTARStage(nn.Module):
     a global exposure shift cancels while a real change survives. The change gate
     modulates the content multiplicatively and adds ``delta`` with unit weight
     (no learnable scale between the change stream and the fused content); the local block is the same foldable DW+PW as elsewhere.
+
+    Two ablation switches keep every other tensor bit-identical to the learned
+    variant: ``contrast=False`` uses the raw features in the change path and
+    ``gate_mode="constant"`` removes the data-dependent modulation.
     """
 
     def __init__(self, in_channels, dim, use_temporal_aux=True, use_dcr_aux=True,
-                 use_residual=True, deploy=False):
+                 use_residual=True, deploy=False, contrast=True, gate_mode="learned"):
         super().__init__()
-        self.contrast = LocalContrast(7)
+        if gate_mode not in ("learned", "constant"):
+            raise ValueError(f"unknown gate mode: {gate_mode}")
+        self.gate_mode = gate_mode
+        self.contrast = LocalContrast(7) if contrast else None
         self.content = nn.Conv2d(2 * in_channels, dim, 1, bias=False)
         self.bn_content = nn.BatchNorm2d(dim)
         self.difference = nn.Conv2d(2 * in_channels, dim, 1, bias=False)
         self.bn_difference = nn.BatchNorm2d(dim)
         self.gate = nn.Conv2d(dim + in_channels, dim, 1)
+        if gate_mode == "constant":
+            # a frozen zero gate gives sigmoid(0) = 0.5 at every pixel, so the arm
+            # keeps the parameter count and the initial tensors of the learned
+            # variant while losing only the modulation this ablation isolates
+            nn.init.zeros_(self.gate.weight)
+            nn.init.zeros_(self.gate.bias)
+            for parameter in self.gate.parameters():
+                parameter.requires_grad_(False)
         self.block = RepLocalBlock(dim, use_aux=use_temporal_aux,
                                    use_residual=use_residual, deploy=deploy)
 
     def forward(self, P, Q):
         content = F.silu(self.bn_content(self.content(torch.cat((P, Q), dim=1))))
-        p, q = self.contrast(P), self.contrast(Q)
+        p, q = (self.contrast(P), self.contrast(Q)) if self.contrast is not None else (P, Q)
         positive = (p - q).relu()
         negative = (q - p).relu()
         delta = self.bn_difference(self.difference(torch.cat((positive, negative), dim=1)))
-        gate = self.gate(torch.cat((delta, positive + negative), dim=1)).sigmoid()
+        if self.gate_mode == "learned":
+            gate = self.gate(torch.cat((delta, positive + negative), dim=1)).sigmoid()
+        else:
+            gate = 0.5
         fused = self.block(content * (1 + gate) + delta)
         return fused, delta
+
+    def switch_to_deploy(self):
+        self.block.switch_to_deploy()
+        if self.gate_mode == "constant":
+            # the constant gate is a literal; keeping the unused convolution would
+            # only inflate the deployment budget
+            self.gate = None
+        return self
 
 
 class MultiScaleTAR(nn.Module):
@@ -384,16 +410,23 @@ class MultiScaleTAR(nn.Module):
 
     Input scale order matches STR convention: stage1 (finest, 64x64) .. stage4
     (coarsest, 8x8); output list [t1, t2, t3, t4] feeds DCRDecoder.
+
+    The change-gate family is the current TAR; ``cg_nocontrast``, ``cg_nogate``
+    and ``cg_noprop`` each remove one ingredient while keeping every other tensor
+    and every other mechanism identical, so the ablation reads one axis at a time.
     """
+
+    CHANGE_GATE_VARIANTS = ("cg", "cg_nocontrast", "cg_nogate", "cg_noprop")
 
     def __init__(self, encoder_dims=(64, 64, 64, 64), dim=64,
                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True, deploy=False,
                  variant="reparam", return_difference=False, edge_supervision=False):
         super().__init__()
-        if variant not in ("reparam", "plain", "diff", "spp", "spp1", "cg"):
+        if variant not in ("reparam", "plain", "diff", "spp", "spp1") + self.CHANGE_GATE_VARIANTS:
             raise ValueError(f"unknown TAR variant: {variant}")
         self.variant = variant
         self.return_difference = return_difference
+        self.propagate = variant != "cg_noprop"
         if variant == "reparam":
             self.stage1 = TARStage(encoder_dims[0], dim, use_temporal_aux, use_dcr_aux,
                                    use_residual, deploy)
@@ -413,15 +446,21 @@ class MultiScaleTAR(nn.Module):
             self.stage2 = DifferenceTARStage(encoder_dims[1], dim, deploy)
             self.stage3 = DifferenceTARStage(encoder_dims[2], dim, deploy)
             self.stage4 = DifferenceTARStage(encoder_dims[3], dim, deploy)
-        elif variant == "cg":
+        elif variant in self.CHANGE_GATE_VARIANTS:
+            contrast = variant != "cg_nocontrast"
+            gate_mode = "constant" if variant == "cg_nogate" else "learned"
             self.stage1 = ChangeGateTARStage(encoder_dims[0], dim, use_temporal_aux,
-                                             use_dcr_aux, use_residual, deploy)
+                                             use_dcr_aux, use_residual, deploy,
+                                             contrast=contrast, gate_mode=gate_mode)
             self.stage2 = ChangeGateTARStage(encoder_dims[1], dim, use_temporal_aux,
-                                             use_dcr_aux, use_residual, deploy)
+                                             use_dcr_aux, use_residual, deploy,
+                                             contrast=contrast, gate_mode=gate_mode)
             self.stage3 = ChangeGateTARStage(encoder_dims[2], dim, use_temporal_aux,
-                                             use_dcr_aux, use_residual, deploy)
+                                             use_dcr_aux, use_residual, deploy,
+                                             contrast=contrast, gate_mode=gate_mode)
             self.stage4 = ChangeGateTARStage(encoder_dims[3], dim, use_temporal_aux,
-                                             use_dcr_aux, use_residual, deploy)
+                                             use_dcr_aux, use_residual, deploy,
+                                             contrast=contrast, gate_mode=gate_mode)
         else:
             # "spp" is the multi-scale pooling; "spp1" keeps the same branch
             # structure but with the 1x1 kernel only, so the gain of widening the
@@ -440,16 +479,17 @@ class MultiScaleTAR(nn.Module):
         self.edge_head = EdgeHead(dim) if edge_supervision else None
 
     def forward(self, pre_feats, post_feats):
-        if self.variant == "cg":
+        if self.variant in self.CHANGE_GATE_VARIANTS:
             t1, d1 = self.stage1(pre_feats[0], post_feats[0])
             t2, d2 = self.stage2(pre_feats[1], post_feats[1])
             t3, d3 = self.stage3(pre_feats[2], post_feats[2])
             t4, d4 = self.stage4(pre_feats[3], post_feats[3])
             # coarse-to-fine evidence propagation: a change seen at 8x8 seeds the
             # finer scales, so a small object inherits its parent's evidence.
-            d3 = d3 + F.interpolate(d4, size=d3.shape[-2:], mode="bilinear", align_corners=False)
-            d2 = d2 + F.interpolate(d3, size=d2.shape[-2:], mode="bilinear", align_corners=False)
-            d1 = d1 + F.interpolate(d2, size=d1.shape[-2:], mode="bilinear", align_corners=False)
+            if self.propagate:
+                d3 = d3 + F.interpolate(d4, size=d3.shape[-2:], mode="bilinear", align_corners=False)
+                d2 = d2 + F.interpolate(d3, size=d2.shape[-2:], mode="bilinear", align_corners=False)
+                d1 = d1 + F.interpolate(d2, size=d1.shape[-2:], mode="bilinear", align_corners=False)
             fused = [t1, t2, t3, t4]
             if self.edge_head is not None and self.training:
                 edges = [self.edge_head(x) for x in (d1, d2, d3, d4)]
