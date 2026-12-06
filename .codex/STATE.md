@@ -5,6 +5,9 @@
 - 套件：7 臂 × 2 seed × 2 数据集 = 28 任务，协议 `casa_tar_ablation_run1_v1`；`validate.py` 本地全绿（矩阵/真实 CLI/七臂折叠 ≤2e-4 二值 0/同 seed 初始化公平/机制开关确实改变输出/逐模块梯度/no-op 守卫）；`test_pipeline.py` 5 用例通过；`prepare.py --skip-preflight` 内存冒烟通过（只写 refusal readiness）。关键事实：`cg_nocontrast` 与 `cg_noprop` 在初始权重下与 `cg` 逐位相同，`no_gate` 只差四个零门张量；`noprop` 的差分流改变 1.158 但 logits 不变，因为 `ManifoldContext.gamma_context` 零初始化，把 gamma 置 1 后差异 3.14e-04（证明开关不是死代码）。
 - 服务器：`bootstrap.py` 冻结 59 个文件（bundle 287,277 B，`[STAGED] … from 4618faa`），随后在 GPU0 跑 `validate.py` + `prepare.py` 生产预检（只预检不训练）。GPU0 空闲、GPU1 有他人 10.5 GiB，未触碰。
 - 已提交 `c96db41 "Add TAR variant switches and the CASA-TAR-Ablation suite"`。待预检通过后写 READY、启动 28 任务队列。
+- 服务器生产预检（GPU0，19:13）：`[READY] Run1 audit and production preflight passed: 14 arms, 28 jobs on GPUs (0,)`，28/28 `checks=ok`、`preflight_steps=20`、`preflight_skipped=false`，`readiness.json` 491,163 B。实测 step 241–251 ms（比 STRAC 快约 2 倍），峰值 10,466 MiB（TAR_DIFF）–11,166 MiB（TAR_SPP），进程显存 12.0–12.7 GiB；SYSU 全量 val 25.4 s、LEVIR 6.7 s；折叠 2.98e−07–1.07e−06、二值一致。20 步 val F1 0.00–0.35，仅作管线证明，不作选模。
+- 队列启动（19:15，pipeline PID 182968）：`[QUEUE] readiness verified for 28 jobs, 42 frozen files unchanged`，两个 SYSU 任务同时在 GPU0 起跑（`TAR_CG-2334`、`TAR_CG-2335`，各 12,800 MiB 预留；GPU0 25,559/32,607 MiB），GPU1 仍是他人 10.7 GiB、未触碰。epoch 1 val F1 0.7954（2334）/ 0.7907（2335），92–108 s/epoch（双任务并发）；按此估计 SYSU 单任务 ~2.7 h、LEVIR ~4.5 h，28 任务双槽约 50 h。
+- 已提交 `c96db41`（代码/套件）与文档提交（README TAR 小节 + 本条 STATE）。剩余：跑完后 `collect_results.py` → `compare.py` 出七对照与 roll-up，再写 README/报告并提交。
 
 ## 2026-12-02 13:20 · 停训、Run1 结果快照、`models/` 回滚到 Run7
 
