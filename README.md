@@ -48,6 +48,27 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 产物：[Run7 快照](docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/)（代码 + 指标 + 结构图）· [实验脚本](train_scripts/CASA-MinorGoal/Run7/) · [指标表](docs/experiment_metrics.xlsx)。
 
+## TAR 消融：CASA-TAR-Ablation / Run1（进行中）
+
+当前 `models/` 的 TAR（`--tar-variant cg`：学习式变化竞争门 + 局部对比归一 + 由粗到细差分传播）
+需要一个专门的消融来证明它本身有效。`train_scripts/CASA-TAR-Ablation/Run1/`（协议
+`casa_tar_ablation_run1_v1`）在 Run7 主线（`--module manifold` + Lorentz 原型聚合/池化）上
+固定其余开关，只改 TAR：
+
+| 臂 | `--tar-variant` | 作用 |
+|---|---|---|
+| TAR_CG | `cg` | 当前 TAR（主对照） |
+| TAR_DIFF | `diff` | 最小 TAR：`|P-Q|` 单 1x1 + 3x3 局部块（参照） |
+| TAR_SPP / TAR_SPP1 | `spp` / `spp1` | Run1 时代多尺度差分池化（3/5/7 核 vs 1x1） |
+| TAR_NOCONTRAST | `cg_nocontrast` | 去掉局部对比归一 |
+| TAR_NOGATE | `cg_nogate` | 门固定 0.5（同参数同初始化流，部署丢弃门） |
+| TAR_NOPROP | `cg_noprop` | 关闭 coarse→fine 差分传播 |
+
+7 臂 × 2 seed × 2 数据集 = 28 任务，只在服务器 GPU0 排队。有效性判据（按 seed、按库）：
+主对照 `CG−DIFF` 在 SYSU 两个 seed 都 ≥ +0.36 pp；`NOCONTRAST`/`NOGATE`/`NOPROP` 三个机制隔离
+至少 2 个通过；守卫 `CG−SPP` 通过；小目标与边界保护相对 `TAR_DIFF` 不退化。训练/评价设置
+与 Run7 完全一致（4 万步、batch 32、val 选模）。详见 `train_scripts/CASA-TAR-Ablation/Run1/PROTOCOL.md`。
+
 ## 已停训：CASA-STRAC / Run1（2026-12-02）
 
 Run13 诊断把 128² 主预测的问题定位为：证据只有"stem 差值 + DCR 最细层语义上采样"，时间单向（`|A−B|`）、空间 3×3。Run1 因此换掉 128² 头，用一个 5 臂单因子矩阵验证（已归档）：

@@ -1,3 +1,11 @@
+## 2026-12-06 18:40 · 新任务：TAR 消融 CASA-TAR-Ablation / Run1
+
+- 用户要求验证 `models/` 里 TAR 的有效性：新建 `train_scripts/CASA-TAR-Ablation/`（+`outputs/CASA-TAR-Ablation/`），做完整消融，只在服务器 GPU0 跑。
+- 模型层最小改动：`ChangeGateTARStage` 增加 `contrast`/`gate_mode` 开关（常量门 sigmoid(0)=0.5、同参数同初始化流、部署丢弃门参数）；`MultiScaleTAR` 新增 `cg_nocontrast`/`cg_nogate`/`cg_noprop` 三个变体（传播关闭用 `self.propagate`）；`casa_net`/`train_CASA` 的 `tar_variant` 允许列表与 `arch.json`/manifest 同步；`train_CASA` 补 `--device`（CPU 冒烟用）与 CUDA 统计守卫。默认 `cg` 初始化哈希与回滚前一致（718 张量 `cc5100ef…`），默认路径未变。
+- 套件：7 臂 × 2 seed × 2 数据集 = 28 任务，协议 `casa_tar_ablation_run1_v1`；`validate.py` 本地全绿（矩阵/真实 CLI/七臂折叠 ≤2e-4 二值 0/同 seed 初始化公平/机制开关确实改变输出/逐模块梯度/no-op 守卫）；`test_pipeline.py` 5 用例通过；`prepare.py --skip-preflight` 内存冒烟通过（只写 refusal readiness）。关键事实：`cg_nocontrast` 与 `cg_noprop` 在初始权重下与 `cg` 逐位相同，`no_gate` 只差四个零门张量；`noprop` 的差分流改变 1.158 但 logits 不变，因为 `ManifoldContext.gamma_context` 零初始化，把 gamma 置 1 后差异 3.14e-04（证明开关不是死代码）。
+- 服务器：`bootstrap.py` 冻结 59 个文件（bundle 287,277 B，`[STAGED] … from 4618faa`），随后在 GPU0 跑 `validate.py` + `prepare.py` 生产预检（只预检不训练）。GPU0 空闲、GPU1 有他人 10.5 GiB，未触碰。
+- 已提交 `c96db41 "Add TAR variant switches and the CASA-TAR-Ablation suite"`。待预检通过后写 READY、启动 28 任务队列。
+
 ## 2026-12-02 13:20 · 停训、Run1 结果快照、`models/` 回滚到 Run7
 
 - 按用户决定停训：`kill -TERM/-KILL` 掉 pipeline 2525876、在训 PID 3276093/3295187 及 worker，GPU0 释放到 166 MiB；GPU1 他人 29.6 GiB 未触碰。完成 9/20，中断 2（`LEGACY-2335/LEVIR` 到 epoch 92/181 val 0.9121、`REFINE-2334/LEVIR` 到 51/181 val 0.9074，均有 `last.pth` 与完整日志），OOM 失败 2（`REFINE-2334/SYSU`、`STRAC_PLAIN-2334/SYSU`），未开始 7。
