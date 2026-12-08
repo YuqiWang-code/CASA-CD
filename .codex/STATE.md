@@ -1,3 +1,13 @@
+## 2026-12-08 17:20 · TAR 对称重构 + CASA-TAR-Ablation / Run2 起跑（GPU0，16 任务）
+
+- 依据：`docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/TAR-CG_消融诊断与结构改进分析.md`（Run1 消融判定旧 change-gate TAR 在 SYSU 未过门、注意力贡献≈0）。本轮把 `models/` 的 TAR 重建为严格对称的 change-gated 结构（`SymCGStage`），并新建精简消融 Run2 证明新 TAR 有效。
+- 模型层（提交 `034c985`）：`str_tar.py` 删除 `LocalContrast` 与旧 `ChangeGateTARStage`，新增 `SymCGStage`——差分流 `|P-Q|`（C→64 + BN + SiLU，严格 A↔B 对称）、内容流 `P+Q`（C→64，门只读差分流）、`fused = block(δ + G⊙content)`、gated 精化 `D_s = δ_s + α·(σ(δ_s)⊙Up(D_{s+1}))`（α 初值 0.25）、coarse→fine 闭环（stage4→stage1）；`DifferenceTARStage` 的 `PlainLocalBlock`→`RepLocalBlock`；`manifold_context.py` 的 `norm_diff` 改逐尺度 `ModuleList`；`CHANGE_GATE_VARIANTS=("cg","cg_nogate","cg_noprop")`（去掉 `cg_nocontrast`）。参数（256²，module=manifold）：SYMCG 2,021,047/1,970,916，DIFF 1,973,683/1,923,808，NOGATE 2,021,047/1,954,276（部署丢 4×16,640 门参数），NOPROP 2,021,047/1,970,916。折叠 5.96e-08、二值 0。
+- 单测 `models/test_symcg_tar.py` 6 项 + `test_run7_modules`/`test_run4_modules` 全过（对称性、门只读差分流、传播沿差分流、折叠、参数精确）。
+- 套件 `train_scripts/CASA-TAR-Ablation/Run2/`：4 臂 × 2 seed × 2 库 = 16 任务，协议 `casa_tar_ablation_run2_v1`，REFERENCE=DIFF，3 预注册对照（content_context 主 / learned_gate / propagation，各 0.36/−0.36 pp），小目标保护 + 边界 BF1@1/2 门。本地 `validate.py` 全绿（矩阵/真实 CLI/公平性——NOPROP 与 SYMCG 逐位相同、NOGATE 只差 4 个门张量/门机制确实改变输出、逐模块梯度、no-op 守卫），`test_pipeline.py` 5 项过，`prepare.py --skip-preflight` 演练通过。
+- 服务器（GPU0，RTX 5090，torch 2.14.0+cu132）：`bootstrap.py` 冻结 61 文件（base `034c985`）；`prepare.py --fold-device cuda:0 --preflight-device cuda:0` 16/16 生产预检通过（`preflight_skipped=false`，readiness.json 278 KB）。实测步时 SYSU 190–535 ms / LEVIR 202–239 ms；峰值 SYMCG 11,004 / DIFF 10,603 / NOGATE 10,874 / NOPROP 10,837 MiB（reserved 11,426–11,834 / process 12,188–12,596）；SYSU 全量 val 20–24 s、LEVIR 5.3–6.4 s；训练后折叠 3.87e-07–7.45e-07、二值 0。
+- 队列 17:19 起跑（pipeline PID 3429537）：`[QUEUE] readiness verified for 16 jobs, 43 frozen files unchanged`，`SYMCG-2334/2335/SYSU` 两槽同时开跑（各 12,800 MiB 预留，GPU0 25.3 GiB / 97%），GPU1 空闲未碰。epoch 0 val F1 0.7855（2334）、119 s/epoch；按此 SYSU 单任务 ~3.5 h、LEVIR ~3.0 h，16 任务双槽约 28 h。
+- 待办：跑完后 `collect_results.py` → `compare.py` 出三对照 + 小目标/边界门与 roll-up，写 README/报告并提交推送。
+
 ## 2026-12-08 12:30 · TAR 消融中期结果（26/28 完成）
 
 - 队列：SYSU 14 项全完成，LEVIR 12/14 完成，仅 `TAR_NOPROP-2334/2335/LEVIR` 在跑（GPU0 25.3 GiB，GPU1 空闲，全程未用）。单任务 2.87–3.21 h（SYSU 3.19 h，LEVIR 2.89 h），失败 0，折叠 3.0e−07–1.4e−04、二值 0。
