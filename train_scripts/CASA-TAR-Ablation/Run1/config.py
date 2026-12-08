@@ -51,6 +51,9 @@ PRETRAINED = Path(os.environ.get(
 SCRIPTS = _PlatformPath(__file__).resolve().parent
 
 PROTOCOL = "casa_tar_ablation_run1_v1"
+# The trainer stamps its own frozen protocol id into run_manifest.json and
+# result.json; the ablation identity lives in params.json/readiness.json.
+TRAINER_PROTOCOL = "casa_pyramid_40k_testselect_heads_detail_v12r3"
 # this round is authorized on physical GPU 0 only; set TARAB_GPUS to extend
 GPUS = tuple(int(item) for item in os.environ.get("TARAB_GPUS", "0").split(","))
 SLOTS = int(os.environ.get("TARAB_SLOTS", "2"))

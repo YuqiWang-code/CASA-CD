@@ -1,3 +1,12 @@
+## 2026-12-08 12:30 · TAR 消融中期结果（26/28 完成）
+
+- 队列：SYSU 14 项全完成，LEVIR 12/14 完成，仅 `TAR_NOPROP-2334/2335/LEVIR` 在跑（GPU0 25.3 GiB，GPU1 空闲，全程未用）。单任务 2.87–3.21 h（SYSU 3.19 h，LEVIR 2.89 h），失败 0，折叠 3.0e−07–1.4e−04、二值 0。
+- 解析修复：`compare.py` 原按套件协议名核对 manifest，但 Run7 trainer 只写自己的 `casa_pyramid_40k_testselect_heads_detail_v12r3`；新增 `config.TRAINER_PROTOCOL` 并在 `read_validation/read_test` 接受该协议；空间诊断键回退到 trainer 的 `spatial_diagnostics`；1–16 px 分层与背景 FP 需离线 `diagnose_small_objects.py`（trainer 不产出 components），仍 pending。
+- val 选模 F1：SYSU 2334/2335 — CG 81.92/82.14、DIFF 81.72/81.91、SPP 81.50/81.47、SPP1 80.92/81.43、NOC 82.03/81.94、NOG 82.03/81.81、NOPROP 81.39/82.10；LEVIR 2334/2335 — CG 91.63/91.53、DIFF 91.28/91.33、SPP 91.64/91.60、SPP1 91.62/91.65、NOC 91.41/91.62、NOG 91.47/91.37。
+- 门（pp）：change_gate SYSU +0.20/+0.24 **fail**（<+0.36）、LEVIR +0.35/+0.20 pass；contrast_norm SYSU −0.11/+0.21 fail；learned_gate SYSU −0.11/+0.33 fail；propagation SYSU +0.52/+0.04（2335 fail）、LEVIR pending；pooling_window SYSU +0.58/+0.04 fail；learned_temporal SYSU −0.21/−0.44 fail；full_vs_spp SYSU +0.42/+0.67、LEVIR −0.01/−0.07 pass。边界 BF1@2：SYSU +0.28/+2.58、LEVIR +0.35/+0.24（2334 SYSU +0.28 触线 fail）；BF1@1 全正。
+- 描述性 TEST（校准）F1：SYSU CG 82.58/82.91 反而低于 DIFF 83.03/83.16（−0.45/−0.25）；LEVIR CG 91.12/90.93 高于 DIFF 90.79/90.82（+0.33/+0.11）。参数：CG 2.1113/2.0617 M vs DIFF 1.9618/1.9234 M（+0.1495 M 训练、+0.1382 M 部署，+7.2%）。
+- 判断：预注册主对照在 SYSU 两 seed 均未过门，机制隔离 0/3，边界保护 1 单元触线 → **TAR 有效性按本轮标准为 fail**，与 tiny-object 门是否通过无关。可辩护结论是“不劣化、边界不掉、与 SPP 持平”，不是“显著更好”。待两项 LEVIR 完成 + 离线小目标诊断后出最终 compare.txt 与报告。
+
 ## 2026-12-06 18:40 · 新任务：TAR 消融 CASA-TAR-Ablation / Run1
 
 - 用户要求验证 `models/` 里 TAR 的有效性：新建 `train_scripts/CASA-TAR-Ablation/`（+`outputs/CASA-TAR-Ablation/`），做完整消融，只在服务器 GPU0 跑。

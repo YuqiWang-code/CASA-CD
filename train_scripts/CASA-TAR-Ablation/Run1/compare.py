@@ -56,10 +56,14 @@ def read_validation(directory):
         return None
     if payload.get("selection_split") != "val":
         return None
-    spatial = payload.get("validation_spatial_diagnostics") or {}
-    components = spatial.get("components") or {}
+    spatial = (payload.get("validation_spatial_diagnostics")
+               or payload.get("spatial_diagnostics") or {})
+    # The trainer records boundary/interior diagnostics only; the 1-16 px
+    # stratum and the background FP rate come from diagnose_small_objects.py.
+    offline = _json(directory, "small_object.json") or {}
+    components = spatial.get("components") or offline.get("components") or {}
     stratum = (components.get("by_area") or {}).get(C.SMALL_OBJECT_GATE["stratum"]) or {}
-    background = components.get("background") or {}
+    background = components.get("background") or offline.get("background") or {}
     return dict(
         val_f1=round(float(payload["best_selection_f1"]) * 100, 4),
         best_epoch=payload.get("best_epoch"),
@@ -90,7 +94,7 @@ def read_test(directory):
     epoch = BEST_EPOCH.search(block)
     if metrics is None or total is None or trainable is None or epoch is None:
         return None
-    if payload.get("protocol") != C.PROTOCOL:
+    if payload.get("protocol") != C.TRAINER_PROTOCOL:
         return None
     return dict(test_f1=round(float(metrics.group("f1")) * 100, 4),
                 recall=round(float(metrics.group("recall")) * 100, 4),
@@ -105,8 +109,8 @@ def read_test(directory):
 
 
 def _system(arm):
-    spec = C.BASE_ARMS[C.base_of(arm)]
-    return (spec["module"], spec.get("tar"))
+    """The two structural fields every run must reproduce: module and TAR variant."""
+    return ("manifold", C.BASE_ARMS[C.base_of(arm)]["tar"])
 
 
 def read_run(root, arm, dataset, seed):
@@ -116,7 +120,7 @@ def read_run(root, arm, dataset, seed):
     manifest = _json(directory, "run_manifest.json")
     if manifest is not None:
         module, tar_variant = _system(arm)
-        if manifest.get("protocol") != C.PROTOCOL:
+        if manifest.get("protocol") != C.TRAINER_PROTOCOL:
             problems.append(f"protocol {manifest.get('protocol')!r}")
         if manifest.get("module") != module:
             problems.append(f"module {manifest.get('module')!r}")
