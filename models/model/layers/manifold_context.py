@@ -47,8 +47,11 @@ class ManifoldContext(HyperbolicContext):
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
         # the change-evidence stream is normalised on its own so the prototypes are
-        # built from D_s, exactly like the difference-conditioned context.
-        self.norm_diff = nn.LayerNorm(channels)
+        # built from D_s, exactly like the difference-conditioned context.  One
+        # normaliser per scale: the four TAR scales carry different statistics, and
+        # a shared LayerNorm would smear the scale-specific magnitude the retrieval
+        # relies on.
+        self.norm_diff = nn.ModuleList([nn.LayerNorm(channels) for _ in self.grid_sizes])
 
     def prototype_features(self, normalized, difference=None):
         """Keys and values are pooled from the change evidence, not the content."""
@@ -56,7 +59,7 @@ class ManifoldContext(HyperbolicContext):
             raise ValueError("ManifoldContext requires the temporal difference stream")
         if len(difference) != len(normalized):
             raise ValueError("the difference stream must match the number of scales")
-        return [channel_norm(self.norm_diff, d) for d in difference]
+        return [channel_norm(norm, d) for norm, d in zip(self.norm_diff, difference)]
 
     def scale_temperature(self, query_scale):
         base = F.softplus(self.raw_temperature).view(1, self.heads, 1, 1)
