@@ -145,13 +145,26 @@ def main():
     parser.add_argument("--skip-runtime", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
+    # GPU 0 on this host is usually occupied by external jobs; the preflight must
+    # never touch it (torch 2.14's Adam performs an accelerator stream check that
+    # retains the primary context on the default device, which fails with OOM
+    # while that card is full).  Expose only physical GPU 1 as ``cuda`` for the
+    # whole process — CPU phases simply never use it — and keep CUDA fully
+    # hidden only when the fold itself is requested on the CPU.  The variable
+    # must be set before the first CUDA touch: torch caches the device list.
+    if args.fold_device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        fold_device = "cpu"
+    else:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+        fold_device = "cuda"
     C.ROOT.mkdir(parents=True, exist_ok=True)
     if not args.skip_runtime:
         build_runtime()
     unit_tests()
     subprocess.run([sys.executable, str(C.SCRIPTS / "validate.py")], check=True)
     results = [smoke(arm) for arm in C.ARM_ORDER]
-    folds = fold_on_device(args.fold_device)
+    folds = fold_on_device(fold_device)
     schedule = dict(
         protocol=C.PROTOCOL, slots_per_gpu=C.SLOTS, free_headroom_mib=C.HEADROOM,
         gpu_budget_mib={str(gpu): 32607 - C.HEADROOM for gpu in C.GPUS},

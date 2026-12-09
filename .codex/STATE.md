@@ -1,3 +1,14 @@
+## 2026-12-10 00:05 · CASA-LRepOpt / Run1 起跑（GPU1，8 任务）：LRepOpt 单卷积 Grad-Mult 对多分支重参数化
+
+- 任务：把 `models/` 复制到 `models_RepH/Code/`，将其中可折叠的结构重参数化块改造成 LRepOpt（RepOptimizer 式 Grad-Mult 单卷积），在 LEVIR/SYSU 上与多分支基线对照；用户指定 GPU1 并行。
+- 模型层（`models_RepH/Code/`，提交 `0767dd8`）：新增 `model/str_lrepopt.py`（LRepDW3/LRepPW1x1/LRepTemporal1x1/LRepPairFuse1x1/LRepSPPBlock/LRepLocalBlock；Kaiming+I 折叠等价初始化；Grad-Mult 缓冲 grad_mult_w/b，G 值 DW3 4/3、PW 2/2、Temporal 3/3、PairFuse 3/3、SPP dw 4/4 pw 1/1）；`str_tar.py`/`str_dcr.py`/`casa_net.py` 增加 `reparam_mode ∈ {reparam,lrepopt}`；`train_CASA.py` 增加 `--reparam-mode`、`GradMultAdam`（构造时 id(param)→buffer 映射，step 前乘梯度）、manifest/resume/arch 记 `reparam_mode`、PROTOCOL 改 `casa_lrepopt_run1_v1`；新增 `test_lrepopt.py`（初始化等价/参数预算/no-op 部署/Grad-Mult 生效/梯度/双臂 50 步发散 2.7e-1 等 9 项）。
+- 参数实测（256²）：CTRL（reparam, module=manifold, tar=cg）训练 2,111,283 / 部署 2,061,664；LREPOPT 2,061,664 / 2,061,664（训练图省 49,619 参数且无 BN）；两臂部署层序列逐位同构（154 层）。
+- 套件 `train_scripts/CASA-LRepOpt/Run1/`：config/PROTOCOL/bootstrap/environment/environment_probe/run_one/prepare/validate/pipeline/compare/collect_results。预注册门：LREPOPT 对 CTRL 非劣（逐 seed 配对 |Δ|≤0.39 pp 两个数据集；0.39 = Run11 主干噪声 σ），效率门 = 训练参数少 49,619 且部署参数差 0。
+- 本地 CPU 预检全绿（validate.py 五项 + pipeline dry-run 8 任务 makespan 11.6h）。服务器预检（GPU1）：单测/validate/smoke 4/4（参数精确）/fold CTRL 4.8e-7–6.0e-7、LREPOPT 0、二值 0，readiness passed。
+- 服务器坑：GPU0 被外部任务占满（31.9 GiB），torch 2.14 Adam 的 accelerator 检查会 retain 默认设备主上下文 → CPU 阶段的单测/smoke 也 OOM；修法 = prepare.py 全程只暴露物理 GPU1（`CUDA_VISIBLE_DEVICES=1`，fold 用 cuda）。注：prepare.py 修复版在 bootstrap 之后用 sftp 单独覆盖，与冻结 manifest 的该文件 SHA 有偏差（模型树与 train_CASA.py 等训练代码不变；运行期间不重冻 runtime），下一轮冻结时自然消除。
+- 队列 00:04 起跑（pipeline PID 2562829，`pipeline_status.json` 为准）：CTRL-2334/2335 × SYSU 两槽并发（GPU1 25.4 GiB，预留 12,000 MiB/任务），epoch 0 loss 2.6→1.8。预计 makespan 11.6h（SYSU ~2.8h/任务、LEVIR ~3.0h/任务）。
+- 待办：跑完后 `collect_results.py` → `compare.py` 出预注册对照与效率门，写 README/报告并提交推送。
+
 ## 2026-12-09 23:00 · TAR 回退到 Run1（models/），Run2 代码留档
 
 - 依据用户决定：Run2 的对称门控 TAR 判定 fail，`models/` 的 TAR 回退到 Run1 状态（提交 `c96db41`）。回退文件：`model/str_tar.py`（`SymCGStage` → `ChangeGateTARStage`，变体表恢复 `cg_nocontrast`）、`model/layers/manifold_context.py`（`norm_diff` 逐尺度 ModuleList → 共享 LayerNorm）、`test_run4_modules.py`、`test_run7_modules.py`、`test_minor_goal.py`、`README.md`、`SOURCES.md`；删除 `test_symcg_tar.py`。`model/casa_net.py` 与 `train_CASA.py` 自 `c96db41` 起未变，无需回退。
