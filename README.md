@@ -109,6 +109,8 @@ TEST（描述性，val 选模，不参与判定）：SYSU `SYMCG` 82.52/82.97 vs
 
 产物：[Run2 结果与对照](docs/temporary/CASA-TAR-Ablation_Run2/README.md) · [逐臂指标快照](docs/temporary/models_and_metrics_CASA-TAR-Ablation_Run2.txt) · [实验脚本](train_scripts/CASA-TAR-Ablation/Run2/) · [预注册协议](train_scripts/CASA-TAR-Ablation/Run2/PROTOCOL.md) · [Run1 协议](train_scripts/CASA-TAR-Ablation/Run1/PROTOCOL.md) · [指标表](docs/experiment_metrics.xlsx)。
 
+**代码状态（2026-12-09）**：判定 fail 后，`models/` 的 TAR 已回退到 Run1 的 `ChangeGateTARStage`（对应提交 `c96db41`）；`SymCGStage` 只保留在 `train_scripts/CASA-TAR-Ablation/Run2/`、本轮快照与 git `034c985` 中，不再出现在工作树的主线上。
+
 ## 已停训：CASA-STRAC / Run1（2026-12-02）
 
 Run13 诊断把 128² 主预测的问题定位为：证据只有"stem 差值 + DCR 最细层语义上采样"，时间单向（`|A−B|`）、空间 3×3。Run1 因此换掉 128² 头，用一个 5 臂单因子矩阵验证（已归档）：

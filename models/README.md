@@ -2,7 +2,9 @@
 
 共享 MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ 四级 TAR（64 通道）→ 跨尺度检索/上下文 → DCR → 共享 1×1 预测头。检索始终保留**完整 Q（5,440 个位置）**，只把 KV 压缩成**224 个类条件原型**（128/32/32/32）。
 
-**本树当前对应 CASA-TAR-Ablation / Run2 的口径**：TAR 用对称门控 `SymCGStage`（`--tar-variant cg`），检索用 `--module manifold`。更早的 CASA-MinorGoal / Run7（旧 `ChangeGateTARStage` 门控，协议 `casa_minor_run7_manifold_pooling_v1`）已被本树的对称门控取代，需要时从 git 历史取回；`spp` / `difference`（Run1–Run3）、H/E 几何对照（CASA-Pyramid Run12–Run16）与 `qkv` 遗留臂仍可复现。Run8 的尺寸无损分解（CD²-TAR）、Run9 的换骨干、Run10 的双曲层次原型**已从本树移除**，只在 `docs/`、`train_scripts/` 与 git 历史里留档。
+**本树对应 CASA-MinorGoal / Run7 的口径**（协议 `casa_minor_run7_manifold_pooling_v1`）：TAR 用 `--tar-variant cg` 的门控融合，检索用 `--module manifold`，原型池化轴为 `--prototype-pooling {euclidean,lorentz}`。更早的 `spp` / `difference`（Run1–Run3）、H/E 几何对照（CASA-Pyramid Run12–Run16）与 `qkv` 遗留臂都还在这棵树里、可复现。Run8 的尺寸无损分解（CD²-TAR）、Run9 的换骨干、Run10 的双曲层次原型**已从本树移除**，只在 `docs/`、`train_scripts/` 与 git 历史里留档。
+
+> **TAR 回退（2026-12-09）**：CASA-TAR-Ablation / Run2 把 TAR 重建为严格对称门控（`SymCGStage`，提交 `034c985`），预注册对照 0/2 通过，判定 fail。据此本树 TAR 已回退到 Run1 的 `ChangeGateTARStage`；Run2 的代码、协议与结论保留在 `train_scripts/CASA-TAR-Ablation/Run2/`、`docs/temporary/CASA-TAR-Ablation_Run2/` 与 git 历史里。
 
 ## 组件与开关
 
@@ -12,14 +14,12 @@
 |---|---|---|---|
 | `reparam`（默认） | `TemporalRep1x1`（concat / P+Q / Q−P 三支 1×1+BN，可折叠）→ SiLU → `RepLocalBlock` | 2.047125 / 1.935810 M | 主线基线 |
 | `plain` | 单 1×1+BN → SiLU → `PlainLocalBlock` | 1.974157 / 1.935810 M | 去可折叠冗余的对照 |
-| `diff` | `(P−Q).abs()` → 1×1+BN → SiLU → `RepLocalBlock` | 1.955477 / 1.905602 M | 去掉学习式时相混合 |
+| `diff` | `(P−Q).abs()` → 1×1+BN → SiLU → `PlainLocalBlock` | 1.943949 / 1.905602 M | 去掉学习式时相混合 |
 | `spp` | 融合支 + `\|P−Q\|`→1×1→`RepSPPBlock`（1/3/5/7 DW 并行，可折叠成单个 7×7 DW + 1×1）→ 相加 → `RepLocalBlock` | 2.118293 / 1.995714 M | 多尺度差分池化 |
 | `spp1` | 同上，但 SPP 只有 1×1 窗口 | 2.095509 / 1.983426 M | 分离"多尺度窗口"本身 |
-| `cg` | `SymCGStage`：严格对称的差分支 `SiLU(1×1[|P−Q|])` + 内容支 `SiLU(1×1[P+Q])`；门只读 64 维差分、融合为 `δ + G·content`（背景像素可关断内容）；自粗向细闭环 + α 门控精炼（α 初始 0.25）→ `RepLocalBlock` | 2.002841 / 1.952710 M | Run2 对称门控主线 |
+| `cg` | `ChangeGateTARStage`：内容支 `SiLU(1×1[P,Q])`；差分支先把两期各除以 7×7 局部均值模长（曝光漂移抵消），再 `1×1[d⁺,d⁻]`；`σ` 门乘性调制内容、差分以单位权重相加（无 β 标量）→ `RepLocalBlock` | 2.093461 / 2.043842 M | Run4–Run7 主线 |
 
-\* 指 `--module none` + `--decoder-variant reparam` 时的整网参数。`spp`/`spp1` 额外输出每尺度差分特征 `D_s`，供 `--module difference` 使用；`diff` 在 `return_difference=True` 时也直接给出 `D_s`。`cg` 的消融开关 `cg_nogate`（门退化为常数 0.5，部署时丢弃门卷积）与 `cg_noprop`（关断自粗向细闭环，其余张量不变）保持其余结构逐位一致。
-
-Run2 的结论（`train_scripts/CASA-TAR-Ablation/Run2/`，4 臂 × 2 seed × 2 库）：`cg` 相对 `diff`、`cg_nogate`、`cg_noprop` 三条预注册对照全部 fail，唯一稳定成立的是边界 F1 提升（BF1@2 两库两 seed 全正）；1–16 px 保护相对 `diff` 在 SYSU 2335 掉 2.04 pp 组件召回，同样 fail。所以这三个开关目前是**可复现的机制隔离臂**，不是"已验证有效的增益来源"；本树保留 `cg` 作为主口径只因它与 Run2 冻结源码一致。逐臂数字见 `docs/temporary/models_and_metrics_CASA-TAR-Ablation_Run2.txt` 与 `docs/temporary/CASA-TAR-Ablation_Run2/README.md`。
+\* 指 `--module none` + `--decoder-variant reparam` 时的整网参数。`spp`/`spp1` 额外输出每尺度差分特征 `D_s`，供 `--module difference` 使用；`diff` 在 `return_difference=True` 时也直接给出 `D_s`。
 
 ### 上下文：检索与写回（`model/layers/`）
 

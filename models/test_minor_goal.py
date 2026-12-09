@@ -221,7 +221,7 @@ def test_difference_context_accepts_plain_difference_stream():
         outputs = model(a, b)
     assert torch.isfinite(outputs[0]).all()
     total = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    assert total == 1966889
+    assert total == 1955361
 
 
 def test_difference_context_still_requires_a_difference_stream():

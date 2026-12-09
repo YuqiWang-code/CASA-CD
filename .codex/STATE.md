@@ -1,3 +1,10 @@
+## 2026-12-09 23:00 · TAR 回退到 Run1（models/），Run2 代码留档
+
+- 依据用户决定：Run2 的对称门控 TAR 判定 fail，`models/` 的 TAR 回退到 Run1 状态（提交 `c96db41`）。回退文件：`model/str_tar.py`（`SymCGStage` → `ChangeGateTARStage`，变体表恢复 `cg_nocontrast`）、`model/layers/manifold_context.py`（`norm_diff` 逐尺度 ModuleList → 共享 LayerNorm）、`test_run4_modules.py`、`test_run7_modules.py`、`test_minor_goal.py`、`README.md`、`SOURCES.md`；删除 `test_symcg_tar.py`。`model/casa_net.py` 与 `train_CASA.py` 自 `c96db41` 起未变，无需回退。
+- 验证：4 个 `cg` 系变体整网参数 2,093,461（=2.093461 M，与 Run1 README 一致）；折叠一致性 3.73e−07/5.96e−08/5.66e−07/4.47e−07（≤2e−4）；no-op 守卫 `cg_nocontrast`/`cg_nogate`/`cg_noprop` 对 `cg` 的输出差 1.36e−02/4.51e−03/9.68e−03，全部非零。
+- 本地测试（torch 2.9.0+cpu）：`test_run7_modules.py`、`test_run4_modules.py`、`test_minor_goal.py` 共 31 项，30 通过、1 失败；失败项 `test_minor_goal.py:246 test_nested_aggregation_matches_the_2x2_parent_mean` **在回退前的 HEAD 版本上同样失败**，与本次回退无关（本地数值容差问题）。
+- 文档：`models/README.md` 顶部加「TAR 回退」说明块（表格恢复 Run1 的 `cg` 行）；`models/SOURCES.md` 补一句 TAR 归属与 Run2 回退；根 `README.md` TAR 小节末尾加「代码状态（2026-12-09）」。Run2 的 `SymCGStage`、协议与结论仍保留在 `train_scripts/CASA-TAR-Ablation/Run2/`、`docs/temporary/CASA-TAR-Ablation_Run2/` 与 git `034c985`。
+
 ## 2026-12-09 18:30 · CASA-TAR-Ablation / Run2 收尾：判定 fail，补小目标诊断，出报告
 
 - 队列 2026-12-09 13:44 全部跑完：16/16 任务完成、0 失败、0 中断；GPU0 双槽总墙钟约 24 h（预估 28 h），GPU1 未使用。单任务 SYSU 10,125–11,663 s / LEVIR 10,126–10,286 s，峰值 10,605–11,008 MiB（process 12.2–12.6 GiB）；训练后折叠 4.77e−07–2.31e−05、`deploy_binary_disagreement=0`（16/16，满足 ≤2e−4）。

@@ -5,7 +5,7 @@ import torch
 
 from model.casa_net import CASANet
 from model.layers.hyperbolic_context import HyperbolicContext
-from model.str_tar import SymCGStage
+from model.str_tar import ChangeGateTARStage
 
 
 def test_manifold_pool_stays_on_the_hyperboloid():
@@ -84,28 +84,21 @@ def test_unknown_pooling_is_rejected():
 
 
 def test_bridge_has_no_learnable_scale_between_streams():
-    stage = SymCGStage(64, 64).eval()
+    stage = ChangeGateTARStage(64, 64)
     names = [name for name, _ in stage.named_parameters()]
     assert not any(name.startswith("beta") for name in names), names
 
     p = torch.randn(2, 64, 8, 8)
     q = torch.randn(2, 64, 8, 8)
     fused, delta = stage(p, q)
-    content = torch.nn.functional.silu(stage.bn_content(stage.content(p + q)))
-    expected_delta = torch.nn.functional.silu(
-        stage.bn_difference(stage.difference((p - q).abs())))
-    gate = stage.gate(expected_delta).sigmoid()
-    expected = stage.block(expected_delta + gate * content)
+    content = torch.nn.functional.silu(stage.bn_content(stage.content(torch.cat((p, q), 1))))
+    cp, cq = stage.contrast(p), stage.contrast(q)
+    positive, negative = (cp - cq).relu(), (cq - cp).relu()
+    expected_delta = stage.bn_difference(stage.difference(torch.cat((positive, negative), 1)))
+    gate = stage.gate(torch.cat((expected_delta, positive + negative), 1)).sigmoid()
+    expected = stage.block(content * (1 + gate) + expected_delta)
     assert torch.allclose(delta, expected_delta, atol=1e-6)
     assert torch.allclose(fused, expected, atol=1e-6)
-
-    # strict symmetry: swapping the dates leaves the change stream and the fused
-    # feature untouched, and two identical dates give exactly zero change evidence
-    fused_swapped, delta_swapped = stage(q, p)
-    assert torch.allclose(delta, delta_swapped, atol=1e-6)
-    assert torch.allclose(fused, fused_swapped, atol=1e-6)
-    _, same = stage(p, p.clone())
-    assert same.abs().max() == 0
 
 
 def test_end_to_end_folds_and_keeps_shapes():
