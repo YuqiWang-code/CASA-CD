@@ -1,0 +1,51 @@
+==================================================================
+LRepVGG Simulation  (Lorentz structural re-parameterization)
+run time: 09-Dec-2026 14:03:44
+==================================================================
+
+--- Exp 0: exp_o / log_o round-trip and manifold constraint ---
+  round-trip max err |log(exp(z))-z| : 2.220e-16
+  manifold err |<y,y>_L + 1/c|     : 1.421e-14
+
+--- Exp 1: multi-branch training == folded deploy (main result) ---
+  n=16 c=1.0 N=200, 4 branches (full/diag/identity/seq), 3 with tangent BN
+  max |y_train - y_deploy| abs : 1.776e-15
+  max relative error          : 4.215e-16
+  manifold err (train/deploy) : 7.105e-15 / 5.329e-15
+
+--- Exp 2: parameter and MAC count ---
+  trainable params : 928  (branches + BN gamma/beta)
+  deploy params    : 272  (single W (n x n) + bias)
+  param ratio      : 3.41x  -> deploy saves 70.7% of params
+  train-forward MACs (N=200 samples): ~425600 ; deploy: 54400  (ratio 7.82x)
+
+--- Exp 3: branches contribute (no-op guard) ---
+  max |multi-branch - single(full)-branch| : 2.354e+00  (must be >> 0)
+
+--- Exp 4: Einstein-midpoint aggregation cannot be re-parameterized ---
+  Lorentz dist(tangent-sum, Einstein-midpoint): mean 0.2421  max 0.5051
+  cross-check: midpoint == weighted-ambient-sum / Lorentz-norm, max diff 2.220e-16
+  affine-fit resid (tangent-sum)  RMS : 1.718e-16   (affine -> ~0)
+  affine-fit resid (midpoint)     RMS : 1.446e-03   (NOT affine -> no single-branch deploy)
+
+--- Exp 5: Lorentz-isometry branches fail folding ---
+  group err B1 (boost)      : 2.220e-16  (~0, isometry)
+  group err B2*B1 (product) : 8.882e-16  (~0, group closed under composition)
+  group err 0.5*B1+0.5*B2   : 2.412e-01  (>>0: weighted SUM of isometries is not an isometry)
+  manifold err of S*x (ambient affine combo): 6.684e-01  (>>0: leaves the hyperboloid)
+  affine-fit resid of z -> log_o(B1 exp_o(z)): 3.195e-02  (NOT affine: isometry branch is outside the foldable family)
+
+--- Exp 6: equivalence error vs input scale and curvature ---
+  c=0.1: rel err < 1e-8 over whole range (max 1.94e-14)
+  c=1.0: rel err < 1e-8 over whole range (max 7.02e-12)
+  c=10.0: rel err < 1e-8 over whole range (max 5.31e-13)
+  (analytic overflow limit: ||v|| = 709.8/sqrt(c); for c=1 input scale s would need ~40x here)
+
+--- Exp 7: finite-difference gradient check (each branch gets gradient) ---
+  |dL/d full.W(1,1) | = 3.996e-01  (nonzero -> branch participates)
+  |dL/d diag.w(1)   | = 2.468e-01  (nonzero -> branch participates)
+  |dL/d seq.W1(1,1) | = 3.018e-02  (nonzero -> branch participates)
+  |dL/d seq.W2(1,1) | = 1.342e-01  (nonzero -> branch participates)
+
+==================================================================
+DONE. Results saved to results_summary.txt

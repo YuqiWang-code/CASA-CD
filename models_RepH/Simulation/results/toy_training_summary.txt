@@ -1,0 +1,13 @@
+Toy training: n=8, M=128, iters=4000, seeds=5
+  seed 1: lrA=0.02 lrB=0.05  final loss A=1.998e-14 B=1.998e-14
+  seed 2: lrA=0.02 lrB=0.05  final loss A=1.998e-14 B=1.998e-14
+  seed 3: lrA=0.02 lrB=0.05  final loss A=1.998e-14 B=1.998e-14
+  seed 4: lrA=0.02 lrB=0.05  final loss A=1.998e-14 B=1.998e-14
+  seed 5: lrA=0.02 lrB=0.05  final loss A=1.998e-14 B=1.998e-14
+
+mean (+-std over seeds) squared Lorentz distance:
+  step     1: single 1.999e+00 (+-5.4e-01)   multi 4.645e+00 (+-7.6e-01)   ratio 0.43x
+  step    87: single 1.087e-04 (+-3.2e-05)   multi 2.665e-04 (+-7.3e-05)   ratio 0.41x
+  step  4000: single 1.998e-14 (+-0.0e+00)   multi 1.998e-14 (+-0.0e+00)   ratio 1.00x
+
+NOTE: preliminary toy demo only; controlled training comparison is future work.
