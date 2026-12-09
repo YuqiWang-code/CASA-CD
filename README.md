@@ -48,26 +48,66 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 产物：[Run7 快照](docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/)（代码 + 指标 + 结构图）· [实验脚本](train_scripts/CASA-MinorGoal/Run7/) · [指标表](docs/experiment_metrics.xlsx)。
 
-## TAR 消融：CASA-TAR-Ablation / Run1（进行中）
+## TAR 消融：CASA-TAR-Ablation / Run1 → Run2
 
-当前 `models/` 的 TAR（`--tar-variant cg`：学习式变化竞争门 + 局部对比归一 + 由粗到细差分传播）
-需要一个专门的消融来证明它本身有效。`train_scripts/CASA-TAR-Ablation/Run1/`（协议
-`casa_tar_ablation_run1_v1`）在 Run7 主线（`--module manifold` + Lorentz 原型聚合/池化）上
-固定其余开关，只改 TAR：
+TAR（`--tar-variant cg`）需要一个专门的消融证明它本身有效。两条都跑完了，**结论是否定的**：
+旧 change-gate 结构在 SYSU 上注意力贡献≈0（Run1），把它重建为严格对称门控后仍然没过预注册门
+（Run2）。因此 TAR 目前只能写成"不劣化 + 边界更稳"，不能写成精度来源。
 
-| 臂 | `--tar-variant` | 作用 |
+**Run1（旧 `ChangeGateTARStage`，7 臂 × 2 seed × 2 库 = 28 任务，协议 `casa_tar_ablation_run1_v1`）**
+在 Run7 主线上只改 TAR：`TAR_CG`（旧门控主对照）、`TAR_DIFF`（`|P−Q|` 单 1×1）、`TAR_SPP/SPP1`、
+`TAR_NOCONTRAST`、`TAR_NOGATE`（门固定 0.5）、`TAR_NOPROP`（关差分传播）。SYSU 上
+`CG−DIFF` +0.20/+0.24、`NOCONTRAST` −0.11/+0.21、`NOGATE` −0.11/+0.33、`NOPROP` +0.52/+0.04、
+`CG−SPP` +0.58/+0.04，全部未达 +0.36 pp；只有 `FULL−SPP` 过门。判定 **fail**——旧 TAR 的收益
+来自"差分内容进入融合"这一角色，不来自门控/传播，且其注意力近似常数。
+
+**Run2（重建为对称门控 `SymCGStage`，4 臂 × 2 seed × 2 库 = 16 任务，协议 `casa_tar_ablation_run2_v1`）**
+`models/` 由此改写：差分支 `SiLU(1×1[|P−Q|])`、内容支 `SiLU(1×1[P+Q])`，门只读差分并把内容按背景
+开关融合，外加自粗向细闭环与 α 门控精炼。四臂共用逐位一致的初始化，单因子只关一个开关
+（`SYMCG` / `DIFF` / `SYMCG_NOGATE` / `SYMCG_NOPROP`），GPU0 双槽 24 h 跑完（预估 28 h），
+16/16 任务完整、0 失败、部署折叠 4.8e-07–2.3e-05 且二值差异 0。
+
+| 臂（val F1 %） | SYSU 2334 / 2335 | LEVIR 2334 / 2335 |
 |---|---|---|
-| TAR_CG | `cg` | 当前 TAR（主对照） |
-| TAR_DIFF | `diff` | 最小 TAR：`|P-Q|` 单 1x1 + 3x3 局部块（参照） |
-| TAR_SPP / TAR_SPP1 | `spp` / `spp1` | Run1 时代多尺度差分池化（3/5/7 核 vs 1x1） |
-| TAR_NOCONTRAST | `cg_nocontrast` | 去掉局部对比归一 |
-| TAR_NOGATE | `cg_nogate` | 门固定 0.5（同参数同初始化流，部署丢弃门） |
-| TAR_NOPROP | `cg_noprop` | 关闭 coarse→fine 差分传播 |
+| `SYMCG`（对称门控 TAR） | 81.69 / 81.67 | 91.49 / 91.55 |
+| `DIFF`（最小 `|P−Q|` TAR） | 82.05 / 81.50 | 91.45 / 91.33 |
+| `SYMCG_NOGATE`（门固定 0.5） | 81.97 / 81.82 | 91.67 / 91.41 |
+| `SYMCG_NOPROP`（关闭环传播） | 81.67 / 81.94 | 91.58 / 91.54 |
 
-7 臂 × 2 seed × 2 数据集 = 28 任务，只在服务器 GPU0 排队。有效性判据（按 seed、按库）：
-主对照 `CG−DIFF` 在 SYSU 两个 seed 都 ≥ +0.36 pp；`NOCONTRAST`/`NOGATE`/`NOPROP` 三个机制隔离
-至少 2 个通过；守卫 `CG−SPP` 通过；小目标与边界保护相对 `TAR_DIFF` 不退化。训练/评价设置
-与 Run7 完全一致（4 万步、batch 32、val 选模）。详见 `train_scripts/CASA-TAR-Ablation/Run1/PROTOCOL.md`。
+预注册对照（candidate−reference，pp，按 seed、按库判，噪声 0.36）：
+
+| 对照 | SYSU 2334 / 2335 | LEVIR 2334 / 2335 | 判定 |
+|---|---|---|---|
+| `content_context`（SYMCG−DIFF） | −0.37 / +0.17 | +0.04 / +0.22 | fail |
+| `learned_gate`（SYMCG−NOGATE） | −0.29 / −0.15 | −0.18 / +0.13 | fail |
+| `propagation`（SYMCG−NOPROP） | +0.01 / −0.27 | −0.09 / +0.01 | fail |
+
+四条臂在 SYSU 上挤在 81.50–82.05（0.55 pp），差异全在噪声尺度内；LEVIR 的三个 "pass" 只是
+"不劣化"（≥ −0.36）。守卫里唯一明确成立的是**边界保护**：相对 `DIFF`，BF1@2 SYSU +1.61/+1.95、
+LEVIR +0.37/+0.47，BF1@1 SYSU +1.28/+1.64、LEVIR +1.07/+0.79，两库两 seed 全正。
+
+**小目标诊断（`diagnose_small_objects.py`，val，阈值 0.5，1–16 px GT 连通域，8 邻接）**：
+
+| 指标（SYMCG−DIFF，pp） | SYSU 2334 / 2335 | LEVIR 2334 / 2335 |
+|---|---|---|
+| 组件召回 | +3.06 / **−2.04** | +2.78 / +1.85 |
+| 像素召回 | +1.09 / **−2.18** | +4.18 / +3.41 |
+| 背景 FP 率 | −0.23 / −0.68 | −0.04 / +0.03 |
+
+门限是"召回最多掉 1.00 pp、背景 FP 最多涨 0.05 pp"，SYSU 2335 掉 2.04/2.18 pp → **fail**。
+同时这组数字暴露了主干本身的短板：1–16 px 组件的绝对召回只有 SYSU 14–18%、LEVIR 6–9%，
+两个 TAR 都一样——TAR 既没有修好小目标，也没能稳定保住它。
+
+TEST（描述性，val 选模，不参与判定）：SYSU `SYMCG` 82.52/82.97 vs `DIFF` 81.94/82.30
+（+0.58/+0.67），LEVIR 91.15/91.21 vs 90.88/90.77（+0.27/+0.44）。TEST 端一致正差、val 端判不死，
+与 Run1 同形态；不能据此改判。参数：`SYMCG` 2.021047 / 1.970916 M（训练/部署），`DIFF`
+1.973683 / 1.923808 M，多出的 47 k 换来的是边界 F1，不是总 F1。
+
+所以本轮的正式表述是：**对称 TAR 在以 F1 为主判据的预注册门里未被验证（fail）；可辩护的收益是
+边界 F1 的稳定提升与"不劣化"，以及 SYSU 最高 epoch 偏早（13–46，过拟合早停）这一训练动力学事实**。
+若要继续，方向应是把判据换成边界/小目标加权，或在数据侧放大 1–16 px 组件，而不是再加门控参数。
+
+产物：[Run2 结果与对照](docs/temporary/CASA-TAR-Ablation_Run2/README.md) · [逐臂指标快照](docs/temporary/models_and_metrics_CASA-TAR-Ablation_Run2.txt) · [实验脚本](train_scripts/CASA-TAR-Ablation/Run2/) · [预注册协议](train_scripts/CASA-TAR-Ablation/Run2/PROTOCOL.md) · [Run1 协议](train_scripts/CASA-TAR-Ablation/Run1/PROTOCOL.md) · [指标表](docs/experiment_metrics.xlsx)。
 
 ## 已停训：CASA-STRAC / Run1（2026-12-02）
 

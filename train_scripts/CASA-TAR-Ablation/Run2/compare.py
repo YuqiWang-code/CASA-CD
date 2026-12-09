@@ -227,21 +227,29 @@ def edge(rows_holder):
 
 
 def small_object(rows_holder, candidate):
-    """Tiny-object protection of *candidate* relative to ``SMALL_OBJECT_GATE.versus``."""
+    """Tiny-object protection of *candidate* relative to ``SMALL_OBJECT_GATE.versus``.
+
+    The two recall metrics are floors (the candidate may lose up to
+    ``recall_floor`` pp, so a delta below the floor fails) and the background FP
+    rate is a ceiling (the candidate may not raise it by more than
+    ``background_fp_ceiling`` pp).
+    """
     gate = C.SMALL_OBJECT_GATE
-    limits = dict(component_recall=gate["recall_floor"],
-                  pixel_recall=gate["recall_floor"],
-                  background_fp=gate["background_fp_ceiling"])
+    limits = dict(component_recall=(gate["recall_floor"], "floor"),
+                  pixel_recall=(gate["recall_floor"], "floor"),
+                  background_fp=(gate["background_fp_ceiling"], "ceiling"))
     cells, failures, pending = {name: {} for name in SMALL_METRICS}, [], []
-    for metric, threshold in limits.items():
+    for metric, (threshold, direction) in limits.items():
         for dataset in C.DATASETS:
             deltas = per_seed(rows_holder, candidate, gate["versus"], dataset, tiny(metric))
             cells[metric][dataset] = deltas
             for seed, value in deltas.items():
                 if value is None:
                     pending.append(f"{metric}/{dataset}/{seed}")
-                elif value > threshold:
-                    failures.append(f"{dataset}/{seed} {metric} {value:+.2f} > {threshold:+.2f}")
+                elif (value < threshold) if direction == "floor" else (value > threshold):
+                    bound = "floor" if direction == "floor" else "ceiling"
+                    failures.append(f"{dataset}/{seed} {metric} {value:+.2f} breaches {bound} "
+                                    f"{threshold:+.2f}")
     status = "pending" if pending else ("fail" if failures else "pass")
     return dict(cells=cells, failures=failures, pending=pending, status=status,
                 coverage=gate["coverage"])

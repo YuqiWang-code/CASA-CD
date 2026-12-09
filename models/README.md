@@ -19,6 +19,8 @@
 
 \* 指 `--module none` + `--decoder-variant reparam` 时的整网参数。`spp`/`spp1` 额外输出每尺度差分特征 `D_s`，供 `--module difference` 使用；`diff` 在 `return_difference=True` 时也直接给出 `D_s`。`cg` 的消融开关 `cg_nogate`（门退化为常数 0.5，部署时丢弃门卷积）与 `cg_noprop`（关断自粗向细闭环，其余张量不变）保持其余结构逐位一致。
 
+Run2 的结论（`train_scripts/CASA-TAR-Ablation/Run2/`，4 臂 × 2 seed × 2 库）：`cg` 相对 `diff`、`cg_nogate`、`cg_noprop` 三条预注册对照全部 fail，唯一稳定成立的是边界 F1 提升（BF1@2 两库两 seed 全正）；1–16 px 保护相对 `diff` 在 SYSU 2335 掉 2.04 pp 组件召回，同样 fail。所以这三个开关目前是**可复现的机制隔离臂**，不是"已验证有效的增益来源"；本树保留 `cg` 作为主口径只因它与 Run2 冻结源码一致。逐臂数字见 `docs/temporary/models_and_metrics_CASA-TAR-Ablation_Run2.txt` 与 `docs/temporary/CASA-TAR-Ablation_Run2/README.md`。
+
 ### 上下文：检索与写回（`model/layers/`）
 
 | `--module` | 类 | 几何 | KV 来源 | context 参数 |

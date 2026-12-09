@@ -1,3 +1,15 @@
+## 2026-12-09 18:30 · CASA-TAR-Ablation / Run2 收尾：判定 fail，补小目标诊断，出报告
+
+- 队列 2026-12-09 13:44 全部跑完：16/16 任务完成、0 失败、0 中断；GPU0 双槽总墙钟约 24 h（预估 28 h），GPU1 未使用。单任务 SYSU 10,125–11,663 s / LEVIR 10,126–10,286 s，峰值 10,605–11,008 MiB（process 12.2–12.6 GiB）；训练后折叠 4.77e−07–2.31e−05、`deploy_binary_disagreement=0`（16/16，满足 ≤2e−4）。
+- val 选模 F1（%）：SYSU 2334/2335 — SYMCG 81.69/81.67、DIFF 82.05/81.50、NOGATE 81.97/81.82、NOPROP 81.67/81.94；LEVIR — SYMCG 91.49/91.55、DIFF 91.45/91.33、NOGATE 91.67/91.41、NOPROP 91.58/91.54。SYSU 最优 epoch 13–46、LEVIR 150–173。
+- 预注册对照（pp）：`content_context`（SYMCG−DIFF）SYSU −0.37/+0.17、LEVIR +0.04/+0.22 → fail；`learned_gate`（−NOGATE）SYSU −0.29/−0.15、LEVIR −0.18/+0.13 → fail；`propagation`（−NOPROP）SYSU +0.01/−0.27、LEVIR −0.09/+0.01 → fail。机制隔离 0/2。**overall TAR validity = fail**。唯一 pass 的是边界保护：BF1@2 SYSU +1.61/+1.95、LEVIR +0.37/+0.47；BF1@1 SYSU +1.28/+1.64、LEVIR +1.07/+0.79。
+- 新增 `train_scripts/CASA-TAR-Ablation/Run2/diagnose_small_objects.py`（纯推理读 `best_model.pth`，val 上按 8 邻接 GT 连通域分层 1/2–4/5–16/1–16 px，算组件召回/像素召回/背景 FP/逐图 TP-FP-FN，写聚合 JSON + 每 run `small_object.json`）。服务器执行坑：`python` 不在 PATH，`bash -lc` 不读 `.bashrc`，默认 `tools` env 无 torch → 用 `/home/yqwang/miniforge3/envs/casacd/bin/python` + `PYTHONPATH=<ROOT>/runtime/models`。
+- 小目标诊断（val，阈值 0.5，SYMCG−DIFF，pp）：组件召回 SYSU +3.06/**−2.04**、LEVIR +2.78/+1.85；像素召回 SYSU +1.09/**−2.18**、LEVIR +4.18/+3.41；背景 FP SYSU −0.23/−0.68、LEVIR −0.04/+0.03。SYSU 2335 同时击穿 −1.00 pp 下限 → **tiny-object protection = fail**。绝对水平：1–16 px 组件召回 SYSU 14–18%、LEVIR 6–9%（两 TAR 相同），是主干能力边界。
+- 修 `compare.py` 的 `small_object()` 方向 bug：`recall_floor=-1.0` 原按"越大越失败"判，改成分指标方向（recall 用 floor、background_fp 用 ceiling）。本地重生成 `outputs/CASA-TAR-Ablation/Run2/compare.txt`（exit 0，16/16 validation cells）。
+- TEST（描述性、val 选模、无判定权）：SYSU SYMCG 82.52/82.97 vs DIFF 81.94/82.30；LEVIR 91.15/91.21 vs 90.88/90.77，与 Run1 同形态（test 正差、val 判不死），不得称为独立盲测通过。参数：SYMCG 2.021047/1.970916 M、DIFF 1.973683/1.923808 M（+47,364 训练 / +47,108 部署）。
+- 文档：`README.md` 的 TAR 小节改写为「Run1 → Run2」全量结论（含两张表 + TEST + 产物链接）；`models/README.md` TAR 表注加 Run2 判定段；`docs/temporary/CASA-TAR-Ablation_Run2/` 新增 README + 16 个逐任务 TXT 快照；`docs/temporary/models_and_metrics_CASA-TAR-Ablation_Run2.txt` 重新生成（43 代码文件、532 指标行）。
+- 判断：Run1（旧门控）与 Run2（对称门控）两轮都说明 TAR 的 F1 增益不存在；可辩护表述是"与最小 |P−Q| 不可区分 + 边界 F1 稳定提升 0.4–2.0 pp + 不劣化"。继续这条线的方向应是换判据（边界/小目标加权）或数据侧放大 1–16 px 组件，而不是再加门控参数。
+
 ## 2026-12-08 17:20 · TAR 对称重构 + CASA-TAR-Ablation / Run2 起跑（GPU0，16 任务）
 
 - 依据：`docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/TAR-CG_消融诊断与结构改进分析.md`（Run1 消融判定旧 change-gate TAR 在 SYSU 未过门、注意力贡献≈0）。本轮把 `models/` 的 TAR 重建为严格对称的 change-gated 结构（`SymCGStage`），并新建精简消融 Run2 证明新 TAR 有效。
