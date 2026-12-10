@@ -21,7 +21,7 @@ from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
-PROTOCOL = "casa_lrepopt_run1_v1"
+PROTOCOL = "casa_lrepexpand_run2_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -447,9 +447,14 @@ def main():
                         help="pixels by which the GT edge ring is widened before supervision")
     parser.add_argument("--prototype-pooling", choices=("euclidean", "lorentz"), default="euclidean",
                         help="where the class prototypes are averaged: tangent space or on the manifold")
-    parser.add_argument("--reparam-mode", choices=("reparam", "lrepopt"), default="reparam",
-                        help="multi-branch structural re-parameterization (reparam) or its "
-                             "single-convolution Grad-Mult equivalent (lrepopt)")
+    parser.add_argument("--reparam-mode", choices=("reparam", "lrepopt", "lrep_expand"),
+                        default="reparam",
+                        help="multi-branch structural re-parameterization: reparam (RepVGG/DBB "
+                             "family), lrepopt (single-convolution Grad-Mult equivalent) or "
+                             "lrep_expand (hyperbolic multi-branch -> folded single conv)")
+    parser.add_argument("--hra-opt", action="store_true",
+                        help="enable the HRA optimisation (learnable contrast stretch and "
+                             "direct prototype write-back; --module manifold only)")
     args = parser.parse_args()
     if args.interior_positive_weight < 1:
         parser.error("interior positive weight must be at least 1")
@@ -503,7 +508,7 @@ def main():
                     edge_supervision=args.edge_weight > 0,
                     edge_detach=args.edge_detach,
         prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
-        reparam_mode=args.reparam_mode).to(device)
+        reparam_mode=args.reparam_mode, hra_opt=args.hra_opt).to(device)
     optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
@@ -511,6 +516,7 @@ def main():
                     device=str(device),
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
                     reparam_mode=args.reparam_mode,
+                    hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,
                     loader_randomness="independent seeded sampler/worker generators",
                     train_loader_seed=args.seed, evaluation_loader_seed=args.seed+1,
@@ -603,7 +609,7 @@ def main():
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         for name in ("seed", "context_seed", "compression_reassignment", "auxiliary_weights", "guide_objective",
                      "interior_positive_weight", "context_heads", "detail_head", "detail_target",
-                     "tar_variant", "decoder_variant", "reparam_mode",
+                     "tar_variant", "decoder_variant", "reparam_mode", "hra_opt",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
                      "support", "kv_hierarchy", "freeze_tau", "edge_supervision", "prototype_pooling"):
             stored = checkpoint["manifest"].get(name, manifest[name])
@@ -634,6 +640,7 @@ def main():
                                                               tar_variant=args.tar_variant,
                                                               decoder_variant=args.decoder_variant,
                                                               reparam_mode=args.reparam_mode,
+                                                              hra_opt=bool(args.hra_opt and args.module == "manifold"),
                                                               selection_split=args.selection_split,
                                                               detail_head=args.detail_head,
                                                               support=args.support,

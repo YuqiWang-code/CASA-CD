@@ -28,13 +28,14 @@ class ManifoldContext(HyperbolicContext):
     def __init__(self, channels=64, heads=1, head_dim=32, grid_sizes=FLAT_GRIDS,
                  support_mode="mass", kv_hierarchy="flat", freeze_tau=False,
                  edge_supervision=False, edge_detach="retrieval", aggregate_mode="lorentz",
-                 prototype_pooling="euclidean"):
+                 prototype_pooling="euclidean", hra_opt=False):
         if aggregate_mode not in ("lorentz", "euclidean"):
             raise ValueError(f"unknown aggregate_mode {aggregate_mode!r}")
         super().__init__(channels, heads, head_dim, grid_sizes,
                          support_mode, kv_hierarchy, freeze_tau, edge_supervision,
                          edge_detach=edge_detach, prototype_pooling=prototype_pooling)
         self.aggregate_mode = aggregate_mode
+        self.hra_opt = bool(hra_opt)
         width = heads * head_dim
         self.scale_log_temperature = nn.Parameter(torch.zeros(len(self.grid_sizes)))
         self.support_head = nn.Conv2d(channels, 2, 1)
@@ -49,6 +50,14 @@ class ManifoldContext(HyperbolicContext):
         # the change-evidence stream is normalised on its own so the prototypes are
         # built from D_s, exactly like the difference-conditioned context.
         self.norm_diff = nn.LayerNorm(channels)
+        if self.hra_opt:
+            # HRA improvements, all no-ops at initialisation:
+            #  * learnable stretch of the contrast stream (gate temperature)
+            #  * direct prototype write-back next to the gated contrast path
+            self.discrepancy_scale = nn.Parameter(torch.zeros(1))
+            self.residual_proj = nn.Conv2d(width, channels, 1, bias=True)
+            nn.init.zeros_(self.residual_proj.weight)
+            nn.init.zeros_(self.residual_proj.bias)
 
     def prototype_features(self, normalized, difference=None):
         """Keys and values are pooled from the change evidence, not the content."""
@@ -75,7 +84,7 @@ class ManifoldContext(HyperbolicContext):
             return super().aggregate(probability, values)
         centroid = probability @ lift(values)
         norm2 = centroid[..., :1].square() - centroid[..., 1:].square().sum(-1, keepdim=True)
-        return centroid[..., 1:] / norm2.clamp_min(1).sqrt()
+        return centroid[..., 1:] / norm2.clamp_min(1e-6).sqrt()
 
     @staticmethod
     def position_channels(height, width, reference, scale_index):
@@ -99,7 +108,13 @@ class ManifoldContext(HyperbolicContext):
         gate = self.gate(torch.cat((own_value, discrepancy, occupancy,
                                     retrieved_occupancy, position), 1)).sigmoid()
         gate_map = gate[:, :, None].expand(-1, -1, self.head_dim, -1, -1).flatten(1, 2)
+        if self.hra_opt:
+            discrepancy = discrepancy * (1.0 + torch.tanh(self.discrepancy_scale))
         gated = gate_map * discrepancy
         level = self.level(retrieved.mean((-2, -1)))
         update = self.out(gated) + self.level_scale.tanh() * level[:, :, None, None]
+        if self.hra_opt:
+            # zero-init projection: a no-op at the start, learns once the
+            # context residual itself has a non-zero weight
+            update = update + self.residual_proj(retrieved)
         return update, gate, retrieved, own_value, discrepancy, gated

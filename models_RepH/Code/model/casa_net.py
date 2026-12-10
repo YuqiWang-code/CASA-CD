@@ -19,9 +19,9 @@ class CASANet(nn.Module):
                  tar_variant="reparam", decoder_variant="reparam", support="cell",
                  kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
                  edge_detach="retrieval", aggregate_mode="lorentz",
-                 prototype_pooling="euclidean", reparam_mode="reparam"):
+                 prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False):
         super().__init__()
-        if reparam_mode not in ("reparam", "lrepopt"):
+        if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
         context_type = {"none": AuxiliaryContext, "hyperbolic": HyperbolicContext,
                         "manifold": ManifoldContext,
@@ -53,6 +53,7 @@ class CASANet(nn.Module):
                 options["prototype_pooling"] = prototype_pooling
                 if context_type is ManifoldContext:
                     options["aggregate_mode"] = aggregate_mode
+                    options["hra_opt"] = bool(hra_opt)
             if module in ("hyperbolic", "matched", "difference"):
                 options["support_mode"] = support
                 options["kv_hierarchy"] = kv_hierarchy

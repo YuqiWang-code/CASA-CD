@@ -440,7 +440,7 @@ class MultiScaleTAR(nn.Module):
         super().__init__()
         if variant not in ("reparam", "plain", "diff", "spp", "spp1") + self.CHANGE_GATE_VARIANTS:
             raise ValueError(f"unknown TAR variant: {variant}")
-        if reparam_mode not in ("reparam", "lrepopt"):
+        if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
         self.variant = variant
         self.reparam_mode = reparam_mode

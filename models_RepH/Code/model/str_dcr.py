@@ -165,7 +165,7 @@ class DCRDecoder(nn.Module):
         super().__init__()
         if variant not in ("reparam", "plain"):
             raise ValueError(f"unknown decoder variant: {variant}")
-        if reparam_mode not in ("reparam", "lrepopt"):
+        if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
         self.dim = dim
         self.use_aux = use_aux
