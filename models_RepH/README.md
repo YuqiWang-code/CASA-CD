@@ -29,4 +29,4 @@
 | LEVIR | 0.910261（91.009/91.043） | 0.908327（90.769/90.897） | −0.193 pp | PASS |
 
 - 效率：训练参数 2,061,664 == 部署参数 2,061,664（CTRL 训练 2,111,283）；部署折叠 maxdiff = 0（CTRL 4.8e-7~1.6e-5）；训练峰值显存 −0.87 GiB（−8%）；训练墙钟 SYSU −1.3% / LEVIR −3.7%。
-- 详细对照（含 per-image TP/FP/FN）见 `docs/temporary/analysis_CASA-LRepOpt_Run1.md`；指标已入 `docs/experiment_metrics.xlsx`（540 行）。
+- 详细对照（含 per-image TP/FP/FN）见 `models_RepH/docs/temporary/analysis_CASA-LRepOpt_Run1.md`；本线指标见 `models_RepH/docs/metrics_CASA-LRepOpt.xlsx`（8 行，Run1 全量），快照 `models_RepH/docs/temporary/models_and_metrics_CASA-LRepOpt_Run1.txt`。

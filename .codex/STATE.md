@@ -4,7 +4,7 @@
 - 预注册门（逐 seed 配对，±0.39 pp）：SYSU −0.44/−0.33、LEVIR −0.24/−0.15 → 4/4 PASS（非劣成立）。4/4 全负的弱趋势已如实记入报告（符号检验 p=0.0625，不显著）。
 - 效率：LREPOPT 训练参数 == 部署参数（2,061,664 == 2,061,664；CTRL 训练 2,111,283，省 49,619 = 2.35%）；部署折叠 maxdiff = 0.000e+00 ×4（构造性严格；CTRL 4.8e-7~1.6e-5）；训练峰值显存 10211–10213 vs 11102–11104 MiB（−0.87 GiB，−8%）；墙钟 SYSU −1.3% / LEVIR −3.7%。
 - 复现：CTRL-2334 SYSU 82.981 vs Run7 TAR_HRA 83.016（−0.035 pp）；LEVIR 91.009 vs 90.713（+0.296 pp）→ 同树复现良好。
-- 产物：本地 `outputs/CASA-LRepOpt/Run1/`（84 工件 + 8 个 per_image_cm.npz 单独 sftp 拉回）；`docs/experiment_metrics.xlsx`（540 行）；`docs/temporary/models_and_metrics_CASA-LRepOpt_Run1.txt`（42 代码文件）；`docs/temporary/analysis_CASA-LRepOpt_Run1.md`（完整对照 + per-image TP/FP/FN）；`models_RepH/README.md`（新建，RepH 线索引 + Run1 表）。
+- 产物：本地 `outputs/CASA-LRepOpt/Run1/`（84 工件 + 8 个 per_image_cm.npz 单独 sftp 拉回）；`models_RepH/docs/metrics_CASA-LRepOpt.xlsx`（本线指标，8 行）；`models_RepH/docs/temporary/models_and_metrics_CASA-LRepOpt_Run1.txt`（42 代码文件快照）；`models_RepH/docs/temporary/analysis_CASA-LRepOpt_Run1.md`（完整对照 + per-image TP/FP/FN）；`models_RepH/docs/temporary/LRepOpt_优劣势与机制图.md`；`models_RepH/README.md`（RepH 线索引 + Run1 表）。
 - 工具修复：`train_scripts/CASA-LRepOpt/Run1/compare.py` 两处——`load()` 的 PurePosixPath→Path(str())（Windows 本地跑）、`arm_stats` 的 metrics 键 `F1`（原写小写 f1 致 NaN）；`download_training_results.py` 不含 per_image_cm.npz（用 .codex/ssh.py sftp 手动拉回 8 个）。
 - 下一步（用户未指定）：如需延续，可试 Grad-Mult 初始 γ 配平学习率稀释 / decoupled wd 严格化；跨轮比较只与 Run7 同口径（test 参与 val 选模）对照。
 
