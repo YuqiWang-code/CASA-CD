@@ -8,12 +8,206 @@
 - `Simulation/`：数学仿真（v1 洛伦兹结构重参数化设计/验证；v2 三任务：分支消融、切空间卷积、LRepOpt toy）。见 `Simulation/README.md`。
 - `docs/`：`LRepVGG_洛伦兹结构重参数化_设计与验证.md`（v1）、`LRepVGG_v2_三任务改进与对比分析.md`（v2）、`参考文献/`（13 篇 PDF + README）、`RepVGG_参考代码说明.md`。
 - `RepVGG/`：RepVGG 官方仓库克隆（外部代码，仅作参考，不入库）。
+- 结构图：见「LRepExpand 结构图（训练展开态 / 推理合并态）」一节。
 
 ## LRepOpt（洛伦兹切空间 Grad Mult 形态）
 
 - 设计：多分支 + BN 的训练图折叠为单分支，等价性由 Grad Mult 尺度重排实现（γ² 权重尺度、γ 偏置尺度），见 `Code/model/str_lrepopt.py` 头注释；所有被替换层（DW/PW/时序/SPP/融合 1×1）在洛伦兹切空间（log→Euclidean→exp）中定义，故保持流形约束。
 - 关键性质：训练参数 == 部署参数；部署折叠误差为 0（构造性）；训练期无多余 BN 的显存/时间开销。
 - 诚实性注记：Grad Mult 与 Adam 的 ε、耦合 weight decay 交互下为近似等价（非严格），效率主张以参数/显存/时间为准。
+
+## 最新要求（2026-12-10，LRepExpand 线）
+
+1. **双曲空间内完成重参数化**：必须使用双曲空间自身的特性、公式与数学原理（洛伦兹模型/切空间/超平面/boost 等），而不是把欧氏重参数化直接套壳。
+2. **训练参数量 = 部署参数量的 1~5 倍**：训练态必须比推理态"重"（展开），比例落在 [1,5]。
+3. **部署与训练数学上几乎完全等价**：折叠误差达到机器精度量级（验证门槛 ≤2e-4，目标 ≤1e-12 量级）。
+4. **训练多分支、部署单分支**：训练图必须是多分支并联；推理/部署图必须折叠为单路。
+5. **训练展开必须提取到至少两点更强的信息**：例如层次化特征、更丰富的知识、小目标/边缘纹理、更高感受野等，至少两点在数学与实验上可归因。
+6. **探索双曲空间中"什么能合并、什么能展开"**：给出可合并算子清单（数学上严格可加/可折叠）与可展开算子清单（展开时提取新知识、合并时严格等价），并在仿真中验证。
+
+主线任务（2026-12-10 起）：在 `Simulation/` 完成上述探索与仿真 → 确定训练/推理结构 → 把 `Code/` 里的双曲重参数化（`model/str_lrepopt.py` 及 `str_reparam.py` 对应实现）替换为新结构 → 优化 HRA（双曲关系聚合，`model/layers/manifold_context.py` 等）→ 在 SYSU / LEVIR 上做消融。
+
+## LRepExpand 结构图（训练展开态 / 推理合并态）
+
+实现：`Code/model/str_lrepopt.py`；接入 `Code/model/str_tar.py`（TAR 局部块、SPP 阶段）与 `Code/model/str_dcr.py`（DCR 融合）；开关 `--reparam-mode lrep_expand`。训练图与部署图共用**同一个洛伦兹锚**，因此"多支 → 单路"是代数恒等式而不是拟合近似。
+
+折叠只用到三类线性运算，锚不参与折叠：
+
+- 卷积+BN：`W̄ = γ/σ·W`，`b̄ = β − γμ/σ`
+- 并联求和：`Σᵢ(Wᵢx + bᵢ) = (ΣᵢWᵢ)x + Σᵢbᵢ`
+- 1×1 的附加支（低秩 `γ_lr·UVᵀ`、法向 `γ_fan·e eᵀ`、对角 + boost）是同一矩阵的加性分解，直接相加；时序/融合块的 `[P, Q]` 与 `Q − P` 拼接折叠为左半 `−W_d`、右半 `+W_d`
+
+三个特有折叠规则：boost 恒等支对 3×3 DW 折叠为核中心元素 `W[:, :, k//2, k//2] += γ`，对 1×1 折叠为对角项；多尺度 DW 支按中心零填充嵌入最大核；两级 SPP 各折叠一次、两个锚原样保留。
+
+### 一、统一模板
+
+```mermaid
+flowchart TB
+    accTitle: LRepExpand Unified Template
+    accDescr: Training fans the input into several convolution branches and sums them; deployment folds every branch into a single kernel. Both paths feed the identical Lorentz anchor.
+
+    x_in([输入 x])
+
+    subgraph train_graph ["训练态 · 多分支并联"]
+        direction TB
+        main_br["主支 conv + BN"]
+        aux_br["辅支 conv + BN<br/>零初始化"]
+        boost_br["恒等支 boost·x"]
+        sum_v["求和 v"]
+        main_br --> sum_v
+        aux_br --> sum_v
+        boost_br --> sum_v
+    end
+
+    subgraph deploy_graph ["推理态 · 单路折叠"]
+        direction TB
+        fold_conv["单核 conv(W̄, b̄)"]
+    end
+
+    anchor["共享洛伦兹锚<br/>y = sinhc(a)·s·v"]
+    y_out([输出 y])
+
+    x_in --> main_br
+    x_in --> aux_br
+    x_in --> boost_br
+    x_in --> fold_conv
+    sum_v --> anchor
+    fold_conv --> anchor
+    anchor --> y_out
+
+    train_graph -.->|"折叠"| deploy_graph
+```
+
+### 二、洛伦兹锚：训练与部署共用同一个非线性
+
+```mermaid
+flowchart LR
+    accTitle: Lorentz Anchor Geometry
+    accDescr: The tangent vector maps onto the hyperboloid through the Lorentz exponential map. Only the spatial part is forwarded, the time part is fixed by the hyperboloid constraint, so the anchor never needs folding.
+
+    u_vec["切空间 T_o<br/>u = s·v"]
+    exp_map{{exp_o 指数映射<br/>a = ‖u‖ ≤ 4}}
+    point["双曲点<br/>y₀ = cosh a<br/>y_s = sinhc(a)·u"]
+    y_spatial["块输出<br/>y_s = sinhc(a)·s·v"]
+    y_time["时间维<br/>y₀² − ‖y_s‖² = 1"]
+
+    u_vec --> exp_map
+    exp_map --> point
+    point --> y_spatial
+    point --> y_time
+
+    classDef flow_cls fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
+    classDef map_cls fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#3b0764
+    classDef out_cls fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+
+    class u_vec flow_cls
+    class exp_map map_cls
+    class point,y_spatial,y_time out_cls
+```
+
+其中 `sinhc(a) = sinh(a)/a`（`a → 0` 时取 1）。`y_s` 与 `y₀` 都由 `a = ‖s·v‖` 唯一决定；只要两图的 `v` 相同，输出就相同 —— 这正是"折叠不改变函数"的来源。`s` 是每块一个可学标量（初值 0.1），训练与部署共用同一值，因此锚本身不需要、也不允许折叠。
+
+### 三、五类块的展开分支与折叠算子
+
+| 块 | 训练态（多分支） | 部署态（单算子） | 64 通道参数 训练 → 部署 |
+| --- | --- | --- | --- |
+| `LRepDW3` | `3×3 / 1×3 / 3×1 / 1×1` 四支 DW + BN，另加 `boost·x` | 单个 3×3 DW（1×1 核中心嵌入，boost 进中心元素） | 1,794 → 641（2.80×） |
+| `LRepPW1×1` | 主 1×1 + BN、法向 `γ_fan·e eᵀ`、低秩 `γ_lr·UVᵀ`、对角 + boost | 单个 1×1（各加性支相加） | 8,516 → 4,161（2.05×） |
+| `LRepTemporal1×1` | `[P, Q]` 拼接卷积 + `Q − P` 差分卷积 + 低秩 + `cosh ξ·Wb + sinh ξ` boost | 单个 1×1：左半 `−W_d`、右半 `+W_d`，再叠加其余支 | 3,137 – 41,025（随输入通道，3.06 – 3.73×） |
+| `LRepPairFuse1×1` | 融合形态：`P` = 左图特征，`Q` = 右图特征，其余同时序块 | 同左（`±W_d` 折叠） | 27,074 → 8,257（3.28×） |
+| `LRepSPPBlock` | 多尺度 DW（1/3/5/7 + 膨胀 3×3 rate=2，各带 BN）+ boost → 锚₁ → 点卷积七支（主/零/低秩×2/法向×2/对角/boost）→ 锚₂ → `+x` | 7×7 DW → 锚₁ → 1×1 PW → 锚₂ → `+x`（两级各折叠一次） | 23,878 → 7,362（3.24×） |
+
+`LRepLocalBlock = LRepDW3 → SiLU → LRepPW1×1 → SiLU`，展开后 10,310 → 4,802（2.15×）。
+
+训练态每支都带 BN —— 这是训练期"同一输入走不同尺度、不同归一化统计"的来源；部署态 BN 全部折进核与偏置、逐支消失，非线性只由块后的锚提供（锚在训练与部署中完全相同）。
+
+### 四、SPP 块：两级级联的展开与折叠
+
+```mermaid
+flowchart TB
+    accTitle: SPP Block Two Stage Expansion
+    accDescr: Training expands the block into a depthwise stage and a pointwise stage separated by two anchors; deployment folds each stage into one kernel and keeps both anchors.
+
+    subgraph spp_train ["训练态 · 两级展开"]
+        direction TB
+        t_dw["DW 支路：1×1 + 3×3 + 5×5 + 7×7<br/>+ 膨胀 3×3(rate=2)"]
+        t_anchor1["锚₁"]
+        t_pw["PW 支路：主 + 零初始化 + 低秩×2<br/>+ 法向 e eᵀ×2 + 对角 + boost"]
+        t_anchor2["锚₂"]
+        t_add["残差 +x"]
+        t_dw --> t_anchor1 --> t_pw --> t_anchor2 --> t_add
+    end
+
+    subgraph spp_deploy ["推理态 · 单路两级"]
+        direction TB
+        d_dw["7×7 DW 折叠核"]
+        d_anchor1["锚₁"]
+        d_pw["1×1 PW 折叠核"]
+        d_anchor2["锚₂"]
+        d_add["残差 +x"]
+        d_dw --> d_anchor1 --> d_pw --> d_anchor2 --> d_add
+    end
+
+    classDef train_cls fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
+    classDef deploy_cls fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef anchor_cls fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+
+    class t_dw,t_pw,t_add train_cls
+    class d_dw,d_pw,d_add deploy_cls
+    class t_anchor1,t_anchor2,d_anchor1,d_anchor2 anchor_cls
+```
+
+两级都满足"求和 → 同一锚"，所以折叠是逐级的；`1×1` 支与 `3×3` 支按中心嵌入 7×7 核，膨胀支按其有效核半径展开后叠加。
+
+### 五、在网络中的落点
+
+```mermaid
+flowchart TB
+    accTitle: Expanded Blocks in the Network
+    accDescr: Input frames pass a shared stem and four TAR stages whose local blocks are expanded; four scales feed the DCR decoder whose fusion and local blocks are expanded, then upsampling yields the change map.
+
+    img_in([输入图像对]) --> stem["共享 stem 卷积"]
+    stem --> stage1["尺度 1：TAR + HRA"]
+    stage1 --> stage2["尺度 2：TAR + HRA"]
+    stage2 --> stage3["尺度 3：TAR + HRA"]
+    stage3 --> stage4["尺度 4：TAR + HRA"]
+    stage4 --> dcr["DCR 解码<br/>PairFuse + LocalBlock"]
+    stage1 -.-> dcr
+    stage2 -.-> dcr
+    stage3 -.-> dcr
+    dcr --> head["上采样 + τ=0.5 阈值"]
+    head --> mask_out([变化图])
+
+    classDef expand_cls fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#3b0764
+    classDef plain_cls fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,color:#1f2937
+
+    class stage1,stage2,stage3,stage4,dcr expand_cls
+    class stem,head plain_cls
+```
+
+紫色节点里被展开的只有两类算子：8 个 `LRepDW3 + LRepPW1×1`（四个尺度的 TAR 局部块）与 3 个 `LRepPairFuse1×1`（DCR 融合）；主干卷积与 HRA 未展开。
+
+### 六、参数账本与等价性
+
+| 展开块 | 网络中个数 | 训练参数 | 部署参数 | 比 |
+| --- | ---: | ---: | ---: | ---: |
+| `LRepDW3`（64ch） | 8 | 14,352 | 5,128 | 2.80× |
+| `LRepPW1×1`（64ch） | 8 | 68,128 | 33,288 | 2.05× |
+| `LRepPairFuse1×1`（64ch） | 3 | 81,222 | 24,771 | 3.28× |
+| 合计（展开块） | 19 | 163,702 | 63,187 | 2.59× |
+| 整网 `LREPEXPAND` | — | 2,162,198 | 2,061,683 | 1.049× |
+
+诚实注记：块级比例 2.05 – 3.73× 落在要求的 [1, 5] 内，但整网只有 1.049×，因为展开只覆盖 19 个块、它们的部署形态占整网 3.1%（额外 +100,515 参数，+4.88%）。要让整网也接近 2×，需把主干 DW/PW 一并展开，这属于下一步可选动作，不在本轮消融里。
+
+| 等价性检查 | 结果 |
+| --- | --- |
+| 逐模块 fp32 折叠差（`Code/test_lrepopt.py`） | DW3 1.19e-7、PW 1.79e-7、Temporal 1.79e-7、PairFuse 2.09e-7、SPP 2.38e-7、LocalBlock 1.12e-8 |
+| 二值预测翻转 | 全部为 0 |
+| no-op 守卫（展开前后输出必须有差异） | 全部非零，判别力未退化 |
+| 被替换层梯度 | 无 dead gradient |
+| 训练后整网实测 | 同批 REPARAM 臂（Grad Mult 折叠）4.77e-7 ≪ 2e-4；LRepExpand 臂训练结束后逐 run 写 `deploy_check.json` |
+
+> `validate.py` 在**初始态**打印的整网 fold 差为 0.0，是输出头初始饱和造成的假象（把 5 个 DW 核置零后输出只变 5.96e-8 可佐证）；真实量级以逐模块 fp32 误差与训练后的 `deploy_check.json` 为准。
 
 ## 训练记录
 
