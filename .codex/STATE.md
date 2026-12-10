@@ -6,6 +6,7 @@
 - 套件 `train_scripts/CASA-LRepExpand/Run2/`（config/PROTOCOL/bootstrap/environment/run_one/prepare/validate/pipeline/compare/collect_results）：3 臂（REPARAM/LREPEXPAND/LREPEXPAND_HRA）× seeds 2334/2335 × SYSU/LEVIR = 12 jobs；预注册门 ACCURACY_GATE ±0.39 pp（LREPEXPAND vs REPARAM）、HRA_GATE ±0.39（HRA vs LREPEXPAND）、EFFICIENCY_GATE（训练多 50,915 参数、部署 +19 锚标量）。
 - 本地 CPU 预检全绿（参数精确、REPARAM 折叠 4.17e-7 vs LRepExpand 0、部署层序列 154 层同构、梯度进 dw/pw/context.residual_proj）；服务器预检全绿（单测 ALL LREPOPT TESTS PASSED、smoke 6 臂参数精确、fold REPARAM ≤5.96e-7、LRepExpand 0、二值 0、readiness passed）。
 - 队列 15:57 起跑（GPU0 两槽，预留 12,000 MiB/任务；pipeline PID 以 `pipeline_status.json` 为准）。GPU0 有外部 bqwang 评分任务 ~2.1 GiB、GPU1 有 sywang 训练 ~16.7 GiB，不抢卡。预估 makespan 17.4h（SYSU ~2.8h/job、LEVIR ~3.0h/job）。
+- 2026-12-10 20:20 状态核查：`pipeline_status.json` 把 REPARAM-2334/2335 · SYSU 记为 failed（exit 0），但两者产物实际完整有效（`REPARAM-2334/SYSU-CD-256/` 有 result.json test F1 0.8361、deploy_check max_diff 4.77e-7 binary 0、per_image_cm.npz、唯一 TEST 块、`[BEST-EPOCH] 56`、19:28:06 结束；远端复跑 `complete()` 正则返回 True）→ 判定误判，产物可用；`collect_results.py` 走 `download_training_results.py` 扫目录，不受 failed 列表影响。后续若重启 pipeline 需先确认已完成 run 不重跑。
 - 待办：跑完 `collect_results.py` → `compare.py` 出三臂对照与效率门；写 Run2 报告（消融表 + 机制解释）并更新 README；提交推送。
 
 ## 2026-12-10 11:31 · CASA-LRepOpt / Run1 完成：8/8 全过，LRepOpt 等精度 + 效率优势成立
