@@ -14,6 +14,7 @@ from config import ROOT
 
 def load(job, name):
     for candidate in (ROOT / '/'.join(job) / name, ROOT / 'comparisons' / '/'.join(job) / name):
+        candidate = Path(str(candidate))
         if candidate.is_file():
             return json.loads(candidate.read_text())
     return None
@@ -24,7 +25,7 @@ def arm_stats(result):
     stats = result.get('stats', {})
     metrics = result.get('metrics', {})
     return dict(
-        f1=metrics.get('f1', float('nan')),
+        f1=metrics.get('F1', metrics.get('f1', float('nan'))),
         iou=metrics.get('iou', float('nan')),
         recall=metrics.get('recall', float('nan')),
         precision=metrics.get('precision', float('nan')),
