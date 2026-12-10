@@ -1,0 +1,38 @@
+S6 retrieval: 5 generation seeds x 3 noises x 2 change strengths; test scenes=60
+tau fitted on val only; test never used for selection. Mean over seeds (macro over scenes).
+
+arm      noise  delta   auc_global auc_scene  top1_acc  weak_rec  pseudo_fa entropy 
+H-id     0.20   strong  0.8632     0.8615     0.2633    0.3183    0.0517    4.4184  
+H-id     0.20   weak    0.8736     0.8725     0.2533    0.2500    0.1100    4.6136  
+H-id     0.35   strong  0.7938     0.7931     0.1575    0.1767    0.0483    4.1370  
+H-id     0.35   weak    0.8034     0.8038     0.1575    0.1700    0.0683    4.2681  
+H-id     0.70   strong  0.6699     0.6696     0.0675    0.0750    0.0233    5.1032  
+H-id     0.70   weak    0.6531     0.6529     0.0583    0.0633    0.0217    5.1816  
+H-iso    0.20   strong  0.8632     0.8615     0.2633    0.3183    0.0517    4.4184  
+H-iso    0.20   weak    0.8736     0.8725     0.2533    0.2500    0.1100    4.6136  
+H-iso    0.35   strong  0.7938     0.7931     0.1575    0.1767    0.0483    4.1370  
+H-iso    0.35   weak    0.8034     0.8038     0.1575    0.1700    0.0683    4.2681  
+H-iso    0.70   strong  0.6699     0.6696     0.0675    0.0750    0.0233    5.1032  
+H-iso    0.70   weak    0.6531     0.6529     0.0583    0.0633    0.0217    5.1816  
+H-ilsr   0.20   strong  0.7920     0.7916     0.2442    0.2733    0.0883    5.9946  
+H-ilsr   0.20   weak    0.7932     0.7923     0.2225    0.2233    0.1050    6.0166  
+H-ilsr   0.35   strong  0.7248     0.7247     0.1458    0.1567    0.0600    5.9863  
+H-ilsr   0.35   weak    0.7342     0.7331     0.1458    0.1433    0.0733    6.0104  
+H-ilsr   0.70   strong  0.6197     0.6198     0.0600    0.0633    0.0233    5.9088  
+H-ilsr   0.70   weak    0.6128     0.6128     0.0483    0.0517    0.0267    5.9032  
+E-lin    0.20   strong  0.8578     0.8562     0.2750    0.3383    0.0467    3.6550  
+E-lin    0.20   weak    0.8690     0.8678     0.2733    0.2767    0.1250    3.9265  
+E-lin    0.35   strong  0.7895     0.7890     0.1700    0.2017    0.0517    3.6139  
+E-lin    0.35   weak    0.7997     0.7998     0.1650    0.1683    0.0817    4.1069  
+E-lin    0.70   strong  0.6682     0.6678     0.0683    0.0700    0.0267    4.9523  
+E-lin    0.70   weak    0.6507     0.6505     0.0675    0.0833    0.0250    5.0629  
+
+Paired deltas (mean over seeds, test, noise=0.20):
+  delta=strong  H-id=0.8615/0.3183  H-iso=0.8615/0.3183  H-ilsr=0.7916/0.2733  E-lin=0.8562/0.3383  
+  delta=weak    H-id=0.8725/0.2500  H-iso=0.8725/0.2500  H-ilsr=0.7923/0.2233  E-lin=0.8678/0.2767  
+
+bootstrap 95% CI by scene (weak change, noise 0.20, test):
+  H-id     weak_recall mean=0.1667 CI=[0.1000, 0.2333]
+  H-iso    weak_recall mean=0.1667 CI=[0.1000, 0.2333]
+  H-ilsr   weak_recall mean=0.1667 CI=[0.1000, 0.2500]
+  E-lin    weak_recall mean=0.2250 CI=[0.1500, 0.3083]

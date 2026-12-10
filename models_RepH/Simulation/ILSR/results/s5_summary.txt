@@ -1,0 +1,35 @@
+S5 task A (fit a target matrix), coordinate MSE, mean +- std over 5 seeds
+lr selected on the val split of seed 2334 only; test never used for selection.
+steps_*: first sampled step where the TRAIN loss <= threshold (1200 = never).
+
+group                  dim    test mean    test std     val mean   params   steps1e-2
+E-Plain                d=4  4.2396e-01   0.0000e+00   4.4315e-01 16       Inf
+E-Plain                d=8  1.8120e+00   0.0000e+00   1.8726e+00 64       Inf
+E-Rep                  d=4  4.9575e-01   6.2063e-17   5.0553e-01 16       Inf
+E-Rep                  d=8  2.1597e+00   0.0000e+00   2.2192e+00 16       Inf
+H-Direct-dict          d=4  6.8420e-04   0.0000e+00   6.3578e-04 16       300
+H-Direct-dict          d=8  7.7692e-04   0.0000e+00   7.3912e-04 16       340
+H-Plain-cone           d=4  7.2078e-07   0.0000e+00   8.7830e-07 25       260
+H-Plain-cone           d=8  4.1843e-02   0.0000e+00   4.8379e-02 81       Inf
+H-Rep                  d=4  3.4597e-02   3.2852e-02   3.2602e-02 14       Inf
+H-Rep                  d=8  7.6590e-03   4.6851e-03   7.7689e-03 40       1060
+H-Rep-B                d=4  1.1616e-01   0.0000e+00   1.1349e-01 8        Inf
+H-Rep-B                d=8  6.5799e-01   0.0000e+00   6.9177e-01 8        Inf
+H-Rep-Dup              d=4  3.1991e-01   0.0000e+00   3.3504e-01 4        Inf
+H-Rep-Dup              d=8  1.3326e+00   0.0000e+00   1.3730e+00 4        Inf
+H-Rep-Folded           d=4  3.4597e-02   3.2852e-02   3.2602e-02 14       Inf
+H-Rep-Folded           d=8  7.6590e-03   4.6851e-03   7.7689e-03 40       1060
+H-Rep-Init             d=4  1.6686e-01   3.6219e-01   1.6696e-01 25       960
+H-Rep-Init             d=8  1.0471e+00   1.1484e+00   Inf        81       Inf
+H-Rep-R                d=4  7.5443e-01   0.0000e+00   7.7883e-01 8        Inf
+H-Rep-R                d=8  2.5907e+00   0.0000e+00   2.6398e+00 8        Inf
+H-Rep-dict             d=4  6.4892e-04   0.0000e+00   6.0059e-04 20       360
+H-Rep-dict             d=8  7.4288e-04   0.0000e+00   7.0052e-04 20       320
+H-Rep-dict-Folded      d=4  6.4892e-04   0.0000e+00   6.0059e-04 20       360
+H-Rep-dict-Folded      d=8  7.4288e-04   0.0000e+00   7.0052e-04 20       320
+H-Single-Isometry      d=4  1.9245e+00   2.4825e-16   1.8317e+00 10       Inf
+H-Single-Isometry      d=8  2.8876e+00   0.0000e+00   2.8130e+00 36       Inf
+
+Paired differences (same init, same data):
+  H-Rep-dict vs H-Direct-dict : see test mean above
+  H-Rep vs H-Plain-cone       : see test mean above

@@ -1,0 +1,278 @@
+{
+ "suite": "ILSR MATLAB simulations (S1-S8)",
+ "source_doc": "models_RepH/docs/temporary/ILSR/ILSR_研究设计与MATLAB仿真方案.md",
+ "conclusion_doc": "models_RepH/docs/temporary/ILSR/ILSR_仿真结论.md",
+ "generated": "2026-12-10 23:03:03",
+ "environment": {
+  "matlab": "R2022a",
+  "os": "Windows",
+  "toolboxes": "none",
+  "device": "CPU",
+  "note": "wall-clock numbers are CPU MATLAB only and must not be extrapolated to GPU"
+ },
+ "seeds": {
+  "S1": "2334-2338",
+  "S2": "2334 per (d,rho)",
+  "S3": "7001-7007",
+  "S4": "4100+",
+  "S4b": "7331",
+  "S5": "selection 2334, fits 5300-5303",
+  "S6": "8001-8005",
+  "S7": "7700+",
+  "S8": "8800+"
+ },
+ "stages": [
+  {
+   "id": "S1",
+   "script": "experiments/s1_geometry_fold.m",
+   "outputs": [
+    "fold_errors.csv",
+    "worst_case_s1.mat",
+    "s1_summary.txt"
+   ],
+   "elapsed_s": 13.2,
+   "claim": "各分支/聚合/部署矩阵合法性；两条路径折叠差 ≤1.5e-14 (FP64)"
+  },
+  {
+   "id": "S2",
+   "script": "experiments/s2_stability.m",
+   "outputs": [
+    "stability.csv",
+    "s2_stability.png",
+    "s2_summary.txt"
+   ],
+   "elapsed_s": 5.1,
+   "claim": "FP32 安全半径 2；误差由 cond=t^2/q 主导；标度律 R^2=0.977"
+  },
+  {
+   "id": "S3",
+   "script": "experiments/s3_negative_controls.m",
+   "outputs": [
+    "negative_controls.csv",
+    "s3_summary.txt"
+   ],
+   "elapsed_s": null,
+   "claim": "N1–N7 方向与理论一致；输入依赖权重不存在固定折叠矩阵"
+  },
+  {
+   "id": "S4",
+   "script": "experiments/s4_selectivity.m",
+   "outputs": [
+    "selectivity.csv",
+    "temperature_fit.csv",
+    "s4_selectivity.png",
+    "s4_poincare.png",
+    "s4_summary.txt"
+   ],
+   "elapsed_s": null,
+   "claim": "等距比值恒 1；composite 收缩 0.94→0.19；单温度 KL 0.0036 但跨半径带 0.96"
+  },
+  {
+   "id": "S4b",
+   "script": "experiments/s4b_theorem4.m",
+   "outputs": [
+    "theorem4_nonExpansion.csv",
+    "s4b_summary.txt"
+   ],
+   "elapsed_s": null,
+   "claim": "定理 4 数值检验：450 万点对，0 违反，最大 ratio 0.9999994"
+  },
+  {
+   "id": "S5",
+   "script": "experiments/s5_train.m",
+   "outputs": [
+    "s5_runs.csv",
+    "s5_curves.png",
+    "s5_summary.txt"
+   ],
+   "elapsed_s": null,
+   "claim": "同函数族内展开=折叠（逐位相同）；ILSR-4 参数化 vs 直接矩阵随维度互有胜负"
+  },
+  {
+   "id": "S6",
+   "script": "experiments/s6_retrieval.m",
+   "outputs": [
+    "s6_retrieval.csv",
+    "s6_auc.png",
+    "s6_summary.txt"
+   ],
+   "elapsed_s": null,
+   "claim": "等距不变性精确；收缩降低区分度；本协议下双曲等距≈欧氏正交"
+  },
+  {
+   "id": "S7",
+   "script": "experiments/s7_conv_fold.m",
+   "outputs": [
+    "s7_fold.csv",
+    "s7_fold_diag.csv",
+    "s7_conv.png",
+    "s7_summary.txt"
+   ],
+   "elapsed_s": 13.4,
+   "claim": "邻域卷积严格折叠 2.2e-16；共享偏移的多分支 3–6× 加速；分支内归一化不可折叠"
+  },
+  {
+   "id": "S8",
+   "script": "experiments/s8_cost.m",
+   "outputs": [
+    "s8_cost.csv",
+    "s8_build.csv",
+    "s8_summary.txt"
+   ],
+   "elapsed_s": 21.2,
+   "claim": "k≥2 时折叠 1.1–4.1× 加速；k=1 无收益；HRA 32 维额外 6.17M MAC（QK^T 的 15.8%）"
+  }
+ ],
+ "files": [
+  {
+   "name": "_calib.txt",
+   "bytes": 110,
+   "sha256": "817bed683f9871b5966ba84589095b8363df46a1f1ecfb5b92386776ff1e0fe7"
+  },
+  {
+   "name": "_smoke.txt",
+   "bytes": 82,
+   "sha256": "69908670f5685853e9729b649a790a2364071c2c1f622995ac06637089dd3daa"
+  },
+  {
+   "name": "fold_errors.csv",
+   "bytes": 23239,
+   "sha256": "fc9caaa5bec0e29bab9b92e2e6b8483b882d9d139b8dc93ec972774c524263b9"
+  },
+  {
+   "name": "negative_controls.csv",
+   "bytes": 3623,
+   "sha256": "575df35cfb372f5775248dd7ff99a9b56e3936e08890ef4d51591de3d652603e"
+  },
+  {
+   "name": "s1_summary.txt",
+   "bytes": 2691,
+   "sha256": "ad7af7b61b13a713c574f05e1bddb9aba7458e2885130d7014e9a6e1f1467db0"
+  },
+  {
+   "name": "s2_stability.png",
+   "bytes": 97775,
+   "sha256": "e46d771cab089a84a340875ff598a30669779c6f4002c683c176d997ed2a2afa"
+  },
+  {
+   "name": "s2_summary.txt",
+   "bytes": 11781,
+   "sha256": "369f062acd3712ca8ee9fa4c5e98314a15d96acb92b27c39769ee5e6f6678e02"
+  },
+  {
+   "name": "s3_summary.txt",
+   "bytes": 6430,
+   "sha256": "52e7a0d4907ea2acc5375883f0395db9e47e222c31c925a3f9094620879a2431"
+  },
+  {
+   "name": "s4_poincare.png",
+   "bytes": 74015,
+   "sha256": "42b505305a19db31e9b7a82a17e7e16984f765854384dcfe50f4a3e3e19cf22e"
+  },
+  {
+   "name": "s4_selectivity.png",
+   "bytes": 88675,
+   "sha256": "658bc6e25a02fbf140761b94a08607c03f9c807c5bd47f234cad881911f4c986"
+  },
+  {
+   "name": "s4_summary.txt",
+   "bytes": 2282,
+   "sha256": "6558431a60cae197b7dbd7c30cddbc31a14d7c803fdf3508cac3752f07fb496e"
+  },
+  {
+   "name": "s4b_summary.txt",
+   "bytes": 871,
+   "sha256": "54f1bdd722eb720153674ed676d84503f3cc57ab0dd92d8a7caa33e178378a19"
+  },
+  {
+   "name": "s5_curves.png",
+   "bytes": 38970,
+   "sha256": "c1612a9841d17b2799dc18c9821836a9f1532aa0e2ed41fb3b21084c236930df"
+  },
+  {
+   "name": "s5_runs.csv",
+   "bytes": 14402,
+   "sha256": "7d8bc4b505b7517b232b3dbc1acab99acec21568a770916ef5ffef8488c0ab88"
+  },
+  {
+   "name": "s5_summary.txt",
+   "bytes": 2496,
+   "sha256": "72c749553e6279c7c4b105d7f1a8a930831714b058b3f8ff5ed237974f9e48ca"
+  },
+  {
+   "name": "s6_auc.png",
+   "bytes": 50561,
+   "sha256": "3eed43f0c61e2ee23e9a8d68ce6907a1ddbf6b2ea486868c4d17ff5bfb00499e"
+  },
+  {
+   "name": "s6_retrieval.csv",
+   "bytes": 23262,
+   "sha256": "411d2c8a434e0da94e5f680076fa30b5db64a58fe24ffd25bde5f36f525e35aa"
+  },
+  {
+   "name": "s6_summary.txt",
+   "bytes": 2833,
+   "sha256": "90c7b686ad9929511454fa4731057ac4869c2fce4a6891ae4418f4f5c6507003"
+  },
+  {
+   "name": "s7_conv.png",
+   "bytes": 15647,
+   "sha256": "1fd41453985f1091807dbc90ef0428e774a7a77e39a55e5b414e8cb6cb47d5f5"
+  },
+  {
+   "name": "s7_fold.csv",
+   "bytes": 4193,
+   "sha256": "f929880e519c980360ec3f11d46c71c2fceeb2a433309a82313ea5b165a14d8a"
+  },
+  {
+   "name": "s7_fold_diag.csv",
+   "bytes": 3329,
+   "sha256": "6a35af7636f9e07599adfe4f173ab39fe297722acfa40877fb0ba518689e1654"
+  },
+  {
+   "name": "s7_summary.txt",
+   "bytes": 7331,
+   "sha256": "82727bf397207a66646d1527157f96dd0583a306be184a4b8d5ef15d5c347ab4"
+  },
+  {
+   "name": "s8_build.csv",
+   "bytes": 915,
+   "sha256": "78380ba7a4efc9afbe30fc4fe84f3c095a0b0c6fcee7598991dd0aec031dc6c7"
+  },
+  {
+   "name": "s8_cost.csv",
+   "bytes": 2579,
+   "sha256": "a7c0a93def98083c67ca1dd9b6c19488c256b544176bc5044d9712236ec173a1"
+  },
+  {
+   "name": "s8_summary.txt",
+   "bytes": 6507,
+   "sha256": "a0962d76b5421d9b1f52e2026e2936d91f81d5998d34c0ac10fd19fc9e962efc"
+  },
+  {
+   "name": "selectivity.csv",
+   "bytes": 33906,
+   "sha256": "26b1d59694b435ba5968cce88affce21075d7936caa0afc6f38865c338116839"
+  },
+  {
+   "name": "stability.csv",
+   "bytes": 163981,
+   "sha256": "d7f8b0e626094006a982875ac086cb51d1758a0b95475acbaa93f6fb436c9691"
+  },
+  {
+   "name": "temperature_fit.csv",
+   "bytes": 535,
+   "sha256": "ca65562e59d1927b3177f2d62a15ec0db064e37167562da12675326257bc9e0b"
+  },
+  {
+   "name": "theorem4_nonExpansion.csv",
+   "bytes": 36431,
+   "sha256": "492fe4c6d089617d09029a9575c0e5042ec11e672ab6872704b080a07002cad3"
+  },
+  {
+   "name": "worst_case_s1.mat",
+   "bytes": 18396,
+   "sha256": "31c329e3adf877075e2d45a9ec2dc3f3c30b3a339833f7b3f71244aae316e2cb"
+  }
+ ]
+}

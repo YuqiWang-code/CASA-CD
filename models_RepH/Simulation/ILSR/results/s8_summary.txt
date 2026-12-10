@@ -1,0 +1,133 @@
+S8 parameter/MAC cost and measured wall clock (MATLAB CPU, R2022a)
+generated: 2026-12-10 22:59:24
+device: CPU only; these numbers must NOT be used to infer RTX5090 latency
+paths : expand Y=N_L(sum_b w_b L_b X); fold Y=N_L(K X), K=sum_b w_b L_b (offline)
+timing: minimum of 3 timeit medians per cell (shared host; timeit itself is a median)
+MAC   : expand = k*N*m^2, fold = N*m^2, m=d+1; normalization O(N*m) excluded
+equivalence self-check max|Y_expand-Y_fold|: double 3.997e-15, single 2.265e-06
+n=4096 columns per case; randn matrices are legal Lorentz boost*rotation products
+
+d    N     dtype   k    expand_ms     fold_ms   speedup mac_ratio
+8    1024  double  1       0.1395      0.1118     1.248        1
+8    1024  double  2       0.2324      0.1186     1.959        2
+8    1024  double  4       0.2320      0.1154     2.011        4
+8    1024  double  8       0.3538      0.1441     2.455        8
+8    4096  double  1       0.4136      0.3564     1.160        1
+8    4096  double  2       0.5512      0.2919     1.888        2
+8    4096  double  4       0.6202      0.3302     1.878        4
+8    4096  double  8       0.7623      0.2991     2.548        8
+32   1024  double  1       0.3203      0.2783     1.151        1
+32   1024  double  2       0.3531      0.2429     1.454        2
+32   1024  double  4       0.3380      0.2029     1.666        4
+32   1024  double  8       0.6080      0.1859     3.271        8
+32   4096  double  1       3.9668      3.5215     1.126        1
+32   4096  double  2       5.1991      3.9556     1.314        2
+32   4096  double  4       7.4649      3.6915     2.022        4
+32   4096  double  8      14.0028      3.8662     3.622        8
+64   1024  double  1       0.5631      0.5596     1.006        1
+64   1024  double  2       0.8689      0.8008     1.085        2
+64   1024  double  4       1.0576      0.3857     2.742        4
+64   1024  double  8       1.8815      0.8417     2.235        8
+64   4096  double  1       8.6883      9.1935     0.945        1
+64   4096  double  2      12.3854      7.2226     1.715        2
+64   4096  double  4      17.1384      7.8460     2.184        4
+64   4096  double  8      30.1100      7.3808     4.079        8
+8    1024  single  1       0.1279      0.0769     1.664        1
+8    1024  single  2       0.1384      0.1096     1.262        2
+8    1024  single  4       0.1529      0.0964     1.587        4
+8    1024  single  8       0.2286      0.0959     2.384        8
+8    4096  single  1       0.4091      0.3065     1.335        1
+8    4096  single  2       0.3775      0.2710     1.393        2
+8    4096  single  4       0.3845      0.2708     1.420        4
+8    4096  single  8       0.7134      0.3507     2.034        8
+32   1024  single  1       0.2247      0.2242     1.002        1
+32   1024  single  2       0.2884      0.2355     1.225        2
+32   1024  single  4       0.6570      0.2347     2.800        4
+32   1024  single  8       0.6385      0.2137     2.988        8
+32   4096  single  1       0.6696      0.6394     1.047        1
+32   4096  single  2       0.7030      0.6123     1.148        2
+32   4096  single  4       0.9577      0.5455     1.756        4
+32   4096  single  8       2.4328      0.8714     2.792        8
+64   1024  single  1       0.3096      0.3239     0.956        1
+64   1024  single  2       0.5419      0.2824     1.919        2
+64   1024  single  4       0.6390      0.3031     2.108        4
+64   1024  single  8       0.9109      0.2878     3.165        8
+64   4096  single  1       4.0407      3.8422     1.052        1
+64   4096  single  2       7.1039      4.5014     1.578        2
+64   4096  single  4       8.4240      3.5327     2.385        4
+64   4096  single  8      16.0541      4.1333     3.884        8
+
+offline fold-matrix construction time (timeit median, ms):
+d    dtype   k    build_ms
+8    double  1      0.0015
+8    double  2      0.0029
+8    double  4      0.0021
+8    double  8      0.0052
+8    double  1      0.0018
+8    double  2      0.0027
+8    double  4      0.0033
+8    double  8      0.0027
+32   double  1      0.0030
+32   double  2      0.0032
+32   double  4      0.0031
+32   double  8      0.0052
+32   double  1      0.0031
+32   double  2      0.0023
+32   double  4      0.0030
+32   double  8      0.0050
+64   double  1      0.0069
+64   double  2      0.0092
+64   double  4      0.0089
+64   double  8      0.0185
+64   double  1      0.0047
+64   double  2      0.0094
+64   double  4      0.0087
+64   double  8      0.0141
+8    single  1      0.0015
+8    single  2      0.0017
+8    single  4      0.0020
+8    single  8      0.0027
+8    single  1      0.0015
+8    single  2      0.0016
+8    single  4      0.0022
+8    single  8      0.0043
+32   single  1      0.0025
+32   single  2      0.0021
+32   single  4      0.0047
+32   single  8      0.0069
+32   single  1      0.0017
+32   single  2      0.0020
+32   single  4      0.0026
+32   single  8      0.0037
+64   single  1      0.0032
+64   single  2      0.0038
+64   single  4      0.0055
+64   single  8      0.0085
+64   single  1      0.0030
+64   single  2      0.0037
+64   single  4      0.0053
+64   single  8      0.0089
+
+HRA 32-dim budget example (Section 10):
+  tokens: Q=5440 + K=224 = 5664 points
+  folded deployment matrix: 33x33 = 1089 coefficients
+  extra folded MAC: 5664 * 1089 = 6168096 (6.168 M)
+  unfolded (k=4) MAC: 24672384 (24.672 M)
+  DW3 at d=32: 9*32 = 288 coefficients/point; same points = 1631232 MAC (1.631 M)
+  folded ILSR / DW3 = 3.78x parameters and 3.78x MAC; unfolded k=4 / DW3 = 15.12x
+  shared 64->32 projection: 11599872 MAC (11.600 M); ILSR folded adds 53.2% of it
+  one QK^T score matmul: 38993920 MAC (38.994 M); ILSR folded adds 15.8% of it
+  Lorentz normalization: O(N*m) ~ 186912 scalar ops per elementary op, not in MAC above
+  -> one folded matrix is NOT zero extra cost: +6.168M MAC on top of projection/attention.
+
+d=64 folded 3x3 environment-kernel reference (from S7 analysis):
+  9*65^2 = 38025 coefficients vs DW3 576; per-map MAC 2433600 vs 36864 (66.0x).
+
+outputs: results/s8_cost.csv (48 data rows), results/s8_build.csv (48 data rows)
+run from: F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR
+command : timeout 900 matlab -batch "addpath(genpath(pwd)); s8_cost"
+elapsed in MATLAB: 21.2 s
+
+actual run command (MSYS bash, from ILSR):
+  cd "F:/Code_Repositories_2/CursorCode/CASA-CD/models_RepH/Simulation/ILSR" && timeout 900 "D:/matlab/R2022a/bin/matlab.exe" -batch "addpath(genpath(pwd)); s8_cost"
+exit code: 0

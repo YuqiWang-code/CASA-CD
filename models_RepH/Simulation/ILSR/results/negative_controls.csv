@@ -1,0 +1,48 @@
+control,case,metric,value,expectation
+N1,d=2 R,max|d(Yi,Yj)-d(Xi,Xj)|,3.553e-15,expect ~0 (isometry preserves distances)
+N1,d=2 R,max|attn(Y)-attn(X)|,5.551e-17,expect ~0 (attention unchanged)
+N1,d=2 B,max|d(Yi,Yj)-d(Xi,Xj)|,1.643e-14,expect ~0 (isometry preserves distances)
+N1,d=2 B,max|attn(Y)-attn(X)|,2.498e-16,expect ~0 (attention unchanged)
+N1,d=8 R,max|d(Yi,Yj)-d(Xi,Xj)|,4.441e-15,expect ~0 (isometry preserves distances)
+N1,d=8 R,max|attn(Y)-attn(X)|,1.943e-16,expect ~0 (attention unchanged)
+N1,d=8 B,max|d(Yi,Yj)-d(Xi,Xj)|,1.380e-12,expect ~0 (isometry preserves distances)
+N1,d=8 B,max|attn(Y)-attn(X)|,2.787e-14,expect ~0 (attention unchanged)
+N1,d=32 R,max|d(Yi,Yj)-d(Xi,Xj)|,7.105e-15,expect ~0 (isometry preserves distances)
+N1,d=32 R,max|attn(Y)-attn(X)|,1.943e-16,expect ~0 (attention unchanged)
+N1,d=32 B,max|d(Yi,Yj)-d(Xi,Xj)|,4.353e-10,expect ~0 (isometry preserves distances)
+N1,d=32 B,max|attn(Y)-attn(X)|,2.069e-11,expect ~0 (attention unchanged)
+N2,d=2,max|q(S)-1|,2.362e+01,expect O(1): raw sum is off-manifold
+N2,d=2,mean|q(S)-1|,4.067e+00,expect O(1)
+N2,d=8,max|q(S)-1|,1.295e+01,expect O(1): raw sum is off-manifold
+N2,d=8,mean|q(S)-1|,3.128e+00,expect O(1)
+N2,d=32,max|q(S)-1|,1.588e+01,expect O(1): raw sum is off-manifold
+N2,d=32,mean|q(S)-1|,3.230e+00,expect O(1)
+N3,d=1 analytic,t(X1-X2),-2.762196e+00,expect < 0: leaves upper sheet
+N3,d=1 analytic,q(X1-X2),-5.524391e+00,expect < 0: outside the cone
+N3,d=1 positive control,q(0.5X1+0.5X2),2.381098e+00,expect >= 1: inside the cone
+N3,d=2 w=(1.25,-0.25),fraction outside cone,1.000,expect > 0: negative weights break the cone
+N3,d=8 w=(1.25,-0.25),fraction outside cone,1.000,expect > 0: negative weights break the cone
+N3,d=32 w=(1.25,-0.25),fraction outside cone,1.000,expect > 0: negative weights break the cone
+N4,m=2 constant weights,analytic fold M=sum w_i L_i,7.994e-15,expect ~1e-15: exact fixed M exists
+N4,m=2 constant weights,best fitted M,1.743e-13,expect ~0: a fixed M exists
+N4,m=2 input-dependent weights,best fitted M,1.571e+00,expect >> 0: no fixed M reproduces the map
+N4,m=2 input-dependent weights,rejected held-out points,1/2,expect > 0: compromise map leaves the cone
+N4,m=2 ratio,residual_dyn/residual_const,9.015e+12,expect >> 1
+N5,d=2,max diff on common finite columns,1.771e+00,expect O(1): dropping masses changes the result
+N5,d=2,columns pushed off-cone by mass drop,16/64,expect > 0: can even leave the manifold
+N5,d=2,max diff, masses kept,1.332e-15,expect ~1e-15: keeping masses is exact
+N5,d=2,columns pushed off-cone, masses kept,0/64,expect 0
+N5,d=8,max diff on common finite columns,4.281e-01,expect O(1): dropping masses changes the result
+N5,d=8,columns pushed off-cone by mass drop,62/64,expect > 0: can even leave the manifold
+N5,d=8,max diff, masses kept,6.661e-16,expect ~1e-15: keeping masses is exact
+N5,d=8,columns pushed off-cone, masses kept,0/64,expect 0
+N6,d=1 linear branches,held-out residual,4.999e-16,expect small: a fixed M exists
+N6,d=1 nonlinear branches,held-out residual,4.356e-02,expect >> linear: not foldable
+N6,d=1 ratio,residual_nl/residual_lin,8.715e+13,expect >> 1
+N6,d=2 linear branches,held-out residual,4.947e-13,expect small: a fixed M exists
+N6,d=2 nonlinear branches,held-out residual,9.309e-03,expect >> linear: not foldable
+N6,d=2 ratio,residual_nl/residual_lin,1.882e+10,expect >> 1
+N7,n1=(1,2),q(n1),3.000,expect > 0: spacelike normal
+N7,n2=(1,-2),q(n2),3.000,expect > 0: spacelike normal
+N7,n1+n2=(2,0),q(n1+n2),-4.000,expect < 0: timelike, no longer a hyperplane normal
+N7,matrix fusion control,q((I+B)x),4.255,expect > 0: positive matrix sums stay in the cone

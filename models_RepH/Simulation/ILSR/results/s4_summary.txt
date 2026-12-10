@@ -1,0 +1,29 @@
+S4 selectivity and single-temperature compensation
+Contraction ratio s = d(Lx,Ly)/d(x,y) at equal radius rho, angular gap theta=pi/3.
+
+I              min ratio 1.000e+00 at rho=0.05 | max ratio 1.000e+00 at rho=0.05
+boost(b=0.5)   min ratio 1.000e+00 at rho=0.05 | max ratio 1.000e+00 at rho=0.05
+boost(b=1.0)   min ratio 1.000e+00 at rho=0.05 | max ratio 1.000e+00 at rho=0.05
+boost(b=2.0)   min ratio 1.000e+00 at rho=0.05 | max ratio 1.000e+00 at rho=0.05
+composite3     min ratio 1.864e-01 at rho=6.00 | max ratio 9.364e-01 at rho=0.05
+anisotropy I              rho=1.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy I              rho=2.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy I              rho=3.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=0.5)   rho=1.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=0.5)   rho=2.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=0.5)   rho=3.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=1.0)   rho=1.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=1.0)   rho=2.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=1.0)   rho=3.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=2.0)   rho=1.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=2.0)   rho=2.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy boost(b=2.0)   rho=3.0 ratio(phi=0)/ratio(phi=pi/2)=1.000
+anisotropy composite3     rho=1.0 ratio(phi=0)/ratio(phi=pi/2)=0.981
+anisotropy composite3     rho=2.0 ratio(phi=0)/ratio(phi=pi/2)=0.939
+anisotropy composite3     rho=3.0 ratio(phi=0)/ratio(phi=pi/2)=0.918
+temperature d=2: global fit T*=1.427 KL=0.0036; near T*=1.289 (self KL=0.0001), far T*=3.215 (self KL=0.0653); cross KL far<-near=0.9603, near<-far=0.0093
+temperature d=8: global fit T*=3.215 KL=0.0055; near T*=1.935 (self KL=0.0015), far T*=7.244 (self KL=0.0253); cross KL far<-near=0.5122, near<-far=0.0047
+poincare check: max |d(mapped grid point, mapped origin) - rho| = 1.821e-14
+positive control rank1 rho=2: hyperbolic ratio=0.000e+00, ambient Euclidean ratio=0.000e+00 (both collapse; no bug)
+isometry control rho=2, angles 0 vs pi/3: hyperbolic ratio=1.000000000000000, ambient Euclidean ratio=1.4626
+isometry control: Euclidean distortion over 200 random pairs: mean|e-1|=0.8705, max|e-1|=2.3137

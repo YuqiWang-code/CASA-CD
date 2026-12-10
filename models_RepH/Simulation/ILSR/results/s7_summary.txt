@@ -1,0 +1,100 @@
+S7 foldable Lorentz neighborhood convolution (d=2,4; 8x8 map)
+generated: 2026-12-10 22:58:35
+training form : S_b(p)=sum_{q in Omega_b} a_{b,q} L_{b,q} X_{p+q}; Y=N_L(sum_b w_b S_b)
+deployment    : K_q=sum_{b:q in Omega_b} w_b a_{b,q} L_{b,q}; Y=N_L(sum_q K_q X_{p+q})
+geometry      : L_{b,q} = boost(0.3*randn) * rotation(Givens(0.5*randn)); L'JL=J checked
+data          : 8x8 cells, lift of tangent vectors with radius <= 0.30
+configs       : 3x3(9 offsets) 1x3(3 offsets) 3x1(3 offsets) 1x1(1 offsets) dil2_3x3(9 offsets) multi_3x3_1x3_3x1(15 offsets) multi_all5(25 offsets) multi_3x3_x4(36 offsets) 
+
+FP64 fold rows within 1e-10: 32/32, worst = 2.220e-16
+FP32 (single) worst elementwise fold difference = 2.384e-07
+max Lorentz group error over all transforms = 1.332e-15
+
+d    config               paramExp paramFold    macExpand      macFold   fp64_rep   fp64_ori   fp32_rep   fp32_ori
+2    3x3                        37        81         5184         5184   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+2    1x3                        13        27         1728         1728   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+2    3x1                        13        27         1728         1728   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+2    1x1                         5         9          576          576   0.00e+00   0.00e+00   0.00e+00   0.00e+00
+2    dil2_3x3                   37        81         5184         5184   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+2    multi_3x3_1x3_3x1          63        81         8640         5184   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+2    multi_all5                105       153        14400         9792   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+2    multi_3x3_x4              148        81        20736         5184   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+4    3x3                       100       225        14400        14400   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+4    1x3                        34        75         4800         4800   2.22e-16   2.22e-16   2.38e-07   1.19e-07
+4    3x1                        34        75         4800         4800   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+4    1x1                        12        25         1600         1600   0.00e+00   0.00e+00   0.00e+00   0.00e+00
+4    dil2_3x3                  100       225        14400        14400   2.22e-16   2.22e-16   2.38e-07   1.19e-07
+4    multi_3x3_1x3_3x1         168       225        24000        14400   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+4    multi_all5                280       425        40000        27200   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+4    multi_3x3_x4              400       225        57600        14400   2.22e-16   2.22e-16   1.19e-07   1.19e-07
+note: param_expand = sum_b |Omega_b|*(d(d+1)/2 + 1) + B (Lorentz generators + a + w);
+      param_fold   = |union Omega| * (d+1)^2 (dense deployed environment kernels).
+      mac_expand   = |Omega|*H*W*(d+1)^2 per branch sum; mac_fold = |union|*H*W*(d+1)^2.
+      normalization O(H*W*(d+1)) is not counted in MAC (same on both paths).
+
+boundary (first/last row/col) vs interior fold error, FP64 (replicate):
+d    config                   boundary     interior
+2    3x3                      2.22e-16     2.22e-16
+2    1x3                      2.22e-16     2.22e-16
+2    3x1                      2.22e-16     2.22e-16
+2    1x1                      0.00e+00     0.00e+00
+2    dil2_3x3                 2.22e-16     2.22e-16
+2    multi_3x3_1x3_3x1        2.22e-16     2.22e-16
+2    multi_all5               2.22e-16     2.22e-16
+2    multi_3x3_x4             2.22e-16     2.22e-16
+4    3x3                      2.22e-16     2.22e-16
+4    1x3                      2.22e-16     2.22e-16
+4    3x1                      2.22e-16     2.22e-16
+4    1x1                      0.00e+00     0.00e+00
+4    dil2_3x3                 2.22e-16     2.22e-16
+4    multi_3x3_1x3_3x1        2.22e-16     2.22e-16
+4    multi_all5               2.22e-16     2.22e-16
+4    multi_3x3_x4             2.22e-16     2.22e-16
+
+timeit (median; identical weights/input/padding on both paths):
+timeit  d=4  8x8  3x3                float64   expand=  95.684 us  fold=  83.717 us  speedup=1.14x  mac_ratio=1.00x
+timeit  d=4  8x8  3x3                float32   expand= 110.917 us  fold=  75.004 us  speedup=1.48x  mac_ratio=1.00x
+timeit  d=4  8x8  multi_3x3_1x3_3x1  float64   expand= 170.950 us  fold= 104.423 us  speedup=1.64x  mac_ratio=1.67x
+timeit  d=4  8x8  multi_3x3_1x3_3x1  float32   expand= 128.817 us  fold=  65.394 us  speedup=1.97x  mac_ratio=1.67x
+timeit  d=4  8x8  multi_3x3_x4       float64   expand= 415.175 us  fold=  65.763 us  speedup=6.31x  mac_ratio=4.00x
+timeit  d=4  8x8  multi_3x3_x4       float32   expand= 296.351 us  fold=  68.257 us  speedup=4.34x  mac_ratio=4.00x
+timeit  d=4  fold-matrix build  3x3                             57.551 us
+timeit  d=4  fold-matrix build  multi_3x3_x4                   145.217 us
+timeit  d=4  64x64  3x3                float64   expand=3603.151 us  fold=2116.251 us  speedup=1.70x  mac_ratio=1.00x
+timeit  d=4  64x64  multi_3x3_x4       float64   expand=10124.851 us  fold=3322.451 us  speedup=3.05x  mac_ratio=4.00x
+  note: speedup is measured wall clock (gathers + matmuls + normalization);
+        mac_ratio = sum_b |Omega_b| / |union Omega| is the formula MAC ratio.
+        Single-branch configs have mac_ratio=1, so folding cannot cut their MAC;
+        the gain appears only when several branches share offsets (multi_3x3_x4: 4x).
+        estimator: minimum of 3 timeit medians per cell (shared host, background load);
+        at 8x8 the per-call gather overhead dominates; 64x64 shows the asymptotic trend.
+
+local structure check (d=4, FP64, perturb the center input cell):
+  3x3      receptive-field reach = 1 (offset table radius 1), affected cells = 9
+  dil2_3x3 receptive-field reach = 2 (offset table radius 2), affected cells = 9
+  (a compact kernel only changes outputs inside its receptive field; fold keeps this exactly)
+
+padding consistency (d=4, 3x3, identical weights):
+  replicate train vs origin deploy: max diff = 5.046e-02 (full map), 2.220e-16 (interior)
+  -> training and deployment MUST use the same padding rule.
+
+negative control (branch-wise normalize, mass dropped; d=4, multi_all5):
+  max |Y_direct - Y_unit_mass| = 7.039e-03
+  branch mass ratio max_b m_b / min_b m_b: median 1.227, max 1.281
+  -> unit-mass branch normalization is not the direct sum; mass m_b must be kept
+     and cannot be represented by one folded environment kernel.
+
+d=64 analytic cost of one 3x3 folded environment kernel:
+  coefficients 9*65^2 = 38025
+  DW3 (64 channels, 3x3, no bias): 9*64 = 576 coefficients; ratio = 66.02x
+  per 8x8 map MAC: folded = 2433600, DW3 = 36864, ratio = 66.02x
+  -> folding is exact but heavyweight at d=64; d=64 is therefore not deployed naively.
+
+outputs: results/s7_fold.csv (64 data rows), results/s7_fold_diag.csv (64 data rows)
+run from: F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR
+command : timeout 900 matlab -batch "addpath(genpath(pwd)); s7_conv_fold"
+elapsed in MATLAB: 13.4 s
+
+actual run command (MSYS bash, from ILSR):
+  cd "F:/Code_Repositories_2/CursorCode/CASA-CD/models_RepH/Simulation/ILSR" && timeout 900 "D:/matlab/R2022a/bin/matlab.exe" -batch "addpath(genpath(pwd)); s7_conv_fold"
+exit code: 0

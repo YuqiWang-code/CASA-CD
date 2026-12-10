@@ -1,0 +1,15 @@
+S4b non-expansion check (Theorem 4): ratio = d_L(N(MX),N(MY)) / d_L(X,Y)
+M = sum_i w_i L_i, w_i>=0, sum w=1; branches: Cayley rotation or boost
+1800 matrices x 50 random pairs, radius U[0,6], d in {2,8,16}, nbranch in {2,3,5}
+overall: max ratio = 9.999994e-01, violations (>1+1e-9) = 0 / 4500000
+ratio quantiles: q01=0.0237 q25=0.0816 q50=0.1583 q75=0.3174 q99=0.9336
+mean=0.2336  min=6.6072e-05  max=1.0000
+
+interpretation: ratio<1 over a broad range = selective suppression;
+one global temperature would give an identical ratio for every pair.
+
+fixed composite M (w=0.5/0.3/0.2): ratio for pairs along e1 vs e2, gap=pi/3
+  rho=0.50 : ratio(e1)=0.8004  ratio(e2)=0.8227  aniso=0.9728
+  rho=1.00 : ratio(e1)=0.7402  ratio(e2)=0.7713  aniso=0.9597
+  rho=2.00 : ratio(e1)=0.6108  ratio(e2)=0.6498  aniso=0.9400
+  rho=4.00 : ratio(e1)=0.4540  ratio(e2)=0.4912  aniso=0.9242

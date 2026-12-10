@@ -1,0 +1,39 @@
+S1 geometry and fold equivalence (FP64, radius in [0,2])
+seeds 2334-2338, N=256, 3-branch and ILSR-4, 3 weight schemes
+thresholds: group<=1e-12 geom<=1e-12 fold_abs<=1e-12 manifold<=1e-12
+
+d      cfg    weights  max_group    max_fold     max_manifold max_dist2    pass  
+2      min3   uniform  4.441e-16    8.438e-15    3.775e-15    3.730e-14    1
+2      min3   softmax  4.441e-16    6.661e-15    3.553e-15    2.842e-14    1
+2      min3   dominant 4.441e-16    1.510e-14    3.553e-15    5.151e-14    1
+2      ilsr4  uniform  4.441e-16    1.332e-14    3.553e-15    3.375e-14    1
+2      ilsr4  softmax  4.441e-16    1.288e-14    3.553e-15    4.441e-14    1
+2      ilsr4  dominant 4.441e-16    8.882e-15    3.109e-15    3.375e-14    1
+8      min3   uniform  5.551e-16    1.776e-15    1.110e-15    7.105e-15    1
+8      min3   softmax  5.551e-16    4.885e-15    2.442e-15    1.776e-14    1
+8      min3   dominant 5.551e-16    3.109e-15    1.776e-15    1.421e-14    1
+8      ilsr4  uniform  7.772e-16    8.882e-16    8.882e-16    3.997e-15    1
+8      ilsr4  softmax  7.772e-16    1.998e-15    8.882e-16    8.882e-15    1
+8      ilsr4  dominant 7.772e-16    3.109e-15    1.554e-15    1.243e-14    1
+16     min3   uniform  7.772e-16    8.882e-16    1.221e-15    4.219e-15    1
+16     min3   softmax  7.772e-16    2.665e-15    1.332e-15    1.155e-14    1
+16     min3   dominant 7.772e-16    2.442e-15    1.665e-15    8.882e-15    1
+16     ilsr4  uniform  1.110e-15    4.441e-16    1.110e-15    3.109e-15    1
+16     ilsr4  softmax  1.110e-15    8.882e-16    1.332e-15    3.775e-15    1
+16     ilsr4  dominant 1.110e-15    1.332e-15    1.110e-15    4.885e-15    1
+32     min3   uniform  8.882e-16    8.882e-16    1.554e-15    2.442e-15    1
+32     min3   softmax  8.882e-16    1.554e-15    1.332e-15    5.773e-15    1
+32     min3   dominant 8.882e-16    1.332e-15    1.554e-15    4.219e-15    1
+32     ilsr4  uniform  1.110e-15    4.441e-16    1.665e-15    1.221e-15    1
+32     ilsr4  softmax  1.110e-15    1.998e-15    1.554e-15    1.110e-14    1
+32     ilsr4  dominant 1.110e-15    1.110e-15    1.443e-15    4.219e-15    1
+64     min3   uniform  1.221e-15    6.661e-16    1.110e-15    1.887e-15    1
+64     min3   softmax  1.221e-15    2.665e-15    1.554e-15    1.155e-14    1
+64     min3   dominant 1.221e-15    1.110e-15    1.110e-15    4.441e-15    1
+64     ilsr4  uniform  1.332e-15    4.441e-16    1.110e-15    8.327e-16    1
+64     ilsr4  softmax  1.332e-15    6.661e-16    1.110e-15    2.887e-15    1
+64     ilsr4  dominant 1.332e-15    8.882e-16    1.554e-15    3.775e-15    1
+
+configurations: 150, passed: 150, failed: 0
+worst fold_abs = 1.510e-14 (d=2, seed=2338, min3)
+elapsed 13.2 s
