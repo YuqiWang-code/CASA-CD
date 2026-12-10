@@ -1,3 +1,13 @@
+## 2026-12-10 15:58 · CASA-LRepExpand / Run2 起跑（GPU0，12 任务）：双曲多支重参数化 + HRA 优化
+
+- 依据用户要求（已写入 `models_RepH/README.md`）：重参数化整体在双曲空间内做；训练/部署参数 1~5×；部署严格等价；训练多支→部署单路；展开至少两点更强知识；探索可合并/可展开算子。
+- 模型层（提交 `2760019`）：`models_RepH/Code/model/str_lrepopt.py` 重写为 LRepExpand（锚 `y=sinhc(s|v|)·s·v`，训练 4 精确空间支路[核差/核分量/低秩/多基 fan]+BN+梯度，部署=同一折叠核；锚钳制 `_A_MAX=4.0`、s 初值 0.1——s=0.35 时 dw 输出 2868 溢出 inf 已修）；`str_tar.py`/`str_dcr.py`/`casa_net.py` 支持 `reparam_mode ∈ {reparam,lrepopt,lrep_expand}`；`manifold_context.py` 增 `hra_opt`（γ_context 零初始化残差 + 可学对比拉伸 `discrepancy_scale`；删除死门 `residual_gate`；init 严格 no-op，残差梯度 3.6e-4@γ=0.1）；`train_CASA.py` 增 `--hra-opt`、manifest/resume/arch 记 `hra_opt`、PROTOCOL 改 `casa_lrepexpand_run2_v1`。
+- 参数（256²）：REPARAM 2,111,283/2,061,664；LREPEXPAND 2,162,198/2,061,683；LREPEXPAND_HRA 2,164,311/2,063,796；模块级展开 2.09–3.31×（DW3 2.80×、PW1x1 2.09×、Temporal 3.31×、PairFuse 3.31×、SPP 2.95×）。部署折叠 maxdiff：LRepExpand 0.000e+00（构造性），REPARAM ≤5.96e-7。
+- 套件 `train_scripts/CASA-LRepExpand/Run2/`（config/PROTOCOL/bootstrap/environment/run_one/prepare/validate/pipeline/compare/collect_results）：3 臂（REPARAM/LREPEXPAND/LREPEXPAND_HRA）× seeds 2334/2335 × SYSU/LEVIR = 12 jobs；预注册门 ACCURACY_GATE ±0.39 pp（LREPEXPAND vs REPARAM）、HRA_GATE ±0.39（HRA vs LREPEXPAND）、EFFICIENCY_GATE（训练多 50,915 参数、部署 +19 锚标量）。
+- 本地 CPU 预检全绿（参数精确、REPARAM 折叠 4.17e-7 vs LRepExpand 0、部署层序列 154 层同构、梯度进 dw/pw/context.residual_proj）；服务器预检全绿（单测 ALL LREPOPT TESTS PASSED、smoke 6 臂参数精确、fold REPARAM ≤5.96e-7、LRepExpand 0、二值 0、readiness passed）。
+- 队列 15:57 起跑（GPU0 两槽，预留 12,000 MiB/任务；pipeline PID 以 `pipeline_status.json` 为准）。GPU0 有外部 bqwang 评分任务 ~2.1 GiB、GPU1 有 sywang 训练 ~16.7 GiB，不抢卡。预估 makespan 17.4h（SYSU ~2.8h/job、LEVIR ~3.0h/job）。
+- 待办：跑完 `collect_results.py` → `compare.py` 出三臂对照与效率门；写 Run2 报告（消融表 + 机制解释）并更新 README；提交推送。
+
 ## 2026-12-10 11:31 · CASA-LRepOpt / Run1 完成：8/8 全过，LRepOpt 等精度 + 效率优势成立
 
 - 队列 11:26 全部完成（pipeline: complete，0 失败）。逐任务 TEST RESULTS（test τ=0.5，val 选模）：SYSU CTRL 82.981/82.348、LREPOPT 82.537/82.022；LEVIR CTRL 91.009/91.043、LREPOPT 90.769/90.897。
