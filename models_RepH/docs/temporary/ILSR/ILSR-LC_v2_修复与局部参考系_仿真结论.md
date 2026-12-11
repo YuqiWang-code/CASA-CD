@@ -2,7 +2,7 @@
 
 > 对应实现：`models_RepH/Simulation/ILSR_LC_v2/`（新目录，旧 ILSR/ILSR-BN/ILSR-LC 实验保留未动）。
 > 本轮不改 `models_RepH/Code/`、不改主线 `models/`、未启动服务器训练。
-> 复现：见文末 §12；原始数据：`ILSR_LC_v2/results/`；图：`ILSR_LC_v2/figures/`。
+> 复现：见文末 §11；原始数据：`ILSR_LC_v2/results/`；图：`ILSR_LC_v2/figures/`。
 
 ## 0. 结论速览
 
