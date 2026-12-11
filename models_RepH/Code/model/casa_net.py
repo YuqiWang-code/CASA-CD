@@ -19,7 +19,8 @@ class CASANet(nn.Module):
                  tar_variant="reparam", decoder_variant="reparam", support="cell",
                  kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
                  edge_detach="retrieval", aggregate_mode="lorentz",
-                 prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False):
+                 prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False,
+                 reph_arm="legacy"):
         super().__init__()
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
@@ -35,7 +36,21 @@ class CASANet(nn.Module):
         self.tar_variant = tar_variant
         self.decoder_variant = decoder_variant
         self.encoder = mobilenet_v2(pretrained_path)
-        self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
+        from model.str_hyper_tar import MultiScaleHyperTAR
+        self.reph_arm = reph_arm
+        if reph_arm != "legacy":
+            variant, mode = ("h" if reph_arm.startswith("h-") else "e"), "rep"
+            if "plain" in reph_arm or "tar-id" in reph_arm:
+                mode = "plain"
+            rms = reph_arm.endswith("rms")
+            self.tar = MultiScaleHyperTAR((24, 32, 96, 320), dim=64,
+                                          variant=variant, mode=mode, rms=rms)
+            if reph_arm.endswith("frozen"):
+                for module in self.tar.lgr:
+                    for parameter in module.parameters():
+                        parameter.requires_grad_(False)
+        else:
+            self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
                                  variant=tar_variant,
                                  return_difference=module in ("difference", "manifold"),

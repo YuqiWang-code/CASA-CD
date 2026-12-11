@@ -96,3 +96,18 @@
 - 诊断脚本：`analyze_hyperbolic.py`（冻结干预）、`analyze_arm_diagnostics.py`、`analyze_geometry_degeneracy.py`、`analyze_selectivity_ablation.py`、`analyze_evidence_postproc.py`（后两个依赖 scipy）。
 
 实验矩阵与结论见根目录 [README.md](../README.md)、[SOURCES.md](SOURCES.md)、[HYPERBOLIC_DESIGN.md](HYPERBOLIC_DESIGN.md)，以及 `train_scripts/CASA-MinorGoal/Run{1,2,3,4,5,6,7}/` 与 `train_scripts/CASA-Pyramid/Run13–Run16/`。
+
+## RepH 臂（LGR-Rep 结构重参数化 + H-TAR 超双曲时相融合）
+
+`--reph-arm` 在 MobileNetV2 四尺度特征上替换 TAR：
+
+| `--reph-arm` | 时相融合 | 几何 | 备注 |
+|---|---|---|---|
+| `legacy-cg` | ChangeGateTARStage（Run7） | — | 默认，与旧口径一致 |
+| `e-tar-id` / `h-tar-id` | HTAR（中点+切向 boost） | 欧氏共享核 / 洛伦兹签名核（恒等） | 结构对照 |
+| `e-lgr-plain` / `h-lgr-plain` | HTAR | 单 LGRPlain / 单 LGRRep | 训练=部署 |
+| `e-lgr-rep` / `h-lgr-rep` | HTAR | LGRRep（8 群 × 8 系数，零初始化的可折叠多支） | 训练 192 参数、部署共享 72 系数 |
+| `e-rms` / `h-rms` | HTAR | LGRRep + 可折叠 RMS | 训练/部署各 +8 标量 |
+| `h-lgr-rep-frozen` | HTAR | LGRRep，LGR 参数冻结 | 真实冻结特征对照 |
+
+参数口径（`module=none`、DCR reparam）：训练 1,924,589（rms 1,924,717，frozen 1,924,077），部署与训练相同（LGR 无 BN）。单元测试：`tests/test_lgr_geometry.py`（几何/流形/等距/零和/负控制）、`tests/test_lgr_deploy.py`（Plain/Rep/RMS 折叠）、`tests/test_hyper_tar.py`（H/E 族 MultiScaleHyperTAR 训练↔部署）。

@@ -455,6 +455,13 @@ def main():
     parser.add_argument("--hra-opt", action="store_true",
                         help="enable the HRA optimisation (learnable contrast stretch and "
                              "direct prototype write-back; --module manifold only)")
+    parser.add_argument("--reph-arm", choices=(
+        "legacy", "e-tar-id", "h-tar-id", "e-lgr-plain", "e-lgr-rep",
+        "h-lgr-plain", "h-lgr-rep", "e-rms", "h-rms", "h-lgr-rep-frozen"),
+        default="legacy",
+        help="RepH arm: shared-W TAR (E or H) + local geometric re-parameterization")
+    parser.add_argument("--val-only", action="store_true",
+        help="P1 protocol: train on the val list only (no test-set access)")
     args = parser.parse_args()
     if args.interior_positive_weight < 1:
         parser.error("interior positive weight must be at least 1")
@@ -473,6 +480,8 @@ def main():
     if args.module in ("difference", "manifold") and args.tar_variant not in (
             "spp", "spp1", "diff", *MultiScaleTAR.CHANGE_GATE_VARIANTS):
         parser.error("the difference context needs a temporal difference stream")
+    if args.reph_arm != "legacy" and args.module != "none":
+        parser.error("--reph-arm replaces the TAR; run it with --module none")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
@@ -489,10 +498,16 @@ def main():
     checkpoint_path = args.checkpoint_dir / "last.pth"
     if checkpoint_path.exists() and not args.resume:
         raise RuntimeError("training directory already contains a checkpoint")
-    train_loader = make_loader(args.dataset_root, "train", args.batch_size, args.num_workers)
-    test_loader = make_loader(args.dataset_root, "test", args.batch_size, args.num_workers)
-    val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
-    select_loader = test_loader if args.selection_split == "test" else val_loader
+    if args.val_only:
+        train_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
+        val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
+        test_loader = val_loader
+        select_loader = val_loader
+    else:
+        train_loader = make_loader(args.dataset_root, "train", args.batch_size, args.num_workers)
+        test_loader = make_loader(args.dataset_root, "test", args.batch_size, args.num_workers)
+        val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
+        select_loader = test_loader if args.selection_split == "test" else val_loader
     epochs = math.ceil(args.max_steps / len(train_loader))
     actual_steps = epochs * len(train_loader)
     for index, loader in enumerate((train_loader, test_loader, val_loader)):
@@ -508,7 +523,8 @@ def main():
                     edge_supervision=args.edge_weight > 0,
                     edge_detach=args.edge_detach,
         prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
-        reparam_mode=args.reparam_mode, hra_opt=args.hra_opt).to(device)
+        reparam_mode=args.reparam_mode, hra_opt=args.hra_opt,
+                      reph_arm=args.reph_arm).to(device)
     optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
@@ -516,6 +532,7 @@ def main():
                     device=str(device),
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
                     reparam_mode=args.reparam_mode,
+                    reph_arm=args.reph_arm, val_only=bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,
                     loader_randomness="independent seeded sampler/worker generators",
