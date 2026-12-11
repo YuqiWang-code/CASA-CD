@@ -1,0 +1,81 @@
+LR2 background dependence of responses (FP64)
+Methods: E-Diff = ||zx-zy||; H-Global = rho(N(X+R Y));
+         H-Distance = d(x,y); H-Local = rho(N(O+R B_x(y))).
+d in {4   8  16}; background radius in {0.5           1           2           4           6}; fixed delta = 0.10.
+
+Case (i): fixed Euclidean spatial difference (delta orthogonal to z_x).
+Compression table at d=8: response / true geodesic r
+  R      true_r    E-Diff    H-Global   H-Distance  H-Local
+   0.5   0.099859   1.001413   0.447251    1.000000    0.500000
+   1.0   0.099896   1.001040   0.353627    1.000000    0.500000
+   2.0   0.099933   1.000666   0.223681    1.000000    0.500000
+   4.0   0.099951   1.000490   0.121315    1.000000    0.500000
+   6.0   0.099955   1.000450   0.082233    1.000000    0.500000
+  H-Global collapses as ~delta/(2R); H-Local stays at 1/2;
+  H-Distance stays at 1; E-Diff stays near 1 by construction.
+
+Case (ii): fixed true geodesic distance r = 0.5 (d=8).
+  R      true_r    E-Diff    H-Global   H-Distance  H-Local
+   0.5   0.500000   1.049976   0.448780    1.000000    0.500000
+   1.0   0.500000   1.072993   0.360457    1.000000    0.500000
+   2.0   0.500000   1.160507   0.245152    1.000000    0.500000
+   4.0   0.500000   1.458978   0.166699    1.000000    0.500000
+   6.0   0.500000   1.852482   0.143384    1.000000    0.500000
+  E-Diff inflates ~sinh(r)R; H-Global is compressed by the
+  background; H-Local is exactly r/2 at every radius; H-Distance is r.
+
+Exponential-map verification: max |d(x,y)-r| = 8.772e-14.
+
+Case (iii): common boost B_mu applied to both points (r = 0.5).
+  d     lambda  method       before       after        |after-before|
+   4      0.5   E-Diff       0.53649670   0.63925229   1.028e-01
+   4      0.5   H-Global     0.18022862   0.14826856   3.196e-02
+   4      0.5   H-Distance   0.50000000   0.50000000   0.000e+00
+   4      0.5   H-Local      0.25000000   0.25000000   0.000e+00
+   4      1.0   E-Diff       0.53649670   0.64200476   1.055e-01
+   4      1.0   H-Global     0.18022862   0.16686374   1.336e-02
+   4      1.0   H-Distance   0.50000000   0.50000000   0.000e+00
+   4      1.0   H-Local      0.25000000   0.25000000   2.776e-16
+   4      2.0   E-Diff       0.53649670   1.04095244   5.045e-01
+   4      2.0   H-Global     0.18022862   0.09687580   8.335e-02
+   4      2.0   H-Distance   0.50000000   0.50000000   1.998e-15
+   4      2.0   H-Local      0.25000000   0.25000000   1.360e-15
+   4      4.0   E-Diff       0.53649670   1.82196239   1.285e+00
+   4      4.0   H-Global     0.18022862   0.13290228   4.733e-02
+   4      4.0   H-Distance   0.50000000   0.50000000   1.332e-15
+   4      4.0   H-Local      0.25000000   0.25000000   6.661e-16
+   8      0.5   E-Diff       0.53649670   0.51333441   2.316e-02
+   8      0.5   H-Global     0.18022862   0.16935306   1.088e-02
+   8      0.5   H-Distance   0.50000000   0.50000000   0.000e+00
+   8      0.5   H-Local      0.25000000   0.25000000   0.000e+00
+   8      1.0   E-Diff       0.53649670   0.54221040   5.714e-03
+   8      1.0   H-Global     0.18022862   0.14953578   3.069e-02
+   8      1.0   H-Distance   0.50000000   0.50000000   8.882e-16
+   8      1.0   H-Local      0.25000000   0.25000000   1.665e-16
+   8      2.0   E-Diff       0.53649670   0.56177883   2.528e-02
+   8      2.0   H-Global     0.18022862   0.11416083   6.607e-02
+   8      2.0   H-Distance   0.50000000   0.50000000   8.882e-16
+   8      2.0   H-Local      0.25000000   0.25000000   0.000e+00
+   8      4.0   E-Diff       0.53649670   0.71766100   1.812e-01
+   8      4.0   H-Global     0.18022862   0.12184351   5.839e-02
+   8      4.0   H-Distance   0.50000000   0.50000000   4.441e-16
+   8      4.0   H-Local      0.25000000   0.25000000   0.000e+00
+  16      0.5   E-Diff       0.53649670   0.57978023   4.328e-02
+  16      0.5   H-Global     0.18022862   0.16800638   1.222e-02
+  16      0.5   H-Distance   0.50000000   0.50000000   4.441e-16
+  16      0.5   H-Local      0.25000000   0.25000000   8.327e-17
+  16      1.0   E-Diff       0.53649670   0.68519925   1.487e-01
+  16      1.0   H-Global     0.18022862   0.14998385   3.024e-02
+  16      1.0   H-Distance   0.50000000   0.50000000   1.332e-15
+  16      1.0   H-Local      0.25000000   0.25000000   2.776e-16
+  16      2.0   E-Diff       0.53649670   0.66305089   1.266e-01
+  16      2.0   H-Global     0.18022862   0.07119911   1.090e-01
+  16      2.0   H-Distance   0.50000000   0.50000000   9.326e-15
+  16      2.0   H-Local      0.25000000   0.25000000   7.216e-16
+  16      4.0   E-Diff       0.53649670   0.65668941   1.202e-01
+  16      4.0   H-Global     0.18022862   0.05141331   1.288e-01
+  16      4.0   H-Distance   0.50000000   0.50000000   3.109e-14
+  16      4.0   H-Local      0.25000000   0.25000000   1.665e-16
+  Boost distance verification: max |d(after)-d(before)| = 3.109e-14.
+  H-Local and H-Distance are invariant to machine precision;
+  E-Diff and H-Global change under the boost.

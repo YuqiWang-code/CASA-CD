@@ -1,0 +1,8 @@
+control,d,size,radius,frame,metric,value,note
+mismatched_reference_mu,8,16,1,local,max_abs_diff_vs_shared_mu,0.81455701320190421,neighbor mu per branch; fold assumes one shared mu; must be large
+equal_mass_branch_fusion,8,16,1,global,max_abs_diff_vs_raw_fold,0.15901949989267361,branch fusion with unit masses instead of sqrt(q); must be nonzero
+zero_padding_path_consistency,8,16,1,global,norm_exp_minus_norm_fold,2.2204460492503131e-16,expanded vs folded under zero padding; consistent paths
+zero_padding_vs_replicate,8,16,1,global,max_abs_diff,0.28028405450703953,zero padding changes border outputs; must be nonzero
+illegal_kernel_kt_lt_ks,8,16,1,global,error_caught,1,LCv2:IllegalKernel
+illegal_kernel_kt_lt_ks,8,16,1,global,error_message_len,74,kt < |ks|: folded kernel is not cone preserving (max violation 0.000e+00).
+negative_branch_coeff_rejected,8,16,1,-,error_caught,1,LCv2:NegativeCoeff

@@ -1,0 +1,40 @@
+LR1 local-reference checks (FP64 unless _fp32 is stated)
+grid: d in {2   4   8  16  32}; background radius |z_mu| in {0.1         0.5           1           2           4           6};
+      geodesic r in {0.01        0.05         0.1        0.25         0.5           1}; 5 random tangent directions per cell.
+
+Aggregate maxima over the full grid (FP64):
+  max |B_mu^T J B_mu - J|          = 1.577e-14
+  max |B_mu(mu) - O|               = 7.105e-15
+  max |q-1| on generated points     = 1.066e-13
+  max |d(Bx,By) - d(x,y)|           = 7.771e-13
+  max |B_mu^{-1}(B_mu(V)) - V|      = 4.619e-14
+  max |rho_local - r/2| (all radii) = 7.438e-15
+Aggregate maxima over the full grid (FP32):
+  max |B_mu^T J B_mu - J|          = 5.960e-06
+  max |B_mu(mu) - O|               = 7.629e-06
+  max |q-1| on generated points     = 3.898e-05
+  max |d(Bx,By) - d(x,y)|           = 1.056e-03
+  max |B_mu^{-1}(B_mu(V)) - V|      = 1.717e-05
+  max |rho_local - r/2| (all radii) = 2.921e-06
+
+Pair property by radius (max over d, r and directions):
+  radius   max_err_FP64   max_err_FP32   FP64<=1e-12
+     0.1   2.220e-16     1.192e-07     PASS
+     0.5   2.220e-16     5.960e-08     PASS
+     1.0   1.332e-15     1.192e-07     PASS
+     2.0   5.773e-15     2.384e-07     PASS
+     4.0   3.109e-15     1.609e-06     PASS
+     6.0   7.438e-15     2.921e-06     PASS
+
+Min cone margin q/t^2 over all points: 0.011351 (d=32 radius=6.0 r=1.00 fp64)
+Min FP32 cone margin q/t^2:            0.011350
+Requirement: FP64 pair error <= 1e-12 for radius <= 2: PASS
+High radii (4,6) are reported separately; they are informational.
+
+Per-d maxima (FP64):
+  d    orth_J      B_mu(mu)-O   |q-1|       dist_pres    inverse      pair
+   2   7.105e-15   7.105e-15   1.066e-13   1.287e-13   2.309e-14   7.438e-15
+   4   1.155e-14   7.105e-15   1.543e-14   1.998e-13   2.398e-14   1.221e-15
+   8   6.883e-15   7.105e-15   3.286e-14   6.439e-13   2.043e-14   2.442e-15
+  16   7.994e-15   0.000e+00   3.286e-14   4.219e-13   3.197e-14   2.442e-15
+  32   1.577e-14   0.000e+00   7.727e-14   7.771e-13   4.619e-14   5.884e-15

@@ -1,0 +1,49 @@
+LR3 expanded/folded path equivalence and negative controls (FP64 unless stated)
+Cases: 144 = 8 kernel types x d{2   8  16} x size{8  32} x radius{0.3           1           3}; replicate padding.
+Path labels: A_raw = expanded raw S; A_norm = N(A_raw); B = folded raw S;
+C = folded normalized Y.  A_norm == C is the operator equality; A_raw == B
+is the equivalence of the algebraic expansions.
+
+Global frame, FP64 maxima over all cases:
+  |A_raw - B|                          = 3.553e-15
+  |A_norm - C|                         = 6.217e-15
+  |A_norm - B| (expected ~ |1-sqrt(q)|)  = 8.016e+00
+  |A_raw - C| (expected ~ |sqrt(q)-1|)   = 8.016e+00
+  |branchNorm fusion - B|              = 3.553e-15
+  depth 2: |exp - fold|                = 3.109e-15
+  FP32 |A_raw - B|                     = 9.537e-07
+  FP32 |A_norm - C|                    = 3.099e-06
+  FP32 raw relative error              = 1.508e-07
+  min / max raw cone margin q/t^2      = 0.100000 / 1.000000
+
+Local frame (B_mu with mu = center input), FP64 maxima:
+  |A_raw - B| local                    = 1.421e-14
+  |A_norm - C| local coords            = 9.504e-14
+  |A_norm - C| global coords           = 1.137e-13
+  |A_raw - C| local coords             = 3.192e+01
+  |branchNorm fusion - B|              = 1.421e-14
+  depth 2: |exp - fold|                = 1.222e-10
+  FP32 |A_raw - B| local               = 7.629e-06
+  FP32 |A_norm - C| local coords       = 6.199e-05
+  FP32 raw relative error              = 3.939e-07
+  min / max raw cone margin q/t^2      = 0.022545 / 1.000000
+
+No-op guard: min over non-identity cases, max|Y - X| = 4.266e-02.
+Identity-kernel control: max|Y - X| = 2.665e-15 (exact identity by construction).
+Overall min raw cone margin: 0.022545 (degenerate_b0 d=2 size=32 rad=3.0 (local)).
+
+Negative controls (d=8, 16x16, radius=1, rand_softplus):
+  mismatched_reference_mu            max_abs_diff_vs_shared_mu    8.146e-01  neighbor mu per branch; fold assumes one shared mu; must be large
+  equal_mass_branch_fusion           max_abs_diff_vs_raw_fold     1.590e-01  branch fusion with unit masses instead of sqrt(q); must be nonzero
+  zero_padding_path_consistency      norm_exp_minus_norm_fold     2.220e-16  expanded vs folded under zero padding; consistent paths
+  zero_padding_vs_replicate          max_abs_diff                 2.803e-01  zero padding changes border outputs; must be nonzero
+  illegal_kernel_kt_lt_ks            error_caught                 1.000e+00  LCv2:IllegalKernel
+  illegal_kernel_kt_lt_ks            error_message_len            7.400e+01  kt < |ks|: folded kernel is not cone preserving (max violation 0.000e+00).
+  negative_branch_coeff_rejected     error_caught                 1.000e+00  LCv2:NegativeCoeff
+
+Notes: with non-negative branch coefficients (c,h,v,i >= 0) the folded
+condition kt = a+b >= |a-b| = |ks| holds identically, so an illegal
+kernel cannot be produced by lc_fold; the negative control feeds a
+mixed-sign folded kernel directly to the operator, which must raise
+LCv2:IllegalKernel.  The illegal-kernel check is therefore a rejection
+test of the legality guard, not of a reachable LC parameterization.

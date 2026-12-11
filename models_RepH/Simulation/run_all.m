@@ -18,7 +18,11 @@ runs = {fullfile(BASE,'repvgg','run_repvgg.m'), 'v1 向量层折叠等价 (run_r
         fullfile(BASE,'ILSR_LC','experiments','lc2_fold.m'),      'ILSR-LC LC2 严格折叠';
         fullfile(BASE,'ILSR_LC','experiments','lc3_response.m'),  'ILSR-LC LC3 方向与质量';
         fullfile(BASE,'ILSR_LC','experiments','lc4_learning.m'),  'ILSR-LC LC4 RepVGG 训练';
-        fullfile(BASE,'ILSR_LC','experiments','lc5_change_task.m'),'ILSR-LC LC5 变化检测'};
+        fullfile(BASE,'ILSR_LC','experiments','lc5_change_task.m'),'ILSR-LC LC5 变化检测';
+        fullfile(BASE,'ILSR_LC_v2','matlab','lr1_local_reference.m'), 'ILSR-LC v2 LR1 局部参考几何';
+        fullfile(BASE,'ILSR_LC_v2','matlab','lr2_background.m'),      'ILSR-LC v2 LR2 背景抑制';
+        fullfile(BASE,'ILSR_LC_v2','matlab','lr3_fold.m'),            'ILSR-LC v2 LR3 严格折叠';
+        fullfile(BASE,'ILSR_LC_v2','matlab','lr4_response.m'),        'ILSR-LC v2 LR4 响应'};
 for k = 1:size(runs,1)
     fprintf(1, '\n======== 运行 %s ========\n', runs{k,2});
     t0 = tic;
