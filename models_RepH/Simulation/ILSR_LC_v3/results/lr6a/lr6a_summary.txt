@@ -1,0 +1,25 @@
+LR6-A frozen-feature geometry (Run7 CTRL MobileNetV2 encoder, last stage 320-d)
+rho = asinh||z||  (Log norm); spatial/rho = ||z||/rho; AB rows: geodesic/acosh(chord) ratio
+
+LEVIR-CD-256   train A  maps= 40  rho mean= 1.240 std=0.214 q10= 1.004 q50= 1.139 q90= 1.275  spatial/rho=1.3055
+LEVIR-CD-256   train AB  pairs= 40  dG/acosh(1+chord^2/2) mean=1.4372 std=0.6569 p5=0.6472 p95=2.6063
+LEVIR-CD-256   train B  maps= 40  rho mean= 1.475 std=0.372 q10= 0.932 q50= 1.494 q90= 2.045  spatial/rho=1.4832
+LEVIR-CD-256   val   A  maps= 16  rho mean= 1.364 std=0.304 q10= 1.045 q50= 1.200 q90= 1.838  spatial/rho=1.3912
+LEVIR-CD-256   val   AB  pairs= 16  dG/acosh(1+chord^2/2) mean=1.5761 std=0.5884 p5=0.8822 p95=2.5777
+LEVIR-CD-256   val   B  maps= 16  rho mean= 1.602 std=0.322 q10= 1.278 q50= 1.730 q90= 2.143  spatial/rho=1.5563
+SYSU-CD-256    train A  maps= 40  rho mean= 1.735 std=0.107 q10= 1.470 q50= 1.717 q90= 2.003  spatial/rho=1.6045
+SYSU-CD-256    train AB  pairs= 40  dG/acosh(1+chord^2/2) mean=2.0688 std=0.4132 p5=1.4318 p95=2.7332
+SYSU-CD-256    train B  maps= 40  rho mean= 1.897 std=0.190 q10= 1.545 q50= 1.811 q90= 2.255  spatial/rho=1.7594
+SYSU-CD-256    val   A  maps= 16  rho mean= 1.765 std=0.047 q10= 1.498 q50= 1.763 q90= 1.997  spatial/rho=1.6252
+SYSU-CD-256    val   AB  pairs= 16  dG/acosh(1+chord^2/2) mean=2.3168 std=0.2332 p5=1.9184 p95=2.7021
+SYSU-CD-256    val   B  maps= 16  rho mean= 1.838 std=0.068 q10= 1.538 q50= 1.816 q90= 2.170  spatial/rho=1.6935
+
+Interpretation: large rho (e.g. median rho_q50 >> 1) means the frozen features sit at a large
+background radius; LR2 predicts the H-Global contrast response then scales like 1/rho.
+
+LR6-A2 distance separability (frozen features, per-pair mean AP)
+dataset/split         n   AP_euclid  AP_cosine  AP_geodesic
+SYSU-CD-256 /train  40   0.829      0.745      0.318
+SYSU-CD-256 /val    16   0.824      0.845      0.342
+LEVIR-CD-256/train  40   0.462      0.152      0.117
+LEVIR-CD-256/val    16   0.210      0.091      0.030
