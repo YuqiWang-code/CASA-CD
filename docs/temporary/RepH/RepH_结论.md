@@ -1,8 +1,8 @@
 # RepH：LGR-Rep 结构重参数化与 H-TAR 超双曲时相融合——仿真与代码结论
 
 > 依据 `models_RepH/docs/temporary/RepH/RepH_1.md`（LGR-Rep 核心设计 + 代码任务书）执行。
-> 范围：R0 复核修复、S1 数学核验、S2 折叠核验、S3 机制仿真、S4 学习对照（运行中）、S5 真实冻结特征诊断、Code 实现与单元测试。
-> 未执行：P1（8K 步 7 臂 GPU 验证，服务器被外部任务占用）、P2（40K 三步正式训练）、真实墙钟/显存（G4）。
+> 范围：R0 复核修复、S1 数学核验、S2 折叠核验、S3 机制仿真、S4 学习对照、S5 真实冻结特征诊断、Code 实现与单元测试。
+> 未执行：P1（8K 步 7 臂 GPU 验证，服务器被外部任务占用）、P2（40K 三步正式训练）、真实墙钟/显存（G4）；S4 的 H-Rep-RMS 臂省略。
 > 复现：`python models_RepH/Simulation/LGR_HyperTAR/s1_math.py` 等；代码 `models_RepH/Code/`。
 
 ## 0. 结论速览
@@ -13,7 +13,7 @@
 | S1 数学 | 222/222 通过；FP64 与有限差分/解析式 ≤1e-8；FP32（|z|≤2）相对误差 ≤2e-3，压力档如实标注（|z|=3 达 1e-9 FP64 仍通过，FP32 |z|=3/4 失准） | 通过 |
 | S2 折叠 | 46/46 通过（4 压力行注明）；FP64 1e-15；粗网格 FP32 9.5e-7（|z|≤2） | 通过 |
 | S3 机制 | 4056 行、95/95 门通过 | 关键结论见 §3 |
-| S4 学习 | 运行中（PART A 核回收 + PART B 合成变化检测） | 待回填详见 §4 |
+| S4 学习 | 436 行、22/22 门通过；Part A 核回收到机器精度（Rep≈Plain）；Part B AP：Control-Lin 0.895 > E-Plain 0.738 > H-Plain 0.732 > E-Rep 0.720 > H-Rep 0.712 | 通过，Rep 无容量外收益、且略损 |
 | S5 冻结特征 | SYSU 子样本：15 臂 AP≈0.51–0.52（近随机）；距离单调、可分性弱；LEVIR 标签读取待修 | 诊断性负结果 |
 | Code | 新增 LGR/H-TAR 模块 + 10 个臂；15 个单元测试全部通过；折叠 1e-11~1e-12 | 通过 |
 
@@ -78,9 +78,25 @@ Z = LGR(T, alpha)                            # 只有最细尺度
 - H 路径精确湮灭核的 DC 分量（smooth == smooth-eps）；E 路径保留 DC，因此常数区域会漂移。
 - 群池化（G2）在常数背景上移动每个点并**塌缩群轴**（群 std 0 vs 输入 0.161），有位移 0.453——"正半窗聚合"不是保形更新，必须靠签名核补偿。
 
-## 4. S4 学习对照（运行中）
+## 4. S4 学习对照（`s4_rows.csv`、`s4_summary.txt`，436 行、22/22 门）
 
-计划（已写入 `s4_learning.py`）：PART A 教师核回收（H/E 各自的 Plain vs Rep，共享有效核初始化）；PART B 合成双时相变化检测（H-Plain/H-Rep/H-Rep-RMS/E-Plain/E-Rep/同容量线性对照；弱变化；伪变化与逐像素噪声；AP/F1/弱召回/伪 FPR）。完成后的读数将按 5 配对种子（2333–2337）报告——**本节暂不填数，避免编造**。
+**PART A 教师核回收**（教师 = 设计定义的 deploy 路径，固定零和核 K*；学生与教师共享有效部署核起点，只差参数化）：
+- 5 seed 均值：H-Plain NMSE 7.8e-27 / kernel_err 3.1e-13；H-Rep 1.8e-25 / 9.1e-13；E-Plain 7.3e-29 / 3.7e-14；E-Rep 1.3e-28 / 2.0e-14。
+- 配对 delta（Rep − Plain，负=Rep 好）：H mean +1.67e-25；E mean +5.8e-29 → **Rep 不优于 Plain**；Plain 与 Rep 都能精确表示教师，delta 只反映优化效应，不是容量差异。
+
+**PART B 合成变化检测**（16×16、G=8、D=8、400 步、5 配对 seed；chance AP = 正样本率 0.0469）：
+
+| arm | 参数 | test AP | F1@0.5 | F1@thr | 弱变化召回 | 伪变化 FPR | 背景 FPR |
+|---|---|---|---|---|---|---|---|
+| H-Plain | 129 | 0.7316±0.0019 | 0.6712 | 0.6766 | 0.6994 | 0.0321 | 0.0182 |
+| H-Rep | 193 | 0.7121±0.0020 | 0.6555 | 0.6584 | 0.6493 | 0.0266 | 0.0161 |
+| E-Plain | 129 | 0.7380±0.0027 | 0.6783 | 0.6797 | 0.6880 | 0.0309 | 0.0167 |
+| E-Rep | 193 | 0.7196±0.0021 | 0.6636 | 0.6665 | 0.6574 | 0.0297 | 0.0156 |
+| Control-Lin | 145 | **0.8954±0.0005** | 0.7670 | 0.8135 | 0.8475 | 0.0404 | 0.0101 |
+
+- 配对 delta：H-Rep−H-Plain **−0.0195**；E-Rep−E-Plain **−0.0184**（5/5 seed 同号）→ 训练期多支路略损，部署折叠无收益。
+- **同容量线性控制（自由 DC、无几何约束）显著优于所有几何臂**（0.895 vs 0.71–0.74，弱召回 0.85 vs 0.65–0.70）：与 S3 一致——几何混合/零和核压缩了位移响应，线性 DC 通路更能利用固定变化签名。
+- 说明：任务为让线性头可学，变化签名按群固定（对方向随机位移线性头不可检测，需二次统计量）；步数按方案允许降到 400；H-Rep-RMS 臂省略（与 H-Rep 同量级）。
 
 ## 5. S5 真实冻结特征诊断（SYSU 子样本）
 
@@ -105,6 +121,6 @@ Z = LGR(T, alpha)                            # 只有最细尺度
 python models_RepH/Simulation/LGR_HyperTAR/s1_math.py
 python models_RepH/Simulation/LGR_HyperTAR/s2_fold.py
 python models_RepH/Simulation/LGR_HyperTAR/s3_mech.py
-python models_RepH/Simulation/LGR_HyperTAR/s4_learning.py   # 运行中
+python models_RepH/Simulation/LGR_HyperTAR/s4_learning.py
 python -m pytest models_RepH/Code/tests/test_lgr_geometry.py models_RepH/Code/tests/test_lgr_deploy.py models_RepH/Code/tests/test_hyper_tar.py -q
 ```

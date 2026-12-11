@@ -1,0 +1,61 @@
+S4 learning controls: 436 rows, 22 gate checks, 22/22 pass, 0 failures
+FP64, G=8, D=8, steps=600, lr_sweep_steps=150, seeds=[2333, 2334, 2335, 2336, 2337], torch 2.9.0+cpu
+
+PART A - teacher kernel recovery (design-defined deploy path)
+  teacher: fixed random zero-sum kernel K* ~ N(0,0.20) on the 8 main taps,
+  H targets from LGRDeploy(K*), E targets from the same K* via z + conv.
+  students start from the same effective deploy kernel (Rep puts its mass
+  in the main branch), so the delta isolates the parameterisation.
+  matched lr per family on val: H=0.1, E=0.1
+  ABSOLUTE LOSSES ARE NOT COMPARABLE ACROSS FAMILIES (H and E reproduce
+  different teacher maps); only the within-family paired delta is read.
+
+  student   test NMSE (mse/target var)          kernel err max   steps<1e-6
+            mean        std                     mean
+  H-Plain   7.770e-27   8.645e-27               3.130e-13         100
+  H-Rep     1.752e-25   3.045e-25               9.059e-13         140
+  E-Plain   7.256e-29   3.105e-29               3.650e-14         100
+  E-Rep     1.307e-28   6.704e-29               2.002e-14         100
+
+  paired deltas Rep - Plain per seed (negative = Rep better)
+  H: dNMSE -9.08e-27, +2.27e-27, +1.66e-26, +4.59e-26, +7.82e-25  mean +1.674e-25 +- 3.08e-25
+     dKernel -1.15e-13, +3.48e-14, +5.65e-13, +6.48e-13, +1.83e-12  mean +5.929e-13
+  E: dNMSE +2.36e-28, -5.84e-32, -1.93e-29, +6.12e-29, +1.29e-29  mean +5.814e-29 +- 9.28e-29
+     dKernel +1.29e-14, -3.58e-14, -4.07e-14, +7.63e-17, -1.88e-14  mean -1.648e-14
+
+  read-out (mean dNMSE): H +1.674e-25  E +5.814e-29  -> H: Rep advantage does NOT exceed E: Rep advantage
+  Both Plain and Rep can represent the teacher exactly here, so any
+  non-zero delta is an optimisation effect, not a capacity effect.
+
+PART B - synthetic change detection (16x16, G=8, D=8, weak blob change)
+  positive pixel rate 0.0469 = chance AP level; 400 Adam steps,
+  lr 0.01 cosine-decayed to 0.0001, pos_weight 3.0; shared head init, shared effective kernel init,
+  same data and same shuffle order for every arm; 5 paired seeds.
+  frames: background + fixed per-group change signature u (jittered per
+  sample) + weak geodesic blob displacement + sub-pixel co-registration
+  shift of frame B + pseudo changes + noise; readout = one 1x1 conv head
+  on (readout(op(B)) - readout(op(A))), identical for every arm.
+  Control-Lin = same-capacity plain linear block (8 zero-sum taps + 1 free
+  DC tap per group, no zero-sum constraint, no Lorentz geometry).
+
+  arm              params   AP (mean+-std)     F1@0.5  F1@thr  weakR  pseudoFPR  bgFPR
+  H-Plain            129   0.7316+-0.0019  0.6712  0.6766  0.6994   0.0321    0.0182
+  H-Rep              193   0.7121+-0.0020  0.6555  0.6584  0.6493   0.0266    0.0161
+  E-Plain            129   0.7380+-0.0027  0.6783  0.6797  0.6880   0.0309    0.0167
+  E-Rep              193   0.7196+-0.0021  0.6636  0.6665  0.6574   0.0297    0.0156
+  Control-Lin        145   0.8954+-0.0005  0.7670  0.8135  0.8475   0.0404    0.0101
+
+  paired deltas Rep - Plain on test AP (positive = Rep better)
+  H-Rep - H-Plain: -0.0199, -0.0185, -0.0232, -0.0199, -0.0161  mean -0.0195
+  E-Rep - E-Plain: -0.0207, -0.0181, -0.0175, -0.0172, -0.0184  mean -0.0184
+  Note: Part B AP is comparable across arms (same labels and data);
+  Part B also differs from Part A in that Rep and Plain do NOT share a
+  deploy path off-distribution, so the comparison is the full operator.
+
+deviations: Part B uses 400 steps (task allows reducing to 400); the
+  optional H-Rep-RMS arm is omitted (same runtime as H-Rep); the change
+  signature is fixed per group because a linear head cannot detect a
+  direction-random displacement (it needs a quadratic statistic).
+figures: figures/s4_training.png, figures/s4_ap.png
+command: python s4_learning.py
+exit_code: 0
