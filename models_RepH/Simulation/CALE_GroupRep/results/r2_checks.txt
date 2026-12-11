@@ -1,0 +1,24 @@
+platform=Windows-10-10.0.19045-SP0 torch=2.9.0+cpu nla=2.3.4
+PASS lift q=1: max_err=4.263e-14 tol=1.0e-13
+PASS lift t>0: max_err=0.000e+00 tol=1.0e-12
+PASS normalize q=1: max_err=1.066e-14 tol=1.0e-12
+PASS symmetry: max_err=0.000e+00 tol=1.0e-14
+PASS self distance: max_err=0.000e+00 tol=1.0e-12
+PASS triangle (viol <=0): max_err=0.000e+00 tol=1.0e-12
+PASS chord bound: max_err=0.000e+00 tol=1.0e-12
+PASS radial+orth energy: max_err=1.705e-13 tol=1.0e-10
+PASS radial ratio pure-radial mean=1.000000 (expect 1)
+PASS AP vs brute 0: max_err=0.000e+00 tol=1.0e-12
+PASS AP ties self 0: max_err=0.000e+00 tol=1.0e-12
+PASS AP vs brute 1: max_err=0.000e+00 tol=1.0e-12
+PASS AP ties self 1: max_err=0.000e+00 tol=1.0e-12
+PASS AP vs brute 2: max_err=0.000e+00 tol=1.0e-12
+PASS AP ties self 2: max_err=0.000e+00 tol=1.0e-12
+PASS AP vs brute 3: max_err=0.000e+00 tol=1.0e-12
+PASS AP ties self 3: max_err=0.000e+00 tol=1.0e-12
+PASS AP vs brute 4: max_err=0.000e+00 tol=1.0e-12
+PASS AP ties self 4: max_err=0.000e+00 tol=1.0e-12
+PASS fp32 distance scale=1.0: max_err=4.318e-07 tol=1.0e-03
+PASS fp32 distance scale=4.0: max_err=5.195e-07 tol=1.0e-03
+PASS fp32 distance scale=8.0: max_err=7.213e-07 tol=1.0e-03
+ALL PASS

@@ -1,0 +1,9 @@
+G4 deployment cost (MAC per site, analytic counting)
+  H-Group deploy (W 320->64 + 9x8 coefs)      :    21056
+  H-Group train (W + 16x8 coefs)              :    21504
+  E-DW train (320x9 coefs)                    :     2880
+  Pixel (no aggregation)                      :        0
+
+For 64x64 map: HRA-DW3 measured 1,631,232 MAC (S14) = 398/site;
+grouped deploy 576/site = 1.45x DW3, 0.016x a 3x3 64ch conv (36,864/site).
+train/deploy coef ratio 16/9 = 1.78x on the aggregation term only.

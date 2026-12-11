@@ -1,0 +1,7 @@
+G3 fold check (static, no training)
+  branch==fold FP64       : max|d| 2.220e-16  rel 1.507e-16
+  branch==fold FP32       : max|d| 1.192e-07  rel 7.696e-08
+  kernel mass err         : 0.000e+00
+  kernels non-negative    : True
+  min q after aggregation : 1.216e+00
+  MAC/site deploy         : 72  (train 128, ratio 1.78x)

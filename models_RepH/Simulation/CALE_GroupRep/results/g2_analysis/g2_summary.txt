@@ -1,0 +1,34 @@
+G2 paired analysis (val macro AP; test set untouched)
+
+== LEVIR-CD-256 ==
+arm                         macroAP mean     std  n
+E-DW                              0.5352  0.2054  5
+E-Group-Free-Plain                0.9303  0.0063  5
+E-Group-Positive-Plain            0.9194  0.0116  5
+E-Pixel                           0.5900  0.0106  5
+H-Group-Plain                     0.9196  0.0094  5
+H-Pixel                           0.5388  0.0011  5
+== SYSU-CD-256 ==
+arm                         macroAP mean     std  n
+E-DW                              0.7588  0.0028  5
+E-Group-Free-Plain                0.7437  0.0272  5
+E-Group-Positive-Plain            0.7527  0.0071  5
+E-Pixel                           0.6568  0.0001  5
+H-Group-Plain                     0.7334  0.0058  5
+H-Pixel                           0.6576  0.0000  5
+
+== LEVIR-CD-256 paired deltas (B - A; + favors B) ==
+E-Group-Positive-Plain - H-Group-Plain: mean -0.0002  sd 0.0094  wins 2/5  min -0.0143 max +0.0151
+E-Group-Free-Plain - H-Group-Plain: mean +0.0107  sd 0.0100  wins 4/5  min -0.0088 max +0.0191
+E-DW - H-Group-Plain: mean -0.3845  sd 0.2109  wins 1/5  min -0.6081 max +0.0101
+E-Group-Free-Plain - E-Group-Positive-Plain: mean +0.0109  sd 0.0148  wins 3/5  min -0.0103 max +0.0301
+H-Pixel - H-Group-Plain: mean -0.3808  sd 0.0098  wins 0/5  min -0.3955 max -0.3710
+E-Pixel - E-Group-Positive-Plain: mean -0.3294  sd 0.0121  wins 0/5  min -0.3412 max -0.3133
+
+== SYSU-CD-256 paired deltas (B - A; + favors B) ==
+E-Group-Positive-Plain - H-Group-Plain: mean +0.0193  sd 0.0116  wins 5/5  min +0.0053 max +0.0385
+E-Group-Free-Plain - H-Group-Plain: mean +0.0104  sd 0.0267  wins 4/5  min -0.0403 max +0.0359
+E-DW - H-Group-Plain: mean +0.0254  sd 0.0050  wins 5/5  min +0.0213 max +0.0353
+E-Group-Free-Plain - E-Group-Positive-Plain: mean -0.0090  sd 0.0240  wins 2/5  min -0.0520 max +0.0148
+H-Pixel - H-Group-Plain: mean -0.0758  sd 0.0059  wins 0/5  min -0.0826 max -0.0664
+E-Pixel - E-Group-Positive-Plain: mean -0.0959  sd 0.0071  wins 0/5  min -0.1057 max -0.0870

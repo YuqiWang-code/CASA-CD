@@ -1,0 +1,41 @@
+CALE R1 re-audit summary (server run; LT=2334 seeds irrelevant, frozen encoder Run7 CTRL)
+
+1) old hyperbolic distance path is degenerate:
+   ap_geo_old / auroc_geo_old medians:
+   ('LEVIR-CD-256', 'train', 'S2'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('LEVIR-CD-256', 'train', 'S4'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('LEVIR-CD-256', 'val', 'S2'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('LEVIR-CD-256', 'val', 'S4'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('SYSU-CD-256', 'train', 'S2'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('SYSU-CD-256', 'train', 'S4'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('SYSU-CD-256', 'val', 'S2'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+   ('SYSU-CD-256', 'val', 'S4'): AP 0.0000  AUROC 0.5000  (ties_frac 1.0 => all distances identical)
+
+2) corrected metric comparison (median over pairs; S4 = 320ch):
+   ('LEVIR-CD-256', 'train', 'S2'): ap_euclid=0.311 ap_cosine=0.147 ap_geo=0.277 auroc_euclid=0.863 auroc_cosine=0.771 auroc_geo=0.861 | pairwins E20/C6/G2 n40
+   ('LEVIR-CD-256', 'train', 'S4'): ap_euclid=0.631 ap_cosine=0.158 ap_geo=0.572 auroc_euclid=0.965 auroc_cosine=0.688 auroc_geo=0.955 | pairwins E23/C1/G2 n40
+   ('LEVIR-CD-256', 'val', 'S2'): ap_euclid=0.063 ap_cosine=0.085 ap_geo=0.062 auroc_euclid=0.773 auroc_cosine=0.734 auroc_geo=0.757 | pairwins E4/C5/G1 n16
+   ('LEVIR-CD-256', 'val', 'S4'): ap_euclid=0.500 ap_cosine=0.087 ap_geo=0.500 auroc_euclid=0.968 auroc_cosine=0.620 auroc_geo=0.960 | pairwins E3/C1/G3 n16
+   ('SYSU-CD-256', 'train', 'S2'): ap_euclid=0.419 ap_cosine=0.447 ap_geo=0.425 auroc_euclid=0.861 auroc_cosine=0.817 auroc_geo=0.856 | pairwins E11/C18/G11 n40
+   ('SYSU-CD-256', 'train', 'S4'): ap_euclid=0.856 ap_cosine=0.787 ap_geo=0.892 auroc_euclid=0.977 auroc_cosine=0.959 auroc_geo=0.983 | pairwins E18/C7/G13 n40
+   ('SYSU-CD-256', 'val', 'S2'): ap_euclid=0.433 ap_cosine=0.327 ap_geo=0.393 auroc_euclid=0.883 auroc_cosine=0.803 auroc_geo=0.878 | pairwins E11/C2/G3 n16
+   ('SYSU-CD-256', 'val', 'S4'): ap_euclid=0.912 ap_cosine=0.954 ap_geo=0.964 auroc_euclid=0.987 auroc_cosine=0.993 auroc_geo=0.992 | pairwins E6/C5/G2 n16
+
+3) label-based feature statistics (median):
+   ('LEVIR-CD-256', 'train', 'S2'): rho50=2.12 dnorm chg=7.10 unch=4.93 ratio=1.44 radial chg=0.248 unch=0.102
+   ('LEVIR-CD-256', 'train', 'S4'): rho50=1.14 dnorm chg=5.37 unch=2.49 ratio=2.16 radial chg=0.700 unch=0.235
+   ('LEVIR-CD-256', 'val', 'S2'): rho50=2.15 dnorm chg=6.33 unch=4.93 ratio=1.28 radial chg=0.159 unch=0.070
+   ('LEVIR-CD-256', 'val', 'S4'): rho50=1.20 dnorm chg=5.30 unch=2.64 ratio=2.01 radial chg=0.363 unch=0.203
+   ('SYSU-CD-256', 'train', 'S2'): rho50=2.05 dnorm chg=6.12 unch=4.40 ratio=1.39 radial chg=0.108 unch=0.063
+   ('SYSU-CD-256', 'train', 'S4'): rho50=1.72 dnorm chg=5.17 unch=2.62 ratio=1.97 radial chg=0.230 unch=0.147
+   ('SYSU-CD-256', 'val', 'S2'): rho50=2.03 dnorm chg=6.39 unch=4.44 ratio=1.44 radial chg=0.131 unch=0.062
+   ('SYSU-CD-256', 'val', 'S4'): rho50=1.76 dnorm chg=5.45 unch=2.45 ratio=2.23 radial chg=0.190 unch=0.121
+
+4) contradiction reproduction (SYSU 00000):
+   SYSU-CD-256/train/S4: old AP 0.000 AUROC 0.500; corrected AP 0.854 AUROC 0.988; ties=1.00
+   SYSU-CD-256/train/S2: old AP 0.000 AUROC 0.500; corrected AP 0.546 AUROC 0.941; ties=1.00
+
+Consequences: (a) all old hyperbolic numbers (S13/LR6-A) are invalid samples of a degenerate operator;
+(b) the "background drift dominates" claim is false at site level - changed sites show 1.4-2.2x larger feature differences;
+(c) with correct geometry, Euclidean and Lorentz distance are statistically indistinguishable at frozen features;
+    cosine distance is consistently worse. No evidence of a geometry advantage in R1.
