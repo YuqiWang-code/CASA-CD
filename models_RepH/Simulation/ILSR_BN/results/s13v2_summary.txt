@@ -1,0 +1,80 @@
+S13-v2 汇总（qmode=t，中位数）
+==============================================================================
+
+一、各臂总体（全部 48 组/臂；LOGREG 48 组）
+arm             median AP   mean AP  median AUROC  collapse(<0.3)
+LOGREG              0.138     0.141         0.521              48
+E-Base              0.964     0.953         0.987               0
+H-Base              0.943     0.893         0.977               3
+H-Plain             0.946     0.887         0.979               3
+H-Rep               0.943     0.909         0.979               2
+H-Rep-BN            0.932     0.920         0.974               0
+H-Rep-Frozen        0.947     0.935         0.980               1
+
+二、逐工况×维度（median test AUPRC）
+  regime noise=0.3, amp=0.5
+         E-Base       H-Base      H-Plain        H-Rep     H-Rep-BN H-Rep-Frozen
+d=8         1.000        1.000        1.000        1.000        1.000        1.000
+d=16        1.000        1.000        0.999        1.000        1.000        1.000
+d=32        0.846        0.904        0.947        0.931        0.779        0.946
+  regime noise=0.8, amp=0.35
+         E-Base       H-Base      H-Plain        H-Rep     H-Rep-BN H-Rep-Frozen
+d=8         0.944        0.920        0.933        0.926        0.929        0.938
+d=16        0.992        0.992        0.992        0.990        0.990        0.992
+d=32        0.960        0.935        0.938        0.939        0.865        0.928
+  regime noise=0.8, amp=0.7
+         E-Base       H-Base      H-Plain        H-Rep     H-Rep-BN H-Rep-Frozen
+d=8         0.931        0.923        0.208        0.520        0.930        0.910
+d=16        0.990        0.981        0.990        0.990        0.990        0.989
+d=32        0.942        0.944        0.920        0.901        0.816        0.922
+  regime noise=0.95, amp=0.35
+         E-Base       H-Base      H-Plain        H-Rep     H-Rep-BN H-Rep-Frozen
+d=8         0.881        0.839        0.867        0.861        0.866        0.868
+d=16        0.978        0.975        0.978        0.977        0.971        0.975
+d=32        0.965        0.948        0.942        0.938        0.911        0.944
+
+三、配对差（同 d/噪声/变化强度/种子，Δ = A − B）
+  H-Rep         − E-Base         n=48  mean -0.044  sd 0.171  median -0.004
+  H-Base        − E-Base         n=48  mean -0.060  sd 0.212  median -0.006
+  H-Plain       − H-Rep          n=48  mean -0.022  sd 0.157  median +0.001
+  H-Rep-BN      − H-Rep          n=48  mean +0.011  sd 0.180  median -0.004
+  H-Rep-Frozen  − H-Rep-BN       n=48  mean +0.016  sd 0.120  median +0.004
+  H-Rep-BN      − E-Base         n=48  mean -0.033  sd 0.048  median -0.011
+  H-Rep-BN      − H-Base         n=48  mean +0.026  sd 0.223  median -0.003
+
+四、退化（test AUPRC < 0.3）明细
+  LOGREG: noise=0.3 amp=0.5 d=8 seed=11 AP=0.140; noise=0.3 amp=0.5 d=8 seed=12 AP=0.167; noise=0.3 amp=0.5 d=8 seed=13 AP=0.149; noise=0.3 amp=0.5 d=8 seed=14 AP=0.117; noise=0.8 amp=0.35 d=8 seed=11 AP=0.156; noise=0.8 amp=0.35 d=8 seed=12 AP=0.101; noise=0.8 amp=0.35 d=8 seed=13 AP=0.124; noise=0.8 amp=0.35 d=8 seed=14 AP=0.111; noise=0.8 amp=0.7 d=8 seed=11 AP=0.206; noise=0.8 amp=0.7 d=8 seed=12 AP=0.202; noise=0.8 amp=0.7 d=8 seed=13 AP=0.161; noise=0.8 amp=0.7 d=8 seed=14 AP=0.161; noise=0.95 amp=0.35 d=8 seed=11 AP=0.147; noise=0.95 amp=0.35 d=8 seed=12 AP=0.100; noise=0.95 amp=0.35 d=8 seed=13 AP=0.109; noise=0.95 amp=0.35 d=8 seed=14 AP=0.112; noise=0.3 amp=0.5 d=16 seed=11 AP=0.148; noise=0.3 amp=0.5 d=16 seed=12 AP=0.131; noise=0.3 amp=0.5 d=16 seed=13 AP=0.161; noise=0.3 amp=0.5 d=16 seed=14 AP=0.131; noise=0.8 amp=0.35 d=16 seed=11 AP=0.160; noise=0.8 amp=0.35 d=16 seed=12 AP=0.132; noise=0.8 amp=0.35 d=16 seed=13 AP=0.124; noise=0.8 amp=0.35 d=16 seed=14 AP=0.125; noise=0.8 amp=0.7 d=16 seed=11 AP=0.232; noise=0.8 amp=0.7 d=16 seed=12 AP=0.172; noise=0.8 amp=0.7 d=16 seed=13 AP=0.145; noise=0.8 amp=0.7 d=16 seed=14 AP=0.141; noise=0.95 amp=0.35 d=16 seed=11 AP=0.150; noise=0.95 amp=0.35 d=16 seed=12 AP=0.123; noise=0.95 amp=0.35 d=16 seed=13 AP=0.136; noise=0.95 amp=0.35 d=16 seed=14 AP=0.143; noise=0.3 amp=0.5 d=32 seed=11 AP=0.154; noise=0.3 amp=0.5 d=32 seed=12 AP=0.124; noise=0.3 amp=0.5 d=32 seed=13 AP=0.152; noise=0.3 amp=0.5 d=32 seed=14 AP=0.122; noise=0.8 amp=0.35 d=32 seed=11 AP=0.129; noise=0.8 amp=0.35 d=32 seed=12 AP=0.128; noise=0.8 amp=0.35 d=32 seed=13 AP=0.139; noise=0.8 amp=0.35 d=32 seed=14 AP=0.124; noise=0.8 amp=0.7 d=32 seed=11 AP=0.145; noise=0.8 amp=0.7 d=32 seed=12 AP=0.121; noise=0.8 amp=0.7 d=32 seed=13 AP=0.142; noise=0.8 amp=0.7 d=32 seed=14 AP=0.122; noise=0.95 amp=0.35 d=32 seed=11 AP=0.131; noise=0.95 amp=0.35 d=32 seed=12 AP=0.125; noise=0.95 amp=0.35 d=32 seed=13 AP=0.142; noise=0.95 amp=0.35 d=32 seed=14 AP=0.126
+  E-Base: 无
+  H-Base: noise=0.3 amp=0.5 d=8 seed=13 AP=0.116; noise=0.8 amp=0.35 d=8 seed=13 AP=0.117; noise=0.8 amp=0.7 d=16 seed=14 AP=0.114
+  H-Plain: noise=0.8 amp=0.7 d=8 seed=12 AP=0.291; noise=0.8 amp=0.7 d=8 seed=13 AP=0.105; noise=0.8 amp=0.7 d=8 seed=14 AP=0.124
+  H-Rep: noise=0.8 amp=0.7 d=8 seed=12 AP=0.111; noise=0.8 amp=0.7 d=8 seed=13 AP=0.122
+  H-Rep-BN: 无
+  H-Rep-Frozen: noise=0.8 amp=0.7 d=8 seed=13 AP=0.222
+
+五、几何与部署指标（qmode=t）
+  H-Plain        fold_abs 0.00e+00  fold_rel 0.00e+00  legality 1.000  contraction 1.000  attn_acc 0.940
+  H-Rep          fold_abs 1.04e-13  fold_rel 1.68e-14  legality 1.000  contraction 1.000  attn_acc 0.953
+  H-Rep-BN       fold_abs 1.31e-13  fold_rel 2.03e-14  legality 1.000  contraction 0.999  attn_acc 0.924
+  H-Rep-Frozen   fold_abs 1.19e-13  fold_rel 1.81e-14  legality 1.000  contraction 1.000  attn_acc 0.956
+
+六、查询输入消融（qmode=d/td，仅 E-Base/H-Base 各 8 组）
+  E-Base   qmode=t   median AP 0.964
+  E-Base   qmode=d   median AP 0.129
+  E-Base   qmode=td  median AP 0.971
+  H-Base   qmode=t   median AP 0.943
+  H-Base   qmode=d   median AP nan
+  H-Base   qmode=td  median AP nan
+
+七、阳性对照（逐站点逻辑回归，[F_A;F_B] 输入）
+  d=8   median test AP 0.144  F1 0.213
+  d=16  median test AP 0.142  F1 0.213
+  d=32  median test AP 0.128  F1 0.207
+
+八、弱变化召回与伪变化误检（qmode=t，中位数）
+  LOGREG         recall_weak 0.515  pseudo_fpr 0.499
+  E-Base         recall_weak 0.935  pseudo_fpr 0.006
+  H-Base         recall_weak 0.917  pseudo_fpr 0.009
+  H-Plain        recall_weak 0.927  pseudo_fpr 0.008
+  H-Rep          recall_weak 0.915  pseudo_fpr 0.008
+  H-Rep-BN       recall_weak 0.892  pseudo_fpr 0.012
+  H-Rep-Frozen   recall_weak 0.927  pseudo_fpr 0.008

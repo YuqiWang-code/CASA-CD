@@ -12,7 +12,8 @@ runs = {fullfile(BASE,'repvgg','run_repvgg.m'), 'v1 向量层折叠等价 (run_r
         fullfile(BASE,'ILSR_BN','experiments','s10_geometry.m'),    'ILSR-BN S10 几何审计';
         fullfile(BASE,'ILSR_BN','experiments','s10b_degeneracy.m'), 'ILSR-BN S10b 合成退化';
         fullfile(BASE,'ILSR_BN','experiments','s13_retrieval.m'), 'ILSR-BN S13 检索读出';
-        fullfile(BASE,'ILSR_BN','experiments','s14_cost.m'),      'ILSR-BN S14 部署成本'};
+        fullfile(BASE,'ILSR_BN','experiments','s14_cost.m'),      'ILSR-BN S14 部署成本';
+        fullfile(BASE,'ILSR_BN','s13v2','s13v2_run.m'),           'ILSR-BN S13-v2 学习型 Q/K 检索'};
 for k = 1:size(runs,1)
     fprintf(1, '\n======== 运行 %s ========\n', runs{k,2});
     t0 = tic;

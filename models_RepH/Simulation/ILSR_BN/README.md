@@ -1,49 +1,62 @@
-# ILSR_BN —— 双曲维里-约翰逊型 BN 式重参数化：仿真目录
+# ILSR-BN 仿真（models_RepH/Simulation/ILSR_BN）
 
-本目录实现 `models_RepH/docs/temporary/ILSR/ILSR-BN_MATLAB_研究与仿真实验方案.md` 的仿真部分（S9–S14）。
-**只做仿真，不改 `models_RepH/Code/`，不接服务器训练。**
+ILSR-BN 方案（partial centring + foldable Lorentz branches）的 MATLAB 仿真套件。
+方案文档：`models_RepH/docs/temporary/ILSR/ILSR-BN_MATLAB_研究与仿真实验方案.md`；
+结论文档：`models_RepH/docs/temporary/ILSR/ILSR-BN_仿真结论.md`、`ILSR-BN_S13-v2_学习型QK检索实验.md`。
 
-## 结构
+## 目录
 
 ```
-ILSR_BN/
-├── core/            # 几何原语与公共函数（22 个 .m）
-│   ├── gen_lorentz_batch.m, center_boost.m, partial_center.m
-│   ├── normalize_checked.m, ilsrbn_forward.m, ilsrbn_backward.m, ilsrbn_fold.m
-│   ├── group_forward.m, group_backward.m, build_arm.m, finalize_stats.m
-│   ├── train_arm.m, adam_init.m, adam_step.m, pack_params.m, pack_grads.m, unpack_params.m
-│   └── pair_loss.m, euclid_forward.m, euclid_backward.m, cone_certify.m
-├── experiments/     # s10_geometry.m, s10b_degeneracy.m, s11_ablation.m, s13_retrieval.m, s14_cost.m
-├── results/         # CSV + summary（见下表）
-└── audit/           # S9 审计与修正（legacy replay / DOF 匹配 / state-aware 检索复算）
+core/         复用的几何/训练核心（Lorentz 提升、boost 指数、ILSR 前向/折叠/校准、导引统计）
+experiments/  S9 / S10 / S10b / S11 / S13 / S14 实验脚本（MATLAB，运行于 R2022a）
+s13v2/        S13-v2 学习型 Q/K 检索实验（Python，torch CPU/GPU）
+results/      CSV 与 summary（s9_runs.csv … s14_cost.csv, s13v2_runs.csv）
+figures/      PNG 图
+audit/        代码审计记录
 ```
-
-## 结果一览
-
-| 实验 | 文件 | 关键读数 |
-|---|---|---|
-| S10 几何审计（72 配置） | `results/s10_geometry.csv` / `s10_summary.txt` | 折叠相对差 ≤ **7.68e-16**；FP32 ≤ 3.67e-7；`frozen_dep≡0` |
-| S10b 合成退化研究 | `results/s10b_degeneracy.csv` | shared/η=1 去中心差 **2.2e-16**；distinct/η=1 0.076–0.135 |
-| S11 训练消融（72 行） | `results/s11_runs.csv` | H-Rep rel 0.711–0.718；自由矩阵 0.998 但 fold 0.31–0.41 |
-| S13 检索读出 | `results/s13_retrieval.csv` | 固定投影 AUROC 0.477–0.514（随机） |
-| S14 部署与统计 | `results/s14_cost.csv` / `s14_summary.txt` | 参数 1.83–1.94×、MAC 4×、耗时 3.3–4.8× |
-
-完整结论：`models_RepH/docs/temporary/ILSR/ILSR-BN_仿真结论.md`
 
 ## 复现
 
+MATLAB（任一实验）：
+
 ```bash
-cd models_RepH/Simulation/ILSR_BN/experiments
-"D:/matlab/R2022a/bin/matlab.exe" -batch "s10_geometry"
-"D:/matlab/R2022a/bin/matlab.exe" -batch "s10b_degeneracy"
-"D:/matlab/R2022a/bin/matlab.exe" -batch "s11_ablation"
-"D:/matlab/R2022a/bin/matlab.exe" -batch "s13_retrieval"
-"D:/matlab/R2022a/bin/matlab.exe" -batch "s14_cost"
+cd "F:/Code_Repositories_2/CursorCode/CASA-CD/models_RepH/Simulation/ILSR_BN/experiments"
+"D:/matlab/R2022a/bin/matlab.exe" -batch "s9_forward"
 ```
 
-## 约定
+Python（S13-v2）：
 
-- 合法点：`q(x)=t^2-|x_s|^2>0` 且 `t>0`；双曲面归一 `N(x)=sqrt(m)/2*N_col(x)`。
-- 损失：双曲臂用 `-q(D)`（有界平方距离）；欧氏臂用坐标 MSE。
-- 冻结统计：`finalize_stats` 只给 η>0 支路填 `rbar`；`fold` 要求统计已冻结。
-- 只读依赖：`../ILSR/core`（`exp_map`、`lorentz_metric`、`diag_metric` 等原语）。
+```bash
+cd "F:/Code_Repositories_2/CursorCode/CASA-CD/models_RepH/Simulation/ILSR_BN/s13v2"
+python run_grid.py            # 网格
+python analyze_s13v2.py       # 汇总
+python plot_s13v2.py          # 图
+```
+
+或从 `models_RepH/Simulation/run_all.m` 统一调用（含 ILSR v1 与 ILSR-BN 各实验）。
+
+## 结果约定
+
+- 折叠一致性阈值：FP64 严格（≤1e-10），FP32 复核观察量级；部署口径按 fp32 评估。
+- 导引统计一律仅用 `F_A/F_B`（无标签）；`test_*` 指标独立于选阈值（验证集选阈）。
+- 时间测量：`timeit` 中位数，再取 3 次最小值（共享主机有背景负载）。
+
+## 结果表（S13-v2，2026-12-11）
+
+合成变化判别（352 组主网格 + 48 组对照；median test AUPRC，48 组/臂）：
+
+| arm | median AP | mean AP | 塌缩(<0.3) |
+|---|---|---|---|
+| LOGREG（逐像素对照） | 0.138 | 0.141 | 48/48 |
+| LOGP-PROTO（逐像素 + 类原型） | 0.286 | 0.320 | — |
+| POOL-DIFF（非学习池化） | 0.127 | 0.128 | — |
+| E-Base | **0.964** | **0.953** | 0 |
+| H-Base | 0.943 | 0.893 | 3 |
+| H-Plain | 0.946 | 0.887 | 3 |
+| H-Rep | 0.943 | 0.909 | 2 |
+| H-Rep-BN | 0.932 | 0.920 | **0** |
+| H-Rep-Frozen | 0.947 | 0.935 | 1 |
+
+- 几何无系统收益（H-Rep − E-Base 配对中位 −0.004）；BN 只补稳定性（无塌缩）且在高维 d=32 变差；冻结统计 ≥ 动态批统计（+0.016）。
+- 折叠：H-Rep/BN/Frozen 相对误差中位 1.7–2.0×10⁻¹⁴、legality 1.000、等距（收缩率 1.000）。
+- 结论：按用户决策矩阵属「可学习投影有效、ILSR-BN 无独立额外收益 → 停止当前 ILSR-BN」。详见 `docs/temporary/ILSR/ILSR-BN_S13-v2_学习型QK检索实验.md`。

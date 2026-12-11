@@ -1,0 +1,47 @@
+nohup: ignoring input
+64 runs
+F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\s13v2.py:63: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  if float(s) < 1e-8:
+F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\s13v2.py:63: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  if float(s) < 1e-8:
+F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\s13v2.py:63: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  if float(s) < 1e-8:
+F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\s13v2.py:63: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  if float(s) < 1e-8:
+8/64 done, 1.0 min
+F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\s13v2.py:63: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  if float(s) < 1e-8:
+F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\s13v2.py:63: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  if float(s) < 1e-8:
+multiprocessing.pool.RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "C:\Python314\Lib\multiprocessing\pool.py", line 125, in worker
+    result = (True, func(*args, **kwds))
+                    ~~~~^^^^^^^^^^^^^^^
+  File "F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\qmode_controls.py", line 56, in work
+    r = proto_logreg(t['d'], t['noise'], t['amp'], t['seed'])
+  File "F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\qmode_controls.py", line 34, in proto_logreg
+    loss = bce(W(feats(tr, i)).squeeze(1), tr['y'][i]); loss.backward(); opt.step()
+                 ~~~~~^^^^^^^
+  File "F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\qmode_controls.py", line 30, in feats
+    back = ds['FB'][i] - proto.t()
+           ~~~~~~~~~~~~^~~~~~~~~~~
+RuntimeError: The size of tensor a (192) must match the size of tensor b (8) at non-singleton dimension 1
+"""
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "F:\Code_Repositories_2\CursorCode\CASA-CD\models_RepH\Simulation\ILSR_BN\s13v2\qmode_controls.py", line 79, in <module>
+    for k, r in enumerate(pool.imap_unordered(work, ts), 1):
+                ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\multiprocessing\pool.py", line 873, in next
+    raise value
+RuntimeError: The size of tensor a (192) must match the size of tensor b (8) at non-singleton dimension 1
