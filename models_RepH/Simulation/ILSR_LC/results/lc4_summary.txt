@@ -1,0 +1,10 @@
+LC4 RepVGG-style learning check: 7 arms x 5 paired seeds, 600 Adam steps, d=8, 32x32
+E-Plain          test_mse=1.4344e+00 (+-3.21e-04) avoid=0.421 interp_gain=0.4300 gen_gap=-0.004
+E-Rep-LC         test_mse=1.4338e+00 (+-1.12e-04) avoid=0.421 interp_gain=0.4301 gen_gap=-0.004
+H-Plain-LC       test_mse=2.4375e+00 (+-1.20e-01) avoid=0.716 interp_gain=0.1953 gen_gap=-0.004
+H-Rep-LC         test_mse=2.2607e+00 (+-1.36e-04) avoid=0.664 interp_gain=0.2509 gen_gap=-0.004
+H-Rep-Init       test_mse=2.2650e+00 (+-2.27e-01) avoid=0.665 interp_gain=0.2493 gen_gap=-0.004
+H-Rep-Common     test_mse=1.4537e+00 (+-2.57e-05) avoid=0.427 interp_gain=0.4102 gen_gap=-0.004
+H-Rep-Duplicate  test_mse=1.4537e+00 (+-1.47e-05) avoid=0.427 interp_gain=0.4103 gen_gap=-0.004
+H-Rep-LC - H-Plain-LC per seed: [-0.183 -0.154 -0.173 -0.263 -0.11] | mean -1.77e-01 wins 0/5
+E-Rep-LC - E-Plain per seed: [-0.000804 -0.000504 -0.000568 -0.000359 -0.00116] | mean -6.79e-04 wins 5/5

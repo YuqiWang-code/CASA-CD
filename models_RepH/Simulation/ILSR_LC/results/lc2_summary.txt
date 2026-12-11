@@ -1,0 +1,11 @@
+LC2 strict folding (doc §9.4)
+FP64 exp-vs-fold (radius<=2, n=324): max abs=3.553e-14 max rel=7.389e-15
+FP64 exp-vs-fold (high radius, n=54): max abs=1.585e-12 max rel=9.763e-14
+exp explicit-vs-raw: max abs=1.332e-15
+FP32 native exp-vs-fold: max abs=1.431e-06  max rel=6.779e-07
+FP32 coords / FP64 accumulate: max abs=1.431e-06
+min q(S)=1.600e-23   min q(Y)=9.999e-01   legality failures=0/1134
+padding (expanded vs folded): 5/replicate=8.882e-16  5/zero=3.483e-01  5/origin=8.941e-02  9/replicate=1.332e-15  9/zero=3.000e-01  9/origin=7.907e-02  
+neg controls: no_mass_restore=1.886e-01  wrong_h_kernel_const_spatial_norm=5.000e-02  illegal_kernel_single_offset_min_q=-3.424e+01  padding_mismatch=2.144e-01  dynamic_weight_vs_fixed=2.931e-01  
+gradcheck (explicit): eps=1e-5..1e-7 max rel err=2.165e-06
+gradcheck (folded path) eps=1e-6 max abs err=2.340e-09

@@ -1,0 +1,14 @@
+addpath(genpath('..'));
+rng(2024); d=8; H=32; W=32;
+z=0.15*randn(d,H,W); z(:,:,1:16)=z(:,:,1:16)+0.6*[1;zeros(d-1,1)];
+X=lorentz_lift(reshape(z,d,H,W));
+prm.theta_c=inv_softplus(0.025*ones(3,3)); prm.theta_c(2,2)=inv_softplus(0.30);
+prm.theta_h=inv_softplus(0.025*[1 1]); prm.theta_v=inv_softplus(0.025*[1 1]); prm.theta_i=inv_softplus(0.30);
+co=lc_coefficients(prm);
+[Y,~,br,ms,S]=lc_forward_expanded(X,co);
+rH=atanh(vecnorm(br{2}(2:end,:,:),2,1)./br{2}(1,:,:));
+rV=atanh(vecnorm(br{3}(2:end,:,:),2,1)./br{3}(1,:,:));
+fprintf('mean rH left=%.3e  mean rV left=%.3e\n', mean(rH(:,1:14),'all'), mean(rV(:,1:14),'all'));
+fprintf('col16: rH=%.3e rV=%.3e\n', rH(16,16), rV(16,16));
+fprintf('S2 spatial max=%.3e  m2 range=[%.3e %.3e]\n', max(vecnorm(S{2}(2:end,:,:),2,1),[],'all'), min(ms{2}(:)), max(ms{2}(:)));
+fprintf('br2 z max=%.3e\n', max(vecnorm(br{2}(2:end,:,:),2,1),[],'all'));

@@ -1,0 +1,8 @@
+LC5 synthetic change detection: 5 arms x 3 seeds, 200 Adam steps, d=8, 32x32; AP threshold-free; F1/weak/pseudo at logit>0 (uncalibrated)
+Pixel-D      AP=0.369 (+-0.000) F1=0.000 weak_recall=0.000 pseudo_fpr=0.000
+Local-D      AP=0.618 (+-0.031) F1=0.046 weak_recall=0.000 pseudo_fpr=0.025
+E-Plain      AP=0.294 (+-0.061) F1=0.000 weak_recall=0.000 pseudo_fpr=0.000
+H-Plain-LC   AP=0.156 (+-0.086) F1=0.000 weak_recall=0.000 pseudo_fpr=0.000
+H-Rep-LC     AP=0.256 (+-0.028) F1=0.000 weak_recall=0.000 pseudo_fpr=0.000
+H-Rep-LC - H-Plain-LC AP per seed: [0.121, 0.01, 0.167] mean 9.942e-02 wins 3/3
+positive controls: Pixel-D AP=0.369 Local-D AP=0.618

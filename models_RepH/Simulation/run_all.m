@@ -13,7 +13,12 @@ runs = {fullfile(BASE,'repvgg','run_repvgg.m'), 'v1 向量层折叠等价 (run_r
         fullfile(BASE,'ILSR_BN','experiments','s10b_degeneracy.m'), 'ILSR-BN S10b 合成退化';
         fullfile(BASE,'ILSR_BN','experiments','s13_retrieval.m'), 'ILSR-BN S13 检索读出';
         fullfile(BASE,'ILSR_BN','experiments','s14_cost.m'),      'ILSR-BN S14 部署成本';
-        fullfile(BASE,'ILSR_BN','s13v2','s13v2_run.m'),           'ILSR-BN S13-v2 学习型 Q/K 检索'};
+        fullfile(BASE,'ILSR_BN','s13v2','s13v2_run.m'),           'ILSR-BN S13-v2 学习型 Q/K 检索';
+        fullfile(BASE,'ILSR_LC','experiments','lc1_geometry.m'),  'ILSR-LC LC1 几何与对比响应';
+        fullfile(BASE,'ILSR_LC','experiments','lc2_fold.m'),      'ILSR-LC LC2 严格折叠';
+        fullfile(BASE,'ILSR_LC','experiments','lc3_response.m'),  'ILSR-LC LC3 方向与质量';
+        fullfile(BASE,'ILSR_LC','experiments','lc4_learning.m'),  'ILSR-LC LC4 RepVGG 训练';
+        fullfile(BASE,'ILSR_LC','experiments','lc5_change_task.m'),'ILSR-LC LC5 变化检测'};
 for k = 1:size(runs,1)
     fprintf(1, '\n======== 运行 %s ========\n', runs{k,2});
     t0 = tic;
