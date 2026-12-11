@@ -82,7 +82,7 @@ Z = LGR(T, alpha)                            # 只有最细尺度
 
 **PART A 教师核回收**（教师 = 设计定义的 deploy 路径，固定零和核 K*；学生与教师共享有效部署核起点，只差参数化）：
 - 5 seed 均值：H-Plain NMSE 7.8e-27 / kernel_err 3.1e-13；H-Rep 1.8e-25 / 9.1e-13；E-Plain 7.3e-29 / 3.7e-14；E-Rep 1.3e-28 / 2.0e-14。
-- 配对 delta（Rep − Plain，负=Rep 好）：H mean +1.67e-25；E mean +5.8e-29 → **Rep 不优于 Plain**；Plain 与 Rep 都能精确表示教师，delta 只反映优化效应，不是容量差异。
+- 配对 delta（Rep − Plain，负=Rep 好）：H mean +1.67e-25；E mean +5.8e-29 → **Rep 不优于 Plain**；Plain 与 Rep 都能精确表示教师，delta 只反映优化效应，不是容量差异（H-Rep 达到 NMSE<1e-6 需 140 步 vs Plain 100 步，略慢）。
 
 **PART B 合成变化检测**（16×16、G=8、D=8、400 步、5 配对 seed；chance AP = 正样本率 0.0469）：
 
