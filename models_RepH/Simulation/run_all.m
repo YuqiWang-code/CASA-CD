@@ -1,12 +1,18 @@
-%% run_all.m —— 一键运行 v1 + v2 全部仿真（失败不中断，最后汇总状态）
-clearvars -g; clc; close all;
+%% run_all.m —— 一键运行 v1 + v2 + ILSR-BN 全部仿真（失败不中断，最后汇总状态）
+%% 注：ILSR-BN 的 S11 训练消融约 30 分钟，未放入一键流程（见 ILSR_BN/README.md）。
+clear; clc; close all;
 BASE = fileparts(mfilename('fullpath'));
 addpath(genpath(BASE));
 results = {};
 runs = {fullfile(BASE,'repvgg','run_repvgg.m'), 'v1 向量层折叠等价 (run_repvgg)';
         fullfile(BASE,'conv','run_conv.m'),           '任务2 切空间卷积 (run_conv)';
+        fullfile(BASE,'expand','run_expand.m'),       'v3 LRepExpand 可合并性/参数比/折叠/知识 (run_expand)';
         fullfile(BASE,'training','run_training_ablation.m'), '任务1 训练收益消融 (run_training_ablation)';
-        fullfile(BASE,'training','run_repopt.m'),     '任务3 LRepOpt (run_repopt)'};
+        fullfile(BASE,'training','run_repopt.m'),     '任务3 LRepOpt (run_repopt)';
+        fullfile(BASE,'ILSR_BN','experiments','s10_geometry.m'),    'ILSR-BN S10 几何审计';
+        fullfile(BASE,'ILSR_BN','experiments','s10b_degeneracy.m'), 'ILSR-BN S10b 合成退化';
+        fullfile(BASE,'ILSR_BN','experiments','s13_retrieval.m'), 'ILSR-BN S13 检索读出';
+        fullfile(BASE,'ILSR_BN','experiments','s14_cost.m'),      'ILSR-BN S14 部署成本'};
 for k = 1:size(runs,1)
     fprintf(1, '\n======== 运行 %s ========\n', runs{k,2});
     t0 = tic;

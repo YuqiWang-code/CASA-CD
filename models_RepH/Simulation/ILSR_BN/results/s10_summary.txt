@@ -1,0 +1,84 @@
+S10 geometry audit (2026-12-11 15:49:56)
+fold_rel  : ||Y_eval - N(M X)||_inf / ||Y_eval||_inf   (double)
+batchdep  : ||Y(x | batch A) - Y(x | batch B)|| after normalisation (train stats)
+frozen_dep: same with statistics frozen at calibration (must be 0)
+fp32_abs  : ||Y_fold(single) - Y_fold(double)||_inf
+
+d= 4 eta=0.0 shared   equal   nb=16 | fold 1.7e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.2e-07
+d= 4 eta=0.0 shared   equal   nb=32 | fold 3.3e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.2e-07
+d= 4 eta=0.0 shared   equal   nb=64 | fold 3.2e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.7e-07
+d= 4 eta=0.0 shared   learned nb=16 | fold 2.6e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.2e-07
+d= 4 eta=0.0 shared   learned nb=32 | fold 2.4e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.7e-07
+d= 4 eta=0.0 shared   learned nb=64 | fold 3.3e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.8e-07
+d= 4 eta=0.0 distinct equal   nb=16 | fold 8.6e-17 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.0e-07
+d= 4 eta=0.0 distinct equal   nb=32 | fold 3.2e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.9e-07
+d= 4 eta=0.0 distinct equal   nb=64 | fold 3.3e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.7e-07
+d= 4 eta=0.0 distinct learned nb=16 | fold 1.8e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.9e-07
+d= 4 eta=0.0 distinct learned nb=32 | fold 3.2e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.5e-07
+d= 4 eta=0.0 distinct learned nb=64 | fold 3.4e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.7e-07
+d= 4 eta=0.5 shared   equal   nb=16 | fold 3.4e-16 | train-vs-eval 3.8e-02 | batchdep 6.8e-02 | frozen 0.0e+00 | fp32 1.8e-07
+d= 4 eta=0.5 shared   equal   nb=32 | fold 6.6e-16 | train-vs-eval 2.1e-02 | batchdep 3.5e-02 | frozen 0.0e+00 | fp32 2.3e-07
+d= 4 eta=0.5 shared   equal   nb=64 | fold 3.3e-16 | train-vs-eval 1.8e-02 | batchdep 2.3e-02 | frozen 0.0e+00 | fp32 2.3e-07
+d= 4 eta=0.5 shared   learned nb=16 | fold 3.4e-16 | train-vs-eval 5.4e-02 | batchdep 5.0e-02 | frozen 0.0e+00 | fp32 1.6e-07
+d= 4 eta=0.5 shared   learned nb=32 | fold 3.5e-16 | train-vs-eval 2.6e-02 | batchdep 3.7e-02 | frozen 0.0e+00 | fp32 1.6e-07
+d= 4 eta=0.5 shared   learned nb=64 | fold 3.4e-16 | train-vs-eval 9.0e-03 | batchdep 4.8e-02 | frozen 0.0e+00 | fp32 2.0e-07
+d= 4 eta=0.5 distinct equal   nb=16 | fold 3.4e-16 | train-vs-eval 5.6e-02 | batchdep 5.2e-02 | frozen 0.0e+00 | fp32 2.0e-07
+d= 4 eta=0.5 distinct equal   nb=32 | fold 1.7e-16 | train-vs-eval 3.2e-02 | batchdep 4.7e-02 | frozen 0.0e+00 | fp32 2.0e-07
+d= 4 eta=0.5 distinct equal   nb=64 | fold 3.4e-16 | train-vs-eval 9.6e-03 | batchdep 4.8e-02 | frozen 0.0e+00 | fp32 2.6e-07
+d= 4 eta=0.5 distinct learned nb=16 | fold 3.3e-16 | train-vs-eval 1.8e-02 | batchdep 5.8e-02 | frozen 0.0e+00 | fp32 2.6e-07
+d= 4 eta=0.5 distinct learned nb=32 | fold 3.4e-16 | train-vs-eval 4.0e-02 | batchdep 2.8e-02 | frozen 0.0e+00 | fp32 2.3e-07
+d= 4 eta=0.5 distinct learned nb=64 | fold 3.2e-16 | train-vs-eval 2.0e-02 | batchdep 2.0e-02 | frozen 0.0e+00 | fp32 2.2e-07
+d= 4 eta=1.0 shared   equal   nb=16 | fold 3.2e-16 | train-vs-eval 7.1e-02 | batchdep 1.3e-01 | frozen 0.0e+00 | fp32 2.3e-07
+d= 4 eta=1.0 shared   equal   nb=32 | fold 3.4e-16 | train-vs-eval 8.8e-02 | batchdep 5.5e-02 | frozen 0.0e+00 | fp32 1.8e-07
+d= 4 eta=1.0 shared   equal   nb=64 | fold 4.1e-16 | train-vs-eval 2.6e-02 | batchdep 6.5e-02 | frozen 0.0e+00 | fp32 2.1e-07
+d= 4 eta=1.0 shared   learned nb=16 | fold 3.4e-16 | train-vs-eval 7.3e-02 | batchdep 1.4e-01 | frozen 0.0e+00 | fp32 1.6e-07
+d= 4 eta=1.0 shared   learned nb=32 | fold 4.1e-16 | train-vs-eval 6.7e-02 | batchdep 8.2e-02 | frozen 0.0e+00 | fp32 2.5e-07
+d= 4 eta=1.0 shared   learned nb=64 | fold 3.3e-16 | train-vs-eval 5.1e-02 | batchdep 4.0e-02 | frozen 0.0e+00 | fp32 2.3e-07
+d= 4 eta=1.0 distinct equal   nb=16 | fold 1.7e-16 | train-vs-eval 9.0e-02 | batchdep 1.6e-01 | frozen 0.0e+00 | fp32 1.6e-07
+d= 4 eta=1.0 distinct equal   nb=32 | fold 3.3e-16 | train-vs-eval 7.3e-02 | batchdep 8.6e-02 | frozen 0.0e+00 | fp32 1.8e-07
+d= 4 eta=1.0 distinct equal   nb=64 | fold 3.3e-16 | train-vs-eval 5.9e-02 | batchdep 4.5e-02 | frozen 0.0e+00 | fp32 1.9e-07
+d= 4 eta=1.0 distinct learned nb=16 | fold 2.5e-16 | train-vs-eval 7.6e-02 | batchdep 1.6e-01 | frozen 0.0e+00 | fp32 2.2e-07
+d= 4 eta=1.0 distinct learned nb=32 | fold 3.3e-16 | train-vs-eval 5.3e-02 | batchdep 4.7e-02 | frozen 0.0e+00 | fp32 1.9e-07
+d= 4 eta=1.0 distinct learned nb=64 | fold 3.3e-16 | train-vs-eval 2.9e-02 | batchdep 4.1e-02 | frozen 0.0e+00 | fp32 3.0e-07
+d= 8 eta=0.0 shared   equal   nb=16 | fold 3.2e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.9e-07
+d= 8 eta=0.0 shared   equal   nb=32 | fold 3.2e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.7e-07
+d= 8 eta=0.0 shared   equal   nb=64 | fold 3.3e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.9e-07
+d= 8 eta=0.0 shared   learned nb=16 | fold 3.3e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 2.0e-07
+d= 8 eta=0.0 shared   learned nb=32 | fold 2.4e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.3e-07
+d= 8 eta=0.0 shared   learned nb=64 | fold 3.1e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 2.4e-07
+d= 8 eta=0.0 distinct equal   nb=16 | fold 3.3e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 2.1e-07
+d= 8 eta=0.0 distinct equal   nb=32 | fold 1.6e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 2.1e-07
+d= 8 eta=0.0 distinct equal   nb=64 | fold 3.1e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.9e-07
+d= 8 eta=0.0 distinct learned nb=16 | fold 2.4e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.6e-07
+d= 8 eta=0.0 distinct learned nb=32 | fold 3.0e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.4e-07
+d= 8 eta=0.0 distinct learned nb=64 | fold 3.2e-16 | train-vs-eval 0.0e+00 | batchdep 0.0e+00 | frozen 0.0e+00 | fp32 1.5e-07
+d= 8 eta=0.5 shared   equal   nb=16 | fold 3.2e-16 | train-vs-eval 3.6e-02 | batchdep 8.5e-02 | frozen 0.0e+00 | fp32 2.6e-07
+d= 8 eta=0.5 shared   equal   nb=32 | fold 4.9e-16 | train-vs-eval 1.5e-02 | batchdep 5.7e-02 | frozen 0.0e+00 | fp32 2.0e-07
+d= 8 eta=0.5 shared   equal   nb=64 | fold 4.0e-16 | train-vs-eval 1.9e-02 | batchdep 2.8e-02 | frozen 0.0e+00 | fp32 3.4e-07
+d= 8 eta=0.5 shared   learned nb=16 | fold 3.3e-16 | train-vs-eval 2.6e-02 | batchdep 3.7e-02 | frozen 0.0e+00 | fp32 2.9e-07
+d= 8 eta=0.5 shared   learned nb=32 | fold 7.7e-16 | train-vs-eval 1.0e-02 | batchdep 2.9e-02 | frozen 0.0e+00 | fp32 2.4e-07
+d= 8 eta=0.5 shared   learned nb=64 | fold 4.0e-16 | train-vs-eval 1.3e-02 | batchdep 1.4e-02 | frozen 0.0e+00 | fp32 2.1e-07
+d= 8 eta=0.5 distinct equal   nb=16 | fold 3.3e-16 | train-vs-eval 3.9e-02 | batchdep 5.9e-02 | frozen 0.0e+00 | fp32 1.8e-07
+d= 8 eta=0.5 distinct equal   nb=32 | fold 6.2e-16 | train-vs-eval 1.4e-02 | batchdep 4.0e-02 | frozen 0.0e+00 | fp32 3.7e-07
+d= 8 eta=0.5 distinct equal   nb=64 | fold 4.8e-16 | train-vs-eval 1.6e-02 | batchdep 1.8e-02 | frozen 0.0e+00 | fp32 3.1e-07
+d= 8 eta=0.5 distinct learned nb=16 | fold 4.9e-16 | train-vs-eval 2.2e-02 | batchdep 6.6e-02 | frozen 0.0e+00 | fp32 2.0e-07
+d= 8 eta=0.5 distinct learned nb=32 | fold 3.3e-16 | train-vs-eval 3.4e-02 | batchdep 4.1e-02 | frozen 0.0e+00 | fp32 2.9e-07
+d= 8 eta=0.5 distinct learned nb=64 | fold 4.0e-16 | train-vs-eval 3.0e-02 | batchdep 2.1e-02 | frozen 0.0e+00 | fp32 2.8e-07
+d= 8 eta=1.0 shared   equal   nb=16 | fold 6.6e-16 | train-vs-eval 6.7e-02 | batchdep 7.4e-02 | frozen 0.0e+00 | fp32 1.8e-07
+d= 8 eta=1.0 shared   equal   nb=32 | fold 4.9e-16 | train-vs-eval 5.0e-02 | batchdep 1.0e-01 | frozen 0.0e+00 | fp32 2.8e-07
+d= 8 eta=1.0 shared   equal   nb=64 | fold 4.6e-16 | train-vs-eval 4.3e-02 | batchdep 4.9e-02 | frozen 0.0e+00 | fp32 2.7e-07
+d= 8 eta=1.0 shared   learned nb=16 | fold 3.2e-16 | train-vs-eval 4.7e-02 | batchdep 1.1e-01 | frozen 0.0e+00 | fp32 2.5e-07
+d= 8 eta=1.0 shared   learned nb=32 | fold 4.7e-16 | train-vs-eval 4.6e-02 | batchdep 5.1e-02 | frozen 0.0e+00 | fp32 2.4e-07
+d= 8 eta=1.0 shared   learned nb=64 | fold 5.5e-16 | train-vs-eval 2.5e-02 | batchdep 5.6e-02 | frozen 0.0e+00 | fp32 2.8e-07
+d= 8 eta=1.0 distinct equal   nb=16 | fold 3.2e-16 | train-vs-eval 5.3e-02 | batchdep 1.2e-01 | frozen 0.0e+00 | fp32 2.1e-07
+d= 8 eta=1.0 distinct equal   nb=32 | fold 3.2e-16 | train-vs-eval 6.0e-02 | batchdep 6.1e-02 | frozen 0.0e+00 | fp32 3.0e-07
+d= 8 eta=1.0 distinct equal   nb=64 | fold 3.9e-16 | train-vs-eval 2.5e-02 | batchdep 5.7e-02 | frozen 0.0e+00 | fp32 3.4e-07
+d= 8 eta=1.0 distinct learned nb=16 | fold 3.2e-16 | train-vs-eval 8.6e-02 | batchdep 1.8e-01 | frozen 0.0e+00 | fp32 2.3e-07
+d= 8 eta=1.0 distinct learned nb=32 | fold 3.2e-16 | train-vs-eval 4.4e-02 | batchdep 8.7e-02 | frozen 0.0e+00 | fp32 3.5e-07
+d= 8 eta=1.0 distinct learned nb=64 | fold 4.8e-16 | train-vs-eval 3.1e-02 | batchdep 2.7e-02 | frozen 0.0e+00 | fp32 2.6e-07
+
+max fold_rel 7.682e-16
+max train_eval_rel 9.031e-02
+max batchdep 1.812e-01
+max frozen_dep 0.000e+00
+max fp32_abs 3.673e-07

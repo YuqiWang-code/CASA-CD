@@ -1,0 +1,43 @@
+S9 S6 修复版诊断
+MATLAB 9.12.0.1884302 (R2022a), quick=0, gen_seeds=[8001 8002 8003 8004 8005], noises=0.2
+
+[ASSERT known] query at 0.4*delta: kmax=1, pos_scene=1, pos_state=0
+  PASS: 历史 pos=(grpK==grpQ) 会把同场景/错状态判为正确。
+[ASSERT pseudo] injected=592 / queries=2400 (0.247), |pseudo| in [0.3200,0.3200]
+  PASS: 伪变化确实注入且只落在 null query；历史代码注入数为 0。
+
+=== 关键单元：test / noise=0.20 / delta=weak（gen seed 均值）===
+arm              variant  top1_scn   top1_st    st|scn scene_rec state_rec   fa_hist   fa_cond       auc
+H-id             clean      0.2533    0.1425    0.5683    0.2500    0.1383    0.5450    0.8571    0.1100
+H-id             pseudo     0.2483    0.1358    0.5500    0.2500    0.1383    0.5450    0.8559    0.1236
+H-iso            clean      0.2533    0.1425    0.5683    0.2500    0.1383    0.5450    0.8571    0.1100
+H-iso            pseudo     0.2483    0.1358    0.5500    0.2500    0.1383    0.5450    0.8559    0.1236
+H-ilsr           clean      0.2225    0.1158    0.5127    0.2233    0.1150    0.5417    0.7840    0.1050
+H-ilsr           pseudo     0.2125    0.1158    0.5418    0.2233    0.1150    0.5417    0.7837    0.0789
+E-orth           clean      0.2733    0.1500    0.5458    0.2767    0.1550    0.5483    0.8519    0.1250
+E-orth           pseudo     0.2658    0.1425    0.5340    0.2767    0.1550    0.5483    0.8507    0.1341
+H-ilsr-Random10  clean      0.2399    0.1258    0.5223    0.2388    0.1245    0.5262    0.8134    0.1140
+H-ilsr-Random10  pseudo     0.2370    0.1248    0.5270    0.2388    0.1245    0.5262    0.8125    0.1089
+BOOT H-id             top1_state       mean=0.1425 hier=[0.1175,0.1700] naive=[0.1217,0.1617] width_ratio=1.31
+BOOT H-id             state_cond_acc   mean=0.5450 hier=[0.4933,0.5950] naive=[0.5050,0.5883] width_ratio=1.22
+BOOT H-id             pseudo_fa_cond   mean=0.4554 hier=[0.3812,0.5299] naive=[0.3956,0.5177] width_ratio=1.22
+BOOT H-id             clean_fa_cond    mean=0.4683 hier=[0.4033,0.5333] naive=[0.4267,0.5117] width_ratio=1.53
+BOOT H-iso            top1_state       mean=0.1425 hier=[0.1175,0.1700] naive=[0.1217,0.1617] width_ratio=1.31
+BOOT H-iso            state_cond_acc   mean=0.5450 hier=[0.4933,0.5950] naive=[0.5050,0.5883] width_ratio=1.22
+BOOT H-iso            pseudo_fa_cond   mean=0.4554 hier=[0.3812,0.5299] naive=[0.3956,0.5177] width_ratio=1.22
+BOOT H-iso            clean_fa_cond    mean=0.4683 hier=[0.4033,0.5333] naive=[0.4267,0.5117] width_ratio=1.53
+BOOT H-ilsr           top1_state       mean=0.1158 hier=[0.0833,0.1475] naive=[0.0975,0.1342] width_ratio=1.75
+BOOT H-ilsr           state_cond_acc   mean=0.5417 hier=[0.4917,0.5917] naive=[0.5000,0.5833] width_ratio=1.20
+BOOT H-ilsr           pseudo_fa_cond   mean=0.4665 hier=[0.3923,0.5427] naive=[0.4079,0.5290] width_ratio=1.24
+BOOT H-ilsr           clean_fa_cond    mean=0.5017 hier=[0.4483,0.5583] naive=[0.4600,0.5417] width_ratio=1.35
+BOOT E-orth           top1_state       mean=0.1500 hier=[0.1200,0.1808] naive=[0.1283,0.1700] width_ratio=1.46
+BOOT E-orth           state_cond_acc   mean=0.5483 hier=[0.4933,0.6083] naive=[0.5067,0.5867] width_ratio=1.44
+BOOT E-orth           pseudo_fa_cond   mean=0.4732 hier=[0.4060,0.5385] naive=[0.4152,0.5326] width_ratio=1.13
+BOOT E-orth           clean_fa_cond    mean=0.4917 hier=[0.4450,0.5400] naive=[0.4483,0.5350] width_ratio=1.10
+BOOT H-ilsr-Random10  top1_state       mean=0.1257 hier=[0.1076,0.1443] naive=[0.1133,0.1391] width_ratio=1.43
+BOOT H-ilsr-Random10  state_cond_acc   mean=0.5262 hier=[0.4905,0.5612] naive=[0.4988,0.5530] width_ratio=1.30
+BOOT H-ilsr-Random10  pseudo_fa_cond   mean=0.4701 hier=[0.4149,0.5185] naive=[0.4301,0.5127] width_ratio=1.25
+BOOT H-ilsr-Random10  clean_fa_cond    mean=0.4765 hier=[0.4323,0.5208] naive=[0.4490,0.5058] width_ratio=1.56
+
+H-ilsr clean weak .20: 5-seed top1_state mean=0.1158, seed spread=[0.0708,0.1625]
+历史 s6_summary 的 CI 均值来自最后一个 gen_seed，而不是 5 个 seed 的汇总。

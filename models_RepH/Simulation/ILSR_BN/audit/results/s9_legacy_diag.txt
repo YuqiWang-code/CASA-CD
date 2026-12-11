@@ -1,0 +1,23 @@
+S9 legacy replay of s6_retrieval.m (identical RNG order, 5 gen seeds)
+target cell: split=test, noise=0.20, delta=weak, arm=H-ilsr
+
+seed 8001 tau=0.25 top1_scene=0.2250 top1_state=0.1167 weak_old=0.2167 weak_new=0.0833 FA(scene,chg)=0.0833 FA(any,chg)=0.4083 n_pseudo=0 rec_mean=0.2167 CI_old=[0.150,0.292] CI_fix=[0.150,0.292]
+seed 8002 tau=0.25 top1_scene=0.2208 top1_state=0.1292 weak_old=0.1750 weak_new=0.1167 FA(scene,chg)=0.1250 FA(any,chg)=0.5333 n_pseudo=0 rec_mean=0.1750 CI_old=[0.117,0.242] CI_fix=[0.117,0.242]
+seed 8003 tau=0.25 top1_scene=0.2792 top1_state=0.1625 weak_old=0.3167 weak_new=0.1833 FA(scene,chg)=0.1000 FA(any,chg)=0.5167 n_pseudo=0 rec_mean=0.3167 CI_old=[0.242,0.400] CI_fix=[0.242,0.400]
+seed 8004 tau=0.25 top1_scene=0.2208 top1_state=0.1000 weak_old=0.2417 weak_new=0.1083 FA(scene,chg)=0.1083 FA(any,chg)=0.4417 n_pseudo=0 rec_mean=0.2417 CI_old=[0.158,0.325] CI_fix=[0.158,0.325]
+seed 8005 tau=0.25 top1_scene=0.1667 top1_state=0.0708 weak_old=0.1667 weak_new=0.0833 FA(scene,chg)=0.1083 FA(any,chg)=0.5083 n_pseudo=0 rec_mean=0.1667 CI_old=[0.100,0.250] CI_fix=[0.100,0.250]
+
+mean over 5 seeds:
+  top1_scene        = 0.222500   (historical s6_summary top1_acc = 0.2225)
+  top1_state        = 0.115833   (new, correct state)
+  weak_rec old(scene)= 0.223334   (historical s6_summary = 0.2233)
+  weak_rec new(state)= 0.115000
+  FA same-scene changed = 0.105000 (historical s6_summary pseudo_fa = 0.1050)
+  FA any-scene changed  = 0.481667 (hypothesis for 0.4817)
+  FA any-scene state0   = 0.518333
+
+hierarchical bootstrap (resample 5 seeds, then 60 scenes): weak_rec_state=0.2233 CI=[0.1667,0.2883]
+seed means = [0.2167, 0.1750, 0.3167, 0.2417, 0.1667]
+
+conclusion: historical condition y==0 && mod(q,2)==0 fires 0 times in 5 seeds;
+pseudo displacement was never injected, so pseudo_fa is a background error rate.

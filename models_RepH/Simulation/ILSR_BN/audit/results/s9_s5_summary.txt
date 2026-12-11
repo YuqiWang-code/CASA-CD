@@ -1,0 +1,23 @@
+S9 S5 DOF-matched rerun, coordinate MSE, mean +- std over 5 seeds
+lr selected on val split of seed 2334 only (same protocol as s5_train.m).
+E-Rep-K: K=d^2 fixed Lorentz atoms + d^2 scalar mixture weights; nparams=d^2 (matches E-Plain).
+
+group        dim  test mean      test std       params   lr      
+E-Plain      d=4  4.2396e-01     0.0000e+00     16       1e-02   
+E-Plain      d=8  1.8120e+00     0.0000e+00     64       3e-03   
+E-Rep        d=4  4.9575e-01     6.2063e-17     16       1e-02   
+E-Rep        d=8  2.1597e+00     0.0000e+00     16       1e-02   
+E-Rep-K      d=4  6.6964e-01     0.0000e+00     16       1e-02   
+E-Rep-K      d=8  1.8740e+00     2.4825e-16     64       1e-02   
+H-Rep        d=4  3.4597e-02     3.2852e-02     14       1e-02   
+H-Rep        d=8  7.6590e-03     4.6851e-03     40       1e-02   
+H-Rep-Folded d=4  3.4597e-02     3.2852e-02     14       1e-02   
+H-Rep-Folded d=8  7.6590e-03     4.6851e-03     40       1e-02   
+
+Paired same-seed comparisons (test MSE):
+  d=4 E-Plain  vs E-Rep-K: mean diff 2.4568e-01 (E-Rep-K - other)
+  d=4 E-Rep    vs E-Rep-K: mean diff 1.7389e-01 (E-Rep-K - other)
+  d=4 H-Rep    vs E-Rep-K: mean diff 6.3504e-01 (E-Rep-K - other)
+  d=8 E-Plain  vs E-Rep-K: mean diff 6.1971e-02 (E-Rep-K - other)
+  d=8 E-Rep    vs E-Rep-K: mean diff -2.8570e-01 (E-Rep-K - other)
+  d=8 H-Rep    vs E-Rep-K: mean diff 1.8663e+00 (E-Rep-K - other)

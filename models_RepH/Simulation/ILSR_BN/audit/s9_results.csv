@@ -1,0 +1,37 @@
+section,unit,arm,metric,old_value,new_value,old_definition,new_definition,old_nparams,new_nparams,note
+S5,d=4,E-Plain,test_mse,4.239585e-01,4.239585e-01,"coordinate MSE, 5 seeds",unchanged control,16,16,不受影响：欧氏逐元素对照
+S5,d=4,E-Rep,test_mse,4.957494e-01,4.957494e-01,"K=16 fixed atoms, 16 scalar weights",unchanged (K=16),16,16,d=8 自由度 16 vs E-Plain 64
+S5,d=4,E-Rep-K,test_mse,NA,6.696414e-01,not run,K=d^2 fixed atoms + d^2 weights,NA,16,[S9-FIX] DOF matched to E-Plain
+S5,d=8,E-Plain,test_mse,1.811985e+00,1.811985e+00,"coordinate MSE, 5 seeds",unchanged control,64,64,不受影响：欧氏逐元素对照
+S5,d=8,E-Rep,test_mse,2.159659e+00,2.159659e+00,"K=16 fixed atoms, 16 scalar weights",unchanged (K=16),64,16,d=8 自由度 16 vs E-Plain 64
+S5,d=8,E-Rep-K,test_mse,NA,1.873956e+00,not run,K=d^2 fixed atoms + d^2 weights,NA,64,[S9-FIX] DOF matched to E-Plain
+S5,d=4,H-Rep,test_mse,3.459702e-02,3.459702e-02,"ILSR-4 4 branches, 5 seeds",unchanged,14,14,不受 g 影响；与 Folded 逐位相同
+S5,d=4,H-Rep-Folded,test_mse,3.459702e-02,3.459702e-02,same params/forward as H-Rep,unchanged,14,14,[h] 与 H-Rep 定义相同，不是独立实验
+S5,d=8,H-Rep,test_mse,7.659022e-03,7.659022e-03,"ILSR-4 4 branches, 5 seeds",unchanged,40,40,不受 g 影响；与 Folded 逐位相同
+S5,d=8,H-Rep-Folded,test_mse,7.659022e-03,7.659022e-03,same params/forward as H-Rep,unchanged,40,40,[h] 与 H-Rep 定义相同，不是独立实验
+S6,test/.20/weak,H-id,top1_scene,0.2533,0.2533,pos=(grpK==grpQ) scene-only,same scene-only (control),-,-,[b] 场景 top-1 本身不变，但不再称 state 检索
+S6,test/.20/weak,H-id,top1_state,NA,0.1425,not measured,state-aware pos_state,-,-,[b] 同场景+同状态；随机基线 0.10
+S6,test/.20/weak,H-id,weak_rec / state_rec,0.2500,0.1383,weak_rec=mean(pos(lin(nstQ==1))) scene-only,state_rec=mean(pos_state(lin(nstQ==1))),-,-,[c] 旧值实为 changed-query 的场景召回
+S6,test/.20/weak,H-id,pseudo_fa / fa_hist,0.1100,0.1100,same-scene top1 changed (never pseudo),"same definition, no pseudo was injected",-,-,[a][e] 旧伪误检=背景错误率
+S6,test/.20/weak,H-id,fa_cond (state-level),NA,0.4683,not measured,pseudo query: state1 key beats state0 key,-,-,[S9-FIX] 真伪变化误报，near 0.5
+S6,test/.20/weak,H-id,auc_global,0.8736,0.8571,"auc_score(P(:),pos scene)","auc_score(P(:),pos_state)",-,-,auc 口径随 pos 改为 state-aware；排序不变
+S6,test/.20/weak,H-id,bootstrap weak_recall mean/CI,"0.1667 [0.1000,0.2333]","0.1425 [0.1175,0.1700]",BOOT overwritten per seed,hierarchical 5 seeds x 60 scenes,-,-,[d] 旧 CI 中心=最后 seed
+S6,test/.20/weak,H-ilsr,top1_scene,0.2225,0.2225,pos=(grpK==grpQ) scene-only,same scene-only (control),-,-,[b] 场景 top-1 本身不变，但不再称 state 检索
+S6,test/.20/weak,H-ilsr,top1_state,NA,0.1158,not measured,state-aware pos_state,-,-,[b] 同场景+同状态；随机基线 0.10
+S6,test/.20/weak,H-ilsr,weak_rec / state_rec,0.2233,0.1150,weak_rec=mean(pos(lin(nstQ==1))) scene-only,state_rec=mean(pos_state(lin(nstQ==1))),-,-,[c] 旧值实为 changed-query 的场景召回
+S6,test/.20/weak,H-ilsr,pseudo_fa / fa_hist,0.1050,0.1050,same-scene top1 changed (never pseudo),"same definition, no pseudo was injected",-,-,[a][e] 旧伪误检=背景错误率
+S6,test/.20/weak,H-ilsr,fa_cond (state-level),NA,0.5017,not measured,pseudo query: state1 key beats state0 key,-,-,[S9-FIX] 真伪变化误报，near 0.5
+S6,test/.20/weak,H-ilsr,auc_global,0.7932,0.7840,"auc_score(P(:),pos scene)","auc_score(P(:),pos_state)",-,-,auc 口径随 pos 改为 state-aware；排序不变
+S6,test/.20/weak,H-ilsr,bootstrap weak_recall mean/CI,"0.1667 [0.1000,0.2500]","0.1158 [0.0833,0.1475]",BOOT overwritten per seed,hierarchical 5 seeds x 60 scenes,-,-,[d] 旧 CI 中心=最后 seed
+S6,test/.20/weak,E-orth (E-lin),top1_scene,0.2733,0.2733,pos=(grpK==grpQ) scene-only,same scene-only (control),-,-,[b] 场景 top-1 本身不变，但不再称 state 检索
+S6,test/.20/weak,E-orth (E-lin),top1_state,NA,0.1500,not measured,state-aware pos_state,-,-,[b] 同场景+同状态；随机基线 0.10
+S6,test/.20/weak,E-orth (E-lin),weak_rec / state_rec,0.2767,0.1550,weak_rec=mean(pos(lin(nstQ==1))) scene-only,state_rec=mean(pos_state(lin(nstQ==1))),-,-,[c] 旧值实为 changed-query 的场景召回
+S6,test/.20/weak,E-orth (E-lin),pseudo_fa / fa_hist,0.1250,0.1250,same-scene top1 changed (never pseudo),"same definition, no pseudo was injected",-,-,[a][e] 旧伪误检=背景错误率
+S6,test/.20/weak,E-orth (E-lin),fa_cond (state-level),NA,0.4917,not measured,pseudo query: state1 key beats state0 key,-,-,[S9-FIX] 真伪变化误报，near 0.5
+S6,test/.20/weak,E-orth (E-lin),auc_global,0.8690,0.8519,"auc_score(P(:),pos scene)","auc_score(P(:),pos_state)",-,-,auc 口径随 pos 改为 state-aware；排序不变
+S6,test/.20/weak,E-orth (E-lin),bootstrap weak_recall mean/CI,"0.2250 [0.1500,0.3083]","0.1500 [0.1200,0.1808]",BOOT overwritten per seed,hierarchical 5 seeds x 60 scenes,-,-,[d] 旧 CI 中心=最后 seed
+S6,test/.20/weak,H-ilsr,fa_any_scene_changed,0.4817 (结论文档),0.4667 (pseudo fa_cond),top-1 是任意场景的 changed key,真伪变化 state 误报,-,-,[e] 0.4817 被误标为 pseudo-FA；诊断复现 0.481667
+S6,test/.20/weak,H-ilsr,pseudo_norm_mean,0 (pseudo never fired),0.3200,-,1.6*noise=0.32,-,-,[a] 注入确实发生，5 seeds 平均 58.4/240 queries
+S6,test/.20/weak,H-ilsr-Random10,top1_scene,0.2225 (single draw),0.2399 +/- 0.0058,one random H-ilsr draw/seed,10 independent random draws/seed,-,-,[f] 集合均值；pseudo 版 0.2370
+S6,test/.20/weak,H-ilsr-Random10,state_cond_acc,NA,0.5262 +/- 0.0045,-,10 draws,-,-,[f] 仍低于 H-id 0.5450
+S6,test/.20/weak,H-ilsr-Random10,auc_global,NA,0.8134,-,10 draws,-,-,[f] 与 H-ilsr 单 draw 0.7840 同量级
