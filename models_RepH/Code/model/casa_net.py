@@ -43,9 +43,11 @@ class CASANet(nn.Module):
         self.reph_arm = reph_arm
         self.reph = dict(REPH_ARMS[reph_arm] or {})
         from model.layers.la_lgr import LA_ARMS, MultiScaleLA
-        if la_arm not in LA_ARMS:
+        from model.layers.la_lgr_corrected import LA_CORRECTED_ARMS, MultiScaleLGCorrected
+        if la_arm not in LA_ARMS and la_arm not in LA_CORRECTED_ARMS:
             raise ValueError(f"unknown --la-arm: {la_arm}")
-        la_cfg = LA_ARMS[la_arm]
+        corrected = la_arm in LA_CORRECTED_ARMS and la_arm != "none"
+        la_cfg = (LA_CORRECTED_ARMS if corrected else LA_ARMS)[la_arm]
         if la_cfg is not None:
             if reph_arm != "legacy" or tar_variant != "reparam" or decoder_variant != "reparam" \
                     or reparam_mode != "reparam":
@@ -54,7 +56,8 @@ class CASANet(nn.Module):
         self.la_arm = la_arm
         self.la = None
         if la_cfg is not None:
-            self.la = MultiScaleLA((24, 32, 96, 320), dim=64, groups=8, **la_cfg)
+            cls = MultiScaleLGCorrected if corrected else MultiScaleLA
+            self.la = cls((24, 32, 96, 320), dim=64, groups=8, **la_cfg)
         if self.reph:
             self.tar = MultiScaleHyperTAR(
                 (24, 32, 96, 320), dim=64, groups=8,

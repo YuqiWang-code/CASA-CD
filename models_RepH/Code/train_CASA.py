@@ -18,6 +18,8 @@ from dataset import casa_transforms as transforms
 from model.casa_net import CASANet
 from model.str_tar import MultiScaleTAR
 from model.layers.la_lgr import LA_ARMS
+from model.layers.la_lgr_corrected import LA_CORRECTED_ARMS
+LA_ALL_ARMS = {**LA_ARMS, **{k: v for k, v in LA_CORRECTED_ARMS.items() if k != "none"}}
 from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
@@ -480,7 +482,7 @@ def main():
                         help="enable the HRA optimisation (learnable contrast stretch and "
                              "direct prototype write-back; --module manifold only)")
     from model.layers.lgr_geometry import REPH_ARMS
-    parser.add_argument("--la-arm", choices=tuple(LA_ARMS), default="none",
+    parser.add_argument("--la-arm", choices=tuple(dict.fromkeys(tuple(LA_ARMS) + tuple(LA_CORRECTED_ARMS))), default="none",
                         help="RepH v3 LA-LGR adapter arm (needs --reph-arm legacy)")
     parser.add_argument("--reph-arm", choices=tuple(REPH_ARMS),
         default="legacy",
@@ -560,7 +562,7 @@ def main():
                     reph_arm=args.reph_arm,
                     reph_config=dict(model.reph) if getattr(model, "reph", None) else None,
                     la_arm=args.la_arm,
-                    la_config=(dict(LA_ARMS[args.la_arm]) if args.la_arm != "none" else None),
+                    la_config=(dict(LA_ALL_ARMS[args.la_arm]) if args.la_arm != "none" else None),
                     la_parameters=(model.la is not None and sum(p.numel() for p in model.la.parameters())),
                     val_only=bool(args.val_only), test_evaluated=not bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
@@ -791,7 +793,7 @@ def main():
                      val_probe=probe_score, deploy_check=deployment,
                      best_epoch=best_epoch, best_selection_f1=best_f1,
                      total_params_m=params,
-                     arm_config=(dict(LA_ARMS[args.la_arm]) if args.la_arm != "none"
+                     arm_config=(dict(LA_ALL_ARMS[args.la_arm]) if args.la_arm != "none"
                                  else (dict(model.reph) if getattr(model, "reph", None) else None)))
         (args.output_dir / "val_probe_result.json").write_text(json.dumps(probe, indent=2), encoding="utf-8")
         print("=== VAL PROBE ===", flush=True)
