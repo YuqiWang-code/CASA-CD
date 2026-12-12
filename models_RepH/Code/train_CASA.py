@@ -21,7 +21,7 @@ from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
-PROTOCOL = "casa_lrepexpand_run2_v1"
+PROTOCOL = "rep_h_v2_htar_lgr_rms_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -171,6 +171,22 @@ class SpatialMetrics:
         return result
 
 
+def build_loaders(args):
+    """Split selection for the P1/P2 protocol (RepH v2, fix B3)."""
+    if args.val_only:
+        # P1 / P2-F: train on the official train list, select on val and never
+        # touch test. The previous version trained on the val list and printed
+        # a TEST block, which leaked the selection split.
+        train_loader = make_loader(args.dataset_root, "train", args.batch_size, args.num_workers)
+        val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
+        return train_loader, val_loader, None, val_loader
+    train_loader = make_loader(args.dataset_root, "train", args.batch_size, args.num_workers)
+    test_loader = make_loader(args.dataset_root, "test", args.batch_size, args.num_workers)
+    val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
+    select_loader = test_loader if args.selection_split == "test" else val_loader
+    return train_loader, val_loader, test_loader, select_loader
+
+
 def make_loader(root, split, batch_size=32, workers=1):
     operations = [transforms.Scale(256, 256)]
     if split == "train":
@@ -289,8 +305,8 @@ class GradMultAdam(torch.optim.Adam):
         return super().step(closure)
 
 
-def make_optimizer(model, encoder_lr_mult=1.0):
-    encoder, body_decay, context_decay, no_decay = [], [], [], []
+def make_optimizer(model, encoder_lr_mult=1.0, matched_ids=None):
+    encoder, body_decay, context_decay, no_decay, matched = [], [], [], [], []
     decay_names = context_decay_names(model)
     for name, parameter in model.named_parameters():
         if name.startswith("encoder."):
@@ -299,6 +315,8 @@ def make_optimizer(model, encoder_lr_mult=1.0):
             context_decay.append(parameter)
         elif name.startswith("context."):
             no_decay.append(parameter)
+        elif matched_ids is not None and id(parameter) in matched_ids:
+            matched.append(parameter)
         else:
             body_decay.append(parameter)
     groups = [dict(params=encoder, weight_decay=1e-4, lr_scale=encoder_lr_mult,
@@ -309,6 +327,9 @@ def make_optimizer(model, encoder_lr_mult=1.0):
                    group_name="context_decay", decoupled_weight_decay=True),
               dict(params=no_decay, weight_decay=0.0, lr_scale=1.0,
                    group_name="context_no_decay", decoupled_weight_decay=False)]
+    if matched:
+        groups.append(dict(params=matched, weight_decay=0.0, lr_scale=0.5,
+                           lr=2.5e-4, group_name="lgr_matched_step", decoupled_weight_decay=False))
     return GradMultAdam(model, groups, lr=5e-4, betas=(0.9, 0.99), eps=1e-8)
 
 
@@ -455,9 +476,8 @@ def main():
     parser.add_argument("--hra-opt", action="store_true",
                         help="enable the HRA optimisation (learnable contrast stretch and "
                              "direct prototype write-back; --module manifold only)")
-    parser.add_argument("--reph-arm", choices=(
-        "legacy", "e-tar-id", "h-tar-id", "e-lgr-plain", "e-lgr-rep",
-        "h-lgr-plain", "h-lgr-rep", "e-rms", "h-rms", "h-lgr-rep-frozen"),
+    from model.layers.lgr_geometry import REPH_ARMS
+    parser.add_argument("--reph-arm", choices=tuple(REPH_ARMS),
         default="legacy",
         help="RepH arm: shared-W TAR (E or H) + local geometric re-parameterization")
     parser.add_argument("--val-only", action="store_true",
@@ -498,19 +518,10 @@ def main():
     checkpoint_path = args.checkpoint_dir / "last.pth"
     if checkpoint_path.exists() and not args.resume:
         raise RuntimeError("training directory already contains a checkpoint")
-    if args.val_only:
-        train_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
-        val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
-        test_loader = val_loader
-        select_loader = val_loader
-    else:
-        train_loader = make_loader(args.dataset_root, "train", args.batch_size, args.num_workers)
-        test_loader = make_loader(args.dataset_root, "test", args.batch_size, args.num_workers)
-        val_loader = make_loader(args.dataset_root, "val", args.batch_size, args.num_workers)
-        select_loader = test_loader if args.selection_split == "test" else val_loader
+    train_loader, val_loader, test_loader, select_loader = build_loaders(args)
     epochs = math.ceil(args.max_steps / len(train_loader))
     actual_steps = epochs * len(train_loader)
-    for index, loader in enumerate((train_loader, test_loader, val_loader)):
+    for index, loader in enumerate([l for l in (train_loader, test_loader, val_loader) if l is not None]):
         generator = torch.Generator().manual_seed(args.seed + (0 if index == 0 else 1))
         loader.generator = generator
         if index == 0:
@@ -525,14 +536,20 @@ def main():
         prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
         reparam_mode=args.reparam_mode, hra_opt=args.hra_opt,
                       reph_arm=args.reph_arm).to(device)
-    optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
+    matched = None
+    if getattr(model, "reph", None) and model.reph.get("matched_step"):
+        matched = {id(p) for p in model.tar.kernel_parameters()}
+    optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult,
+                               matched_ids=matched)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
     manifest = dict(protocol=PROTOCOL, module=args.module, seed=args.seed,
                     device=str(device),
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
                     reparam_mode=args.reparam_mode,
-                    reph_arm=args.reph_arm, val_only=bool(args.val_only),
+                    reph_arm=args.reph_arm,
+                    reph_config=dict(model.reph) if getattr(model, "reph", None) else None,
+                    val_only=bool(args.val_only), test_evaluated=not bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,
                     loader_randomness="independent seeded sampler/worker generators",
@@ -628,6 +645,7 @@ def main():
                      "interior_positive_weight", "context_heads", "detail_head", "detail_target",
                      "tar_variant", "decoder_variant", "reparam_mode", "hra_opt",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
+                     "reph_arm", "val_only",
                      "support", "kv_hierarchy", "freeze_tau", "edge_supervision", "prototype_pooling"):
             stored = checkpoint["manifest"].get(name, manifest[name])
             if stored != manifest[name]:
@@ -667,7 +685,8 @@ def main():
     evaluation_manifest = dict(protocol=PROTOCOL, deploy_verification=DEPLOY_POLICY,
                                tolerance=2e-4, source_files=identity, continuation=continuation,
                                selection_split=args.selection_split,
-                               independent_test=args.selection_split == "val", calibration_split="val",
+                               independent_test=args.selection_split == "val" and not args.val_only,
+                               calibration_split="val",
                                test_backend="training settings restored after fold verification")
     (args.output_dir / "evaluation_manifest.json").write_text(
         json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
@@ -747,6 +766,25 @@ def main():
     _, last_val_score = evaluate(model, val_loader, device)
     save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
     model.load_state_dict(best_weights)
+    if args.val_only:
+        _, probe_score = evaluate(model, val_loader, device)
+        image, _ = next(iter(val_loader))
+        image = image[:1].to(device).float()
+        deploy, deployment = verify_deployment(model, image)
+        probe = dict(protocol=PROTOCOL, arm=args.reph_arm, val_only=True,
+                     selection_split="val", test_evaluated=False,
+                     val_probe=probe_score, deploy_check=deployment,
+                     best_epoch=best_epoch, best_selection_f1=best_f1,
+                     total_params_m=params, arm_config=model.reph)
+        (args.output_dir / "val_probe_result.json").write_text(json.dumps(probe, indent=2), encoding="utf-8")
+        print("=== VAL PROBE ===", flush=True)
+        print(f"[MODE] rep_h_v2_{args.reph_arm}", flush=True)
+        print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
+        print(f"Recall={probe_score['recall']:.6f} | Precision={probe_score['precision']:.6f} | OA={probe_score['OA']:.6f} | F1={probe_score['F1']:.6f} | IoU={probe_score['IoU']:.6f} | Kappa={probe_score['Kappa']:.6f}", flush=True)
+        print(f"[BEST-EPOCH] {best_epoch}", flush=True)
+        print(f"[DEPLOY-CHECK] maxdiff={deployment['max_diff']:.3e} binary_disagreement={deployment['binary_disagreement']}", flush=True)
+        print("=== END VAL PROBE ===", flush=True)
+        return
     best_auxiliary = evaluate_auxiliary(model, val_loader, device)
     (args.output_dir / "auxiliary_validation.json").write_text(json.dumps(dict(
         best_epoch=best_epoch, last_epoch=epochs-1, best=best_auxiliary, last=last_auxiliary,

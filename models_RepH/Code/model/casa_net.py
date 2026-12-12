@@ -37,18 +37,16 @@ class CASANet(nn.Module):
         self.decoder_variant = decoder_variant
         self.encoder = mobilenet_v2(pretrained_path)
         from model.str_hyper_tar import MultiScaleHyperTAR
+        from model.layers.lgr_geometry import REPH_ARMS
+        if reph_arm not in REPH_ARMS:
+            raise ValueError(f"unknown --reph-arm: {reph_arm}")
         self.reph_arm = reph_arm
-        if reph_arm != "legacy":
-            variant, mode = ("h" if reph_arm.startswith("h-") else "e"), "rep"
-            if "plain" in reph_arm or "tar-id" in reph_arm:
-                mode = "plain"
-            rms = reph_arm.endswith("rms")
-            self.tar = MultiScaleHyperTAR((24, 32, 96, 320), dim=64,
-                                          variant=variant, mode=mode, rms=rms)
-            if reph_arm.endswith("frozen"):
-                for module in self.tar.lgr:
-                    for parameter in module.parameters():
-                        parameter.requires_grad_(False)
+        self.reph = dict(REPH_ARMS[reph_arm] or {})
+        if self.reph:
+            self.tar = MultiScaleHyperTAR(
+                (24, 32, 96, 320), dim=64, groups=8,
+                family=self.reph["family"], kind=self.reph["kind"],
+                rms=self.reph["rms"], dc=self.reph["dc"])
         else:
             self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,

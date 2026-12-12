@@ -97,17 +97,23 @@
 
 实验矩阵与结论见根目录 [README.md](../README.md)、[SOURCES.md](SOURCES.md)、[HYPERBOLIC_DESIGN.md](HYPERBOLIC_DESIGN.md)，以及 `train_scripts/CASA-MinorGoal/Run{1,2,3,4,5,6,7}/` 与 `train_scripts/CASA-Pyramid/Run13–Run16/`。
 
-## RepH 臂（LGR-Rep 结构重参数化 + H-TAR 超双曲时相融合）
+## RepH v2 臂（共享 W 的 H-TAR / E-TAR + LGR-Rep + RMS/DC）
 
-`--reph-arm` 在 MobileNetV2 四尺度特征上替换 TAR：
+`--reph-arm` 在 MobileNetV2 四尺度特征上替换 TAR，十五臂见 `model/layers/lgr_geometry.py::REPH_ARMS`：
 
-| `--reph-arm` | 时相融合 | 几何 | 备注 |
+| 臂 | 时相融合 | 几何 | 备注 |
 |---|---|---|---|
-| `legacy-cg` | ChangeGateTARStage（Run7） | — | 默认，与旧口径一致 |
-| `e-tar-id` / `h-tar-id` | HTAR（中点+切向 boost） | 欧氏共享核 / 洛伦兹签名核（恒等） | 结构对照 |
-| `e-lgr-plain` / `h-lgr-plain` | HTAR | 单 LGRPlain / 单 LGRRep | 训练=部署 |
-| `e-lgr-rep` / `h-lgr-rep` | HTAR | LGRRep（8 群 × 8 系数，零初始化的可折叠多支） | 训练 192 参数、部署共享 72 系数 |
-| `e-rms` / `h-rms` | HTAR | LGRRep + 可折叠 RMS | 训练/部署各 +8 标量 |
-| `h-lgr-rep-frozen` | HTAR | LGRRep，LGR 参数冻结 | 真实冻结特征对照 |
+| `legacy` | 旧 H-TAR（LR 头） | 洛伦兹 | 对照 |
+| `e-tar-v2-id` / `h-tar-v2-id` | 共享 1×1、A=B 恒等 | 欧氏 / 洛伦兹 | 同容量对照（无局部支） |
+| `e-lgr-v2-plain` / `h-lgr-v2-plain` | + LGR 8 核 | 欧氏 / 洛伦兹 | 8 自由系数/尺度/组 |
+| `e-lgr-v2-rep` / `h-lgr-v2-rep` | + LGR 16 核 | 欧氏 / 洛伦兹 | 8+2+2+4（RepVGG 式多支） |
+| `e-lgr-v2-matchedstep` / `h-lgr-v2-matchedstep` | Rep + 非中心核 lr×0.5 | 欧氏 / 洛伦兹 | 匹配步长控制 |
+| `e-lgr-v2-rep-rms` / `h-lgr-v2-rep-rms` | Rep + 可折 RMS | 欧氏 / 洛伦兹 | 训练展开、部署折 ᾱ |
+| `h-lgr-v2-plain-rms` | Plain + RMS | 洛伦兹 | RMS 与多支分离 |
+| `h-lgr-v2-frozen-rms` | Rep + 冻结 RMS | 洛伦兹 | 冻结首步能量参照 |
+| `h-lgr-v2-plain-dc` / `e-lgr-v2-plain-dc` | Plain + 可折 DC | 洛伦兹 / 欧氏 | 补偿核 DC 塌缩 |
 
-参数口径（`module=none`、DCR reparam）：训练 1,924,589（rms 1,924,717，frozen 1,924,077），部署与训练相同（LGR 无 BN）。单元测试：`tests/test_lgr_geometry.py`（几何/流形/等距/零和/负控制）、`tests/test_lgr_deploy.py`（Plain/Rep/RMS 折叠）、`tests/test_hyper_tar.py`（H/E 族 MultiScaleHyperTAR 训练↔部署）。
+- 数据：`--val-only` 不建 test loader，只用 val 选模；manifest 记 `reph_config`/`test_evaluated`。
+- 单测（34 项）：`python -m pytest tests/ -q`；全臂冒烟：`python tools/smoke_reph_v2.py`。
+- 折叠：`switch_to_deploy` 后主 logits 最大差 5.96e-8（float32）。
+

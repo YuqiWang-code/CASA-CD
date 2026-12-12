@@ -1,11 +1,16 @@
-"""H-TAR / E-TAR: shared dual-phase projection and the gated geometric change.
+"""H-TAR v2 / E-TAR v2: content-preserving symmetric dual-phase fusion (RepH v2).
 
-Design document (RepH_1.md §5): each scale projects both phases with a shared
-1x1 W into 64 spatial dims, splits them into 8 groups of 8 and lifts to the
-Lorentz hyperboloid.  The temporal branch takes the geodesic midpoint M and the
-tangent half-difference C = (B-A)/2, boosts C from the frame of M to O, forms
-the gated change T = L(g*v) with g in (1,2) from the content gate, and hands T
-to the local geometric re-parameterization (LGR) before the unchanged DCR.
+Per scale the two phases share one unbiased 1x1 projection W_s.  With grouped
+points A = L(z_A), B = L(z_B) the module computes
+
+    M = N_L(A + B)                        # geodesic midpoint (content base)
+    v = [B_M (B-A)/2]_space               # half-difference, ||v|| = sinh(d/2)
+    D = |v| (elementwise)                 # swap-symmetric change code
+    g = 1 + sigmoid(w^T [M_s, ||v||, ||v||^2] + b)   # per position, per group
+    Y = B_M^{-1} L(g D)                   # full Lorentz point, not a log vector
+
+The Euclidean twin uses m=(zA+zB)/2, v=(zB-zA)/2, Y = m + g*|v|.  The local
+geometric re-parameterisation (LGR/ELGR v2) is applied to the full point Y.
 """
 from __future__ import annotations
 
@@ -14,128 +19,113 @@ import math
 import torch
 import torch.nn as nn
 
-from model.layers.lgr_geometry import (lift_grouped, spatial_readout, LGRPlain, LGRRep,
-                                       LGRDeploy, ELGRPlain, ELGRRep, ELGRDeploy, boost_spatial)
+from model.layers.lgr_geometry import (
+    boost_spatial, build_local, inverse_boost, lift_grouped, normalize_future,
+    spatial_readout)
 
 
-class _Gate(nn.Module):
-    """Per-group content gate reading [spatial(M) 8, a, a^2] (10 inputs)."""
+class PixelGroupGate(nn.Module):
+    """Per-position, per-group gate reading [M_s (d), a, a^2]; g in (1,2)."""
 
-    def __init__(self, groups=8):
+    def __init__(self, groups: int = 8, d: int = 8):
         super().__init__()
-        self.groups = groups
-        self.weight = nn.Parameter(torch.zeros(groups, 10))
+        self.weight = nn.Parameter(torch.zeros(groups, d + 2))
         self.bias = nn.Parameter(torch.zeros(groups))
 
     def forward(self, m: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
-        m_mean = m.mean(dim=(0, 2, 3, 4))          # [G]
-        a_mean = a.mean(dim=(0, 2, 3))             # [G]
-        q_mean = (a * a).mean(dim=(0, 2, 3))       # [G]
-        logits = (self.weight[:, :8] * m_mean.unsqueeze(1)).sum(dim=1) + \
-            self.weight[:, 8] * a_mean + self.weight[:, 9] * q_mean + self.bias
-        return 1.0 + torch.sigmoid(logits)         # [G] in (1,2)
+        # m [B,G,d,H,W], a [B,G,H,W]
+        feat = torch.cat([m, a.unsqueeze(2), a.square().unsqueeze(2)], dim=2)
+        logits = (feat * self.weight[None, :, :, None, None]).sum(dim=2)
+        logits = logits + self.bias[None, :, None, None]
+        return (1.0 + logits.sigmoid()).unsqueeze(2)
 
 
 class HyperTARScale(nn.Module):
-    """One scale of H-TAR.
+    """One scale of H-TAR v2 (or E-TAR v2 when euclid=True)."""
 
-    Consumes grouped spatial feature maps [B,G,8,H,W] and returns the fused
-    Lorentz points [B,G,9,H,W].
-    """
-
-    def __init__(self, dim=64, groups=8):
+    def __init__(self, in_ch: int, dim: int = 64, groups: int = 8,
+                 local: nn.Module | None = None, euclid: bool = False):
         super().__init__()
-        assert dim == groups * 8
+        assert dim % groups == 0
         self.groups = groups
-        self.gate = _Gate(groups)
+        self.d = dim // groups
+        self.euclid = euclid
+        self.proj = nn.Conv2d(in_ch, dim, 1, bias=False)
+        nn.init.kaiming_normal_(self.proj.weight, mode="fan_out")
+        self.gate = PixelGroupGate(groups, self.d)
+        self.local = local
 
-    @staticmethod
-    def split_groups(z: torch.Tensor, groups: int):
+    def _grouped(self, z: torch.Tensor) -> torch.Tensor:
         B, C, H, W = z.shape
-        return z.reshape(B, groups, 8, H, W)
+        return z.reshape(B, self.groups, C // self.groups, H, W)
 
-    def _points(self, za: torch.Tensor, zb: torch.Tensor):
-        Xa = lift_grouped(za)
-        Xb = lift_grouped(zb)
-        Mraw = Xa + Xb
-        q = (Mraw[:, :, :1] ** 2 - (Mraw[:, :, 1:] ** 2).sum(dim=2, keepdim=True))
-        Mn = Mraw / torch.sqrt(q.clamp_min(1e-12))
-        C = 0.5 * (Xb - Xa)                      # tangent vector at Mn
-        v = boost_spatial(Mn, C)                 # [B,G,8,H,W]
-        a = v.norm(dim=2)                        # [B,G,H,W]
-        g = self.gate(Mn[:, :, 1:], a).view(1, -1, 1, 1, 1)
-        return Mn, v, a, g
-
-    def forward(self, za: torch.Tensor, zb: torch.Tensor):
-        M, v, a, g = self._points(za, zb)
-        T = lift_grouped(g * v)                  # origin-frame Lorentz point
-        return T, dict(a=a, g=g.squeeze(), v=v, M=M)
-
-
-class ETARScale(HyperTARScale):
-    """Same topology in Euclidean space: M=(A+B)/2, v=(B-A)/2, T=g*v."""
-
-    def forward(self, za: torch.Tensor, zb: torch.Tensor):
-        M = 0.5 * (za + zb)
-        v = 0.5 * (zb - za)
-        a = v.norm(dim=2)
-        g = self.gate(M, a).view(1, -1, 1, 1, 1)
-        T = g * v
-        return T, dict(a=a, g=g.squeeze(), v=v, M=M)
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        za, zb = self.proj(a), self.proj(b)
+        zag, zbg = self._grouped(za), self._grouped(zb)
+        if self.euclid:
+            m = 0.5 * (zag + zbg)
+            v = 0.5 * (zbg - zag)
+            aa = v.norm(dim=2)
+            g = self.gate(m, aa)
+            Y = m + g * v.abs()
+        else:
+            XA, XB = lift_grouped(zag), lift_grouped(zbg)
+            M = normalize_future(XA + XB)
+            v = boost_spatial(M, 0.5 * (XB - XA))
+            aa = torch.linalg.vector_norm(v, dim=2)
+            g = self.gate(M[:, :, 1:], aa)
+            Y = inverse_boost(M, lift_grouped(g * v.abs()))
+        if self.local is not None:
+            Y = self.local(Y)
+        return Y
 
 
 class MultiScaleHyperTAR(nn.Module):
-    """Four-scale shared-W TAR followed by LGR/ELGR (H or E family).
+    """Four-scale shared-W TAR v2 followed by LGR/ELGR v2.
 
-    `forward(features_a, features_b)` returns a list of [B,64,H_i,W_i] fused
-    maps, matching the list contract of `MultiScaleTAR`.
+    `forward(features_a, features_b)` returns a list of [B,64,H_i,W_i] spatial
+    feature maps, matching the MultiScaleTAR contract used by CASANet.
     """
 
-    def __init__(self, encoder_dims=(24, 32, 96, 320), dim=64, variant="h",
-                 mode="rep", rms=False, groups=8):
+    def __init__(self, encoder_dims=(24, 32, 96, 320), dim: int = 64,
+                 groups: int = 8, family: str = "h", kind: str = "id",
+                 rms: str | None = None, dc: bool = False):
         super().__init__()
-        self.variant = variant
-        self.mode = mode
+        assert family in ("h", "e")
+        self.family = family
+        self.kind = kind
         self.groups = groups
-        self.proj = nn.ModuleList(nn.Conv2d(c, dim, 1, bias=False) for c in encoder_dims)
-        for m in self.proj:
-            nn.init.kaiming_normal_(m.weight, mode="fan_out")
-            m.weight.data = m.weight.data * (1.0 / math.sqrt(2.0))
-        if variant == "h":
-            self.tar_scales = nn.ModuleList(HyperTARScale(dim, groups) for _ in encoder_dims)
-            if mode == "plain":
-                self.lgr = nn.ModuleList(LGRPlain(groups) for _ in encoder_dims)
-            else:
-                self.lgr = nn.ModuleList(LGRRep(groups, rms=rms) for _ in encoder_dims)
-        elif variant == "e":
-            self.tar_scales = nn.ModuleList(ETARScale(dim, groups) for _ in encoder_dims)
-            if mode == "plain":
-                self.lgr = nn.ModuleList(ELGRPlain(groups) for _ in encoder_dims)
-            else:
-                self.lgr = nn.ModuleList(ELGRRep(groups) for _ in encoder_dims)
-        else:
-            raise ValueError(f"unknown TAR variant: {variant}")
+        self.dim = dim
+        local_cls = None
+        scales = []
+        for in_ch in encoder_dims:
+            local = build_local(family, kind, groups=groups, d=dim // groups,
+                                rms=rms, dc=dc) if kind != "id" else None
+            scales.append(HyperTARScale(in_ch, dim, groups, local, euclid=(family == "e")))
+        self.scales = nn.ModuleList(scales)
         self.deploy = False
 
     def forward(self, features_a, features_b):
         fused = []
-        for i, (fa, fb) in enumerate(zip(features_a, features_b)):
-            za = self.proj[i](fa)
-            zb = self.proj[i](fb)
-            zag = HyperTARScale.split_groups(za, self.groups)
-            zbg = HyperTARScale.split_groups(zb, self.groups)
-            T, _ = self.tar_scales[i](zag, zbg)
-            if self.variant == "h":
-                fused.append(spatial_readout(self.lgr[i](T)))
+        for scale, fa, fb in zip(self.scales, features_a, features_b):
+            Y = scale(fa, fb)
+            if self.family == "e":
+                B, G, d, H, W = Y.shape
+                fused.append(Y.reshape(B, G * d, H, W))
             else:
-                Y = self.lgr[i](lift_grouped(T))
-                fused.append(Y[:, :, 1:].reshape(Y.shape[0], self.groups * 8,
-                                                 Y.shape[3], Y.shape[4]))
+                fused.append(spatial_readout(Y))
         return fused
 
     def switch_to_deploy(self):
-        cls = LGRDeploy if self.variant == "h" else ELGRDeploy
-        self.lgr = nn.ModuleList(cls(self.groups, kernel=blk.deploy_kernel().detach().clone())
-                                 for blk in self.lgr)
+        for scale in self.scales:
+            if scale.local is not None:
+                scale.local = scale.local.to_deploy()
         self.deploy = True
         return self
+
+    def kernel_parameters(self):
+        out = []
+        for scale in self.scales:
+            if scale.local is not None and hasattr(scale.local, "kernel_parameters"):
+                out.extend(scale.local.kernel_parameters())
+        return out
