@@ -73,7 +73,7 @@ python tools/smoke_reph_v2.py
 | 库 | arm | val F1 | 训练/deploy 参数 | deploy maxdiff |
 |---|---|---:|---|---:|
 | SYSU | legacy | 0.8109 | 2.047 M / 2.047 M | 9.5e-7 |
-| SYSU | e-tar-v2-id | 重跑中（0.7889 为冒烟残留） | 1.924 M | — |
+| SYSU | e-tar-v2-id | 0.8087（重跑） | 1.924 M | 4.8e-7 |
 | SYSU | h-tar-v2-id | 0.8055 | 1.924 M | 4.2e-7 |
 | SYSU | e-lgr-v2-plain | 0.8113 | 1.924 M | 7.2e-7 |
 | SYSU | h-lgr-v2-plain | 0.8085 | 1.924 M | 3.0e-7 |
@@ -83,4 +83,4 @@ python tools/smoke_reph_v2.py
 | LEVIR | e-lgr-v2-plain | 0.9089 | 1.924 M | 1.2e-6 |
 | LEVIR | h-lgr-v2-plain | 0.9081 | 1.924 M | 1.3e-6 |
 
-- 单种子初步：SYSU Δ_H = +0.30 cp，LEVIR Δ_H = −0.16 cp；LEVIR Δ_E = −0.05 cp。差异均在 ±0.3 cp 内，**未达到预注册的有效增益门**；与仿真 S3/S4 的"算子能力/学习收益消失"一致。P1-B（Rep/MatchedStep/RMS 三消融、14 作业）已在对
+- 单种子初步：SYSU Δ_H = +0.30 cp、Δ_E = +0.26 cp；LEVIR Δ_H = −0.16 cp、Δ_E = −0.05 cp。差异均在 ±0.3 cp 内，**未达到预注册的有效增益门**；与仿真 S3/S4 的"算子能力/学习收益消失"一致。P1-B 已开工（e-lgr-v2-rep SYSU 0.8059 < plain 0.8113）。
