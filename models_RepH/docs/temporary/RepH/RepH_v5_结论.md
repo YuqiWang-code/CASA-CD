@@ -52,7 +52,10 @@
 
 ## 4. V4-F 矩阵
 
-（待填：每库每臂 3 seed 的 val F1、配对均值/标准差、Δ 表、失败记录）
+状态：进行中（2026-12-13 03:57 起跑）。GPU0、SLOTS=2、40K 步、val-only、seed 2333 优先；
+30 任务 = 5 臂 × 2 库 × 3 seed（none / e-la-c-plain / e-la-c-rep / h-la-c-plain / h-la-c-rep）。
+单作业约 0.6–1 h（40K 步 ≈ 800 步/min），总 ETA ≈ 12–15 h。表将按完成进度回填；未完成任务在 §6 如实标注。
+起跑排障记录：checkpoint 冲突（旧 attempt 目录残留）已清空；slot 3 会 OOM（31.35 GB 上限，外部占 2.2–18.8 GB），固定 2 slot。
 
 ## 5. 判定与下一步
 
