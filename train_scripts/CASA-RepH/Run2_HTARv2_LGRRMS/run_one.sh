@@ -1,0 +1,17 @@
+#!/bin/bash
+# Run one RepH v2 arm on one dataset (P1-A: 8k steps, val-only, seed 2333).
+set -e
+ROOT=${ROOT:-/home/yqwang/outputs/CASA-CD/CASA-RepH/Run2}
+PY=${PY:-/home/yqwang/miniforge3/envs/lsrep/bin/python3}
+ARM=$1; DS=$2; GPU=$3; STEPS=$4
+DATA=/share_datasets/CD/$DS
+OUT=$ROOT/outputs/$DS/$ARM
+CKPT=$ROOT/checkpoints/$DS/$ARM
+mkdir -p "$OUT" "$CKPT"
+cd "$ROOT/runtime/Code"
+CUDA_VISIBLE_DEVICES=$GPU "$PY" -u train_CASA.py \
+  --dataset-root "$DATA" --output-dir "$OUT" --checkpoint-dir "$CKPT" \
+  --pretrained /home/yqwang/projects/CASA-CD/pretrained_weight/mobilenet_v2-b0353104.pth \
+  --module none --reph-arm "$ARM" --tar-variant reparam --decoder-variant reparam \
+  --max-steps "$STEPS" --batch-size 32 --seed 2333 --selection-split val --val-only \
+  --device cuda:0 --num-workers 2 >> "$OUT/train.log" 2>&1
