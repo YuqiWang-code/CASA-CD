@@ -39,6 +39,19 @@ Y=(t r+c,\ u+z(r+c/(1+t))),
 | 低秩支 \(u=v=0\)，无梯度 | \(A_{aux}=fg^\top J-gf^\top J\)，\(f\ne0,g=0\) 初始化，\(\partial A/\partial g\ne0\) |
 | 折折叠闭式 | \(k^*=\sum k_j\)，\(W_\delta=k_\delta I\ (\delta\ne0)\)，\(W_0=k_0 I+A^*\) |
 
+
+## 2.5 R0：Run3 证据追回（u/v 失活确认）
+
+- Run3 冻结源码位于服务器 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run3/runtime/Code`（未覆盖），
+  checkpoint 位于 `Run3/checkpoints/<dataset>/<arm>/best_model.pth`（裸 state_dict）。
+- 抽查 `SYSU-CD-256/h-la-rep` 的 `best_model.pth`：
+  - `la.layers.1.u` / `la.layers.1.v`：absmax = 0，norm = 0；
+  - `la.layers.2.u` / `la.layers.2.v`：absmax = 0，norm = 0；
+  - 同层空间支正常训练（`la.layers.1.free.v` absmax 3.69e-2、`la.layers.2.free.v` 1.63e-2）。
+- 结论：旧 LA 的低秩支从初始化到训练结束始终 \(u=v=0\)。由于 \(A_{aux}=uv^	op J-vu^	op J\)
+  对 \(u,v\) 是双线性的，双零初始化下两条支的梯度同时为零，属于**未实际验证低秩展开**
+  （而非"低秩机制失败"）。Corrected 版因此改为 \(f\neq0,g=0\) 初始化（\(\partial A/\partial g\neq0\)）。
+
 ## 3. 验收（LA1–LA4，本地 CPU FP64）
 
 | 检查 | 结果 |
