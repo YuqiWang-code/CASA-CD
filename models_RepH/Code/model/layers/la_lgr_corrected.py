@@ -153,17 +153,33 @@ class LGCorrectedLocal(nn.Module):
         return upper, b
 
     # -- forward ------------------------------------------------------------ #
-    def forward(self, X: torch.Tensor) -> torch.Tensor:
+    # Contract: H consumes [B,G,d+1,H,W] (lifted by the caller); E consumes
+    # [B,G,d,H,W] directly and never performs the unused Lift / 9-channel conv.
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         kernel = self.spatial_kernel()
         upper, b = self.generator()
         om = omega_from_upper(upper)
-        S_sp = None if kernel is None else shared_group_conv(X, kernel)
         if self.family == "h":
-            Y = corrected_h(X, S_sp, b, om)
-            return spatial_readout(Y)
-        z = X[:, :, 1:]
-        S_e = None if kernel is None else shared_group_conv(z, kernel)
-        return corrected_e(z, S_e, b, om).reshape(X.shape[0], -1, X.shape[3], X.shape[4])
+            S_sp = None if kernel is None else shared_group_conv(x, kernel)
+            return spatial_readout(corrected_h(x, S_sp, b, om))
+        S_e = None if kernel is None else shared_group_conv(x, kernel)
+        return corrected_e(x, S_e, b, om).reshape(
+            x.shape[0], -1, x.shape[3], x.shape[4])
+
+    # -- accounting --------------------------------------------------------- #
+    def audit(self):
+        """Coefficient ledger: trained coefficients, deploy-function degrees of
+        freedom, and the compact buffer coefficients actually stored."""
+        spatial_train = {"none": 0, "plain": 8, "rep": 16}[self.spatial]
+        centre = (self.groups * _D + self.groups * len(_UPPER)) if (self.center or self.lowrank) else 0
+        lowrank = 2 * self.groups * (_D + 1) if self.lowrank else 0
+        compact_kernel = 0 if self.spatial == "none" else self.groups * 9
+        compact_centre = centre  # b + upper, identical in train and deploy
+        return dict(
+            coeff_train=spatial_train * self.groups + centre + lowrank,
+            coeff_deploy_free=spatial_train * self.groups + centre,
+            coeff_compact=compact_kernel + compact_centre,
+        )
 
     # -- deploy -------------------------------------------------------------- #
     def to_deploy(self) -> "LGCorrectedDeploy":
@@ -187,14 +203,14 @@ class LGCorrectedDeploy(nn.Module):
         self.register_buffer("upper", upper.clone())
         self.family = family
 
-    def forward(self, X: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         om = omega_from_upper(self.upper)
-        S_sp = None if self.kernel is None else shared_group_conv(X, self.kernel)
         if self.family == "h":
-            return spatial_readout(corrected_h(X, S_sp, self.b, om))
-        z = X[:, :, 1:]
-        S_e = None if self.kernel is None else shared_group_conv(z, self.kernel)
-        return corrected_e(z, S_e, self.b, om).reshape(X.shape[0], -1, X.shape[3], X.shape[4])
+            S_sp = None if self.kernel is None else shared_group_conv(x, self.kernel)
+            return spatial_readout(corrected_h(x, S_sp, self.b, om))
+        S_e = None if self.kernel is None else shared_group_conv(x, self.kernel)
+        return corrected_e(x, S_e, self.b, om).reshape(
+            x.shape[0], -1, x.shape[3], x.shape[4])
 
 
 class LGCorrectedDenseRef(nn.Module):
@@ -240,23 +256,23 @@ class LGCorrectedDenseRef(nn.Module):
             self.register_buffer("b", b.clone())
         self.family = family
 
-    def forward(self, X: torch.Tensor) -> torch.Tensor:
-        B, G, C, H, W = X.shape
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.family == "h":
+            B, G, C, H, W = x.shape
             y = torch.nn.functional.conv2d(
-                torch.nn.functional.pad(X.reshape(B, G * C, H, W), (1, 1, 1, 1),
+                torch.nn.functional.pad(x.reshape(B, G * C, H, W), (1, 1, 1, 1),
                                         mode="replicate"),
                 self.W.reshape(G * C, C, 3, 3), groups=G)
             S = y.reshape(B, G, C, H, W)
-            V = S - mink_inner(X, S) * X
+            V = S - mink_inner(x, S) * x
             vv = -mink_inner(V, V)
-            return spatial_readout(torch.sqrt((1.0 + vv).clamp_min(1e-12)) * X + V)
-        z = X[:, :, 1:]
+            return spatial_readout(torch.sqrt((1.0 + vv).clamp_min(1e-12)) * x + V)
+        B, G, D, H, W = x.shape
         y = torch.nn.functional.conv2d(
-            torch.nn.functional.pad(z.reshape(B, G * _D, H, W), (1, 1, 1, 1),
+            torch.nn.functional.pad(x.reshape(B, G * D, H, W), (1, 1, 1, 1),
                                     mode="replicate"),
-            self.We.reshape(G * _D, _D, 3, 3), groups=G)
-        out = z + y.reshape(B, G, _D, H, W) + self.b[None, :, :, None, None]
+            self.We.reshape(G * D, D, 3, 3), groups=G)
+        out = x + y.reshape(B, G, D, H, W) + self.b[None, :, :, None, None]
         return out.reshape(B, -1, H, W)
 
 
@@ -268,6 +284,7 @@ class MultiScaleLGCorrected(nn.Module):
         super().__init__()
         assert dim == groups * _D
         self.groups = groups
+        self.family = family
         self.layers = nn.ModuleList([
             nn.Identity(),
             LGCorrectedLocal(_D, groups, family, spatial, center, lowrank),
@@ -275,15 +292,16 @@ class MultiScaleLGCorrected(nn.Module):
             nn.Identity(),
         ])
 
-    def _lifted(self, feature):
+    def _prepare(self, feature):
         b, c, h, w = feature.shape
         z = feature.reshape(b, self.groups, c // self.groups, h, w)
-        return lift_grouped(z)
+        # H needs the full Lorentz point; E consumes the Euclidean features.
+        return lift_grouped(z) if self.family == "h" else z
 
     def forward(self, features):
         out = []
         for layer, feature in zip(self.layers, features):
-            out.append(feature if isinstance(layer, nn.Identity) else layer(self._lifted(feature)))
+            out.append(feature if isinstance(layer, nn.Identity) else layer(self._prepare(feature)))
         return out
 
     def switch_to_deploy(self):

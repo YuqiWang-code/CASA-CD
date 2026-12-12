@@ -20,7 +20,7 @@ class CASANet(nn.Module):
                  kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
                  edge_detach="retrieval", aggregate_mode="lorentz",
                  prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False,
-                 reph_arm="legacy", la_arm="none"):
+                 reph_arm="legacy", la_arm="none", strain_arm="none"):
         super().__init__()
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
@@ -58,6 +58,21 @@ class CASANet(nn.Module):
         if la_cfg is not None:
             cls = MultiScaleLGCorrected if corrected else MultiScaleLA
             self.la = cls((24, 32, 96, 320), dim=64, groups=8, **la_cfg)
+        from model.layers.lorentz_strain import STRAIN_ARMS, MultiScaleStrain
+        if strain_arm not in STRAIN_ARMS:
+            raise ValueError(f"unknown --strain-arm: {strain_arm}")
+        if strain_arm != "none" and la_arm != "none":
+            raise ValueError("--strain-arm and --la-arm are mutually exclusive")
+        if strain_arm != "none" and (reph_arm != "legacy" or tar_variant != "reparam"
+                                     or decoder_variant != "reparam" or reparam_mode != "reparam"):
+            raise ValueError("Strain arms require --reph-arm legacy, --tar-variant/--decoder-variant "
+                             "reparam and reparam_mode reparam")
+        self.strain_arm = strain_arm
+        self.strain = None
+        if STRAIN_ARMS[strain_arm] is not None:
+            cfg = dict(STRAIN_ARMS[strain_arm])
+            self.strain = MultiScaleStrain(groups=8, family=cfg["family"],
+                                           strain=cfg["strain"], trep=cfg["trep"])
         if self.reph:
             self.tar = MultiScaleHyperTAR(
                 (24, 32, 96, 320), dim=64, groups=8,
@@ -111,6 +126,8 @@ class CASANet(nn.Module):
             tar = result
         if self.la is not None:
             tar = self.la(tar)
+        if self.strain is not None:
+            tar = self.strain(tar)
         if self.module in ("difference", "manifold"):
             enhanced, auxiliary = self.context(tar, difference,
                                                return_aux=return_aux and self.training)
@@ -154,6 +171,8 @@ class CASANet(nn.Module):
         self.tar.switch_to_deploy()
         if self.la is not None:
             self.la.switch_to_deploy()
+        if self.strain is not None:
+            self.strain.switch_to_deploy()
         self.decoder.switch_to_deploy()
         # the edge heads are training-only supervision taps; they never take part
         # in the forward pass of the deployed model, so drop them from the budget

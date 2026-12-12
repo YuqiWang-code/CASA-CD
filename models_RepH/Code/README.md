@@ -151,3 +151,26 @@
   `Simulation/LA_LGR_Corrected/la_verify.py`（LA1–LA5）全部通过；部署 14/14 臂 `maxdiff ≤ 1.68e-8`。
 - P1（8K、seed 2333、val-only）结论见 `docs/temporary/RepH/RepH_v4_LA-LGR_结论.md`：
   无跨库一致 ≥0.3 pp 增益；空间支与同族 Rep 有弱正向（<0.5 pp）。
+
+## 7. v5：Lorentz Strain 重参数化（LSR，`--strain-arm`）
+
+| `--strain-arm` | geometry | 展开 | 说明 |
+|---|---|---|---|
+| `none`（默认） | — | — | 旧 TAR（C0 基线） |
+| `e-lgr-c-plain` | E | 单 | 欧氏旧中心参考对照（C1） |
+| `e-la-c-rep` | E | 多 | 欧氏低秩展开（C2，v4 实现） |
+| `h-lg-plain` | H | 单 | H Strain-Rep 单支（C4） |
+| `h-lg-rep` | H | 多 | 核心候选（C5） |
+| `h-lg-rep-mixed` | H | 多 | 混合重复展开（H1） |
+| `legacy` | — | — | 旧 Run4 H-Rep 通道形变（C3） |
+| `h-la-c-rep` | H | 多 | v4 李代数（C6） |
+
+- 实现：`model/layers/lorentz_strain.py`；公式：$s$ 标量零和空间核 → $u=bs(X,S)$，
+  $Y=\sqrt{1+\|u\|^2}\,X+u$，折叠 $k^*=\sum_j k_j$、部署 $W=k^*$（含 $k_0$，移除中心）；
+  `h-lg-rep-mixed` 额外并列中心（$k_0=0$ 初始化，质量保持）。
+- 欧氏同族：$u_E=\kappa\,S*X+b$；初始化 $\kappa S_0=b_0=0$、$k_0=0$（归一化下恒等）；
+  权重共享：`h-lg-rep-mixed` 全部支路共享 $W$ 与 $b$（训练参数与部署一致）。
+- 验收：`tests/test_lorentz_strain.py`（8 项）+ 整网 smoke 15 臂 + S1–S3
+  （闭合式 vs DenseRef 差 0，一阶 1.1e-7，重载 0，q 2.7e-15）；部署张量构建 + 重载回读。
+- R0 修复（沿用 v5 审查）：部署检查改为 raw logits 逐级比较（`tools/deploy_check_la.py`），
+  训练事件/冒烟同步改为 raw logits；欧氏路径不再执行双曲卷积。

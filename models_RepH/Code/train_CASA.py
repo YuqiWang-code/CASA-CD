@@ -19,12 +19,14 @@ from model.casa_net import CASANet
 from model.str_tar import MultiScaleTAR
 from model.layers.la_lgr import LA_ARMS
 from model.layers.la_lgr_corrected import LA_CORRECTED_ARMS
+from model.layers.lorentz_strain import STRAIN_ARMS, calibrate_scale
 LA_ALL_ARMS = {**LA_ARMS, **{k: v for k, v in LA_CORRECTED_ARMS.items() if k != "none"}}
+STRAIN_ALL_ARMS = {k: v for k, v in STRAIN_ARMS.items() if k != "none"}
 from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
-PROTOCOL = "rep_h_v2_htar_lgr_rms_v1"
+PROTOCOL = "rep_h_v5_strain_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -487,6 +489,8 @@ def main():
     parser.add_argument("--reph-arm", choices=tuple(REPH_ARMS),
         default="legacy",
         help="RepH arm: shared-W TAR (E or H) + local geometric re-parameterization")
+    parser.add_argument("--strain-arm", choices=tuple(STRAIN_ARMS), default="none",
+                        help="RepH v5 Lorentz Strain arm (additive adapter; mutually exclusive with --la-arm)")
     parser.add_argument("--val-only", action="store_true",
         help="P1 protocol: train on the val list only (no test-set access)")
     args = parser.parse_args()
@@ -514,6 +518,13 @@ def main():
             parser.error("--la-arm is an additive adapter; use the legacy TAR and --module none")
         if (args.tar_variant, args.decoder_variant, args.reparam_mode) != ("reparam", "reparam", "reparam"):
             parser.error("--la-arm requires reparam on the TAR, the decoder and the local blocks")
+    if args.strain_arm != "none":
+        if args.la_arm != "none":
+            parser.error("--strain-arm and --la-arm are mutually exclusive")
+        if args.reph_arm != "legacy" or args.module != "none":
+            parser.error("--strain-arm is an additive adapter; use the legacy TAR and --module none")
+        if (args.tar_variant, args.decoder_variant, args.reparam_mode) != ("reparam", "reparam", "reparam"):
+            parser.error("--strain-arm requires reparam on the TAR, the decoder and the local blocks")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
@@ -547,7 +558,18 @@ def main():
                     edge_detach=args.edge_detach,
         prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
         reparam_mode=args.reparam_mode, hra_opt=args.hra_opt,
-                      reph_arm=args.reph_arm, la_arm=args.la_arm).to(device)
+                      reph_arm=args.reph_arm, la_arm=args.la_arm,
+                      strain_arm=args.strain_arm).to(device)
+    if getattr(model, "strain", None) is not None:
+        with torch.no_grad():
+            batch_img, _ = next(iter(train_loader))
+            fa = model.encoder(batch_img[:, :3].to(device).float())
+            fb = model.encoder(batch_img[:, 3:].to(device).float())
+            outs = model.tar(fa[1:], fb[1:])
+            if isinstance(outs, tuple):
+                outs = outs[0]
+            for layer, feat in zip(model.strain.layers, outs):
+                layer.scale.fill_(calibrate_scale(feat.reshape(feat.shape[0], -1)))
     matched = None
     if getattr(model, "reph", None) and model.reph.get("matched_step"):
         matched = {id(p) for p in model.tar.kernel_parameters()}
@@ -564,6 +586,11 @@ def main():
                     la_arm=args.la_arm,
                     la_config=(dict(LA_ALL_ARMS[args.la_arm]) if args.la_arm != "none" else None),
                     la_parameters=(model.la is not None and sum(p.numel() for p in model.la.parameters())),
+                    strain_arm=args.strain_arm,
+                    strain_config=(dict(STRAIN_ARMS[args.strain_arm]) if args.strain_arm != "none" else None),
+                    strain_parameters=(model.strain is not None and sum(p.numel() for p in model.strain.parameters())),
+                    strain_scales=([float(x.scale) for x in model.strain.layers]
+                                   if getattr(model, "strain", None) is not None else None),
                     val_only=bool(args.val_only), test_evaluated=not bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,
@@ -660,7 +687,7 @@ def main():
                      "interior_positive_weight", "context_heads", "detail_head", "detail_target",
                      "tar_variant", "decoder_variant", "reparam_mode", "hra_opt",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
-                     "reph_arm", "la_arm", "val_only",
+                     "reph_arm", "la_arm", "strain_arm", "val_only",
                      "support", "kv_hierarchy", "freeze_tau", "edge_supervision", "prototype_pooling"):
             stored = checkpoint["manifest"].get(name, manifest[name])
             if stored != manifest[name]:
@@ -679,8 +706,11 @@ def main():
             (parent / "continuations.json").write_text(
                 json.dumps(manifest["continuations"], indent=2), encoding="utf-8")
         print(f"[RESUME] {json.dumps(continuation)}", flush=True)
-        train_loader.generator.set_state(checkpoint["loader_rng_state"]["train"])
-        select_loader.generator.set_state(checkpoint["loader_rng_state"]["evaluation"])
+        loader_state = checkpoint.get("loader_rng_state") or {}
+        if loader_state.get("train") is not None and getattr(train_loader, "generator", None):
+            train_loader.generator.set_state(loader_state["train"])
+        if loader_state.get("evaluation") is not None and getattr(select_loader, "generator", None):
+            select_loader.generator.set_state(loader_state["evaluation"])
         del checkpoint
     else:
         for parent in [args.output_dir, args.checkpoint_dir]:
@@ -691,6 +721,7 @@ def main():
                                                               decoder_variant=args.decoder_variant,
                                                               reparam_mode=args.reparam_mode,
                                                               la_arm=args.la_arm,
+                                                              strain_arm=args.strain_arm,
                                                               hra_opt=bool(args.hra_opt and args.module == "manifold"),
                                                               selection_split=args.selection_split,
                                                               detail_head=args.detail_head,
@@ -773,7 +804,10 @@ def main():
         save_checkpoint(dict(epoch=epoch + 1, step=step, state_dict=model.state_dict(),
                              optimizer=optimizer.state_dict(), best_f1=best_f1, best_epoch=best_epoch,
                              best_state_dict=best_weights, manifest=manifest, rng_state=rng_state(),
-                             loader_rng_state=dict(train=train_loader.generator.get_state())), checkpoint_path)
+                             loader_rng_state=dict(
+                                 train=train_loader.generator.get_state() if getattr(train_loader, "generator", None) else None,
+                                 evaluation=select_loader.generator.get_state() if getattr(select_loader, "generator", None) else None)),
+                        checkpoint_path)
         if improved:
             save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
     val_loader.generator = torch.Generator().manual_seed(args.seed + 1)
@@ -786,21 +820,26 @@ def main():
         image, _ = next(iter(val_loader))
         image = image[:1].to(device).float()
         deploy, deployment = verify_deployment(model, image)
-        probe_arm = args.la_arm if args.la_arm != "none" else args.reph_arm
+        probe_arm = (args.la_arm if args.la_arm != "none"
+                     else (args.strain_arm if args.strain_arm != "none" else args.reph_arm))
         probe = dict(protocol=PROTOCOL, arm=probe_arm, reph_arm=args.reph_arm,
-                     la_arm=args.la_arm, val_only=True,
+                     la_arm=args.la_arm, strain_arm=args.strain_arm, val_only=True,
                      selection_split="val", test_evaluated=False,
                      val_probe=probe_score, deploy_check=deployment,
                      best_epoch=best_epoch, best_selection_f1=best_f1,
                      total_params_m=params,
                      arm_config=(dict(LA_ALL_ARMS[args.la_arm]) if args.la_arm != "none"
-                                 else (dict(model.reph) if getattr(model, "reph", None) else None)))
+                                 else (dict(STRAIN_ALL_ARMS[args.strain_arm])
+                                       if args.strain_arm != "none"
+                                       else (dict(model.reph) if getattr(model, "reph", None) else None))))
         (args.output_dir / "val_probe_result.json").write_text(json.dumps(probe, indent=2), encoding="utf-8")
         print("=== VAL PROBE ===", flush=True)
         if args.la_arm != "none":
-            print(f"[MODE] rep_h_v3_{args.la_arm}", flush=True)
+            print(f"[MODE] rep_h_v5_{args.la_arm}", flush=True)
+        elif args.strain_arm != "none":
+            print(f"[MODE] rep_h_v5_{args.strain_arm}", flush=True)
         else:
-            print(f"[MODE] rep_h_v2_{args.reph_arm}", flush=True)
+            print(f"[MODE] rep_h_v5_{args.reph_arm}", flush=True)
         print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
         print(f"Recall={probe_score['recall']:.6f} | Precision={probe_score['precision']:.6f} | OA={probe_score['OA']:.6f} | F1={probe_score['F1']:.6f} | IoU={probe_score['IoU']:.6f} | Kappa={probe_score['Kappa']:.6f}", flush=True)
         print(f"[BEST-EPOCH] {best_epoch}", flush=True)

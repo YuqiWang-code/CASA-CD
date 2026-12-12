@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Sole scheduler for RepH Run5 (V4-F Lorentz Strain formal training).
+
+Single instance (lock file); runs jobs_V4F.json on GPU with SLOTS processes.
+Completion is the per-job val_probe_result.json; failures are recorded but do
+not stop the queue.  Writes pipeline_status.json / placement.json and finally
+P1_DONE or P1_FAILED.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("REPH_ROOT", "/home/yqwang/outputs/CASA-CD/CASA-RepH/Run5"))
+GPU = os.environ.get("GPU", "1")
+SLOTS = int(os.environ.get("SLOTS", "2"))
+POLL = float(os.environ.get("POLL", "20"))
+PROTOCOL = "rep_h_v5_strain_v1"
+
+lock = ROOT / "pipeline.pid"
+if lock.exists():
+    try:
+        pid = int(lock.read_text().strip())
+        os.kill(pid, 0)
+        print(f"[PIPE] already running pid={pid}", flush=True)
+        sys.exit(0)
+    except (ValueError, ProcessLookupError):
+        pass
+lock.write_text(str(os.getpid()))
+
+jobs = json.loads((ROOT / "jobs_V4F.json").read_text())
+status_path = ROOT / "pipeline_status.json"
+placement_path = ROOT / "placement.json"
+
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+
+state = load(status_path, {"status": "running", "protocol": PROTOCOL,
+                           "completed": [], "failed": [], "active": {},
+                           "started": time.strftime("%Y-%m-%d %H:%M:%S")})
+running = {}
+
+
+def out_dir(job):
+    return (ROOT / "outputs" / "V4F" / job["dataset"] / job["arm"] /
+            f'seed{job["seed"]}' / f'steps{job["steps"]}' / "attempt01")
+
+
+def key(job):
+    return f'{job["dataset"]}|{job["arm"]}|s{job["seed"]}|{job["steps"]}'
+
+
+def save():
+    state["active"] = {str(p): v["key"] for p, v in running.items()}
+    status_path.write_text(json.dumps(state, indent=1))
+    placement_path.write_text(json.dumps(
+        {v["key"]: {"pid": p, "log": v["log"]} for p, v in running.items()}, indent=1))
+
+
+def poll():
+    for pid in list(running):
+        proc = running[pid]["proc"]
+        rc = proc.poll()
+        if rc is None:
+            continue
+        info = running.pop(pid)
+        k, log = info["key"], info["log"]
+        if rc == 0 and (out_dir(info["job"]) / "val_probe_result.json").exists():
+            if k not in state["completed"]:
+                state["completed"].append(k)
+            print(f"[PIPE] done {k}", flush=True)
+        else:
+            state.setdefault("failed", []).append({"job": k, "rc": rc, "log": log})
+            print(f"[PIPE] FAILED {k} rc={rc} log={log}", flush=True)
+        save()
+
+
+def launch(job):
+    k = key(job)
+    d = out_dir(job)
+    d.mkdir(parents=True, exist_ok=True)
+    log = ROOT / "logs" / f'{job["dataset"]}__{job["arm"]}__s{job["seed"]}.outer.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = GPU
+    cmd = [str(ROOT / "run_one.sh"), job["arm"], job["dataset"], GPU,
+           str(job["steps"]), str(job["seed"])]
+    with open(log, "a") as fh:
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env)
+    running[proc.pid] = {"key": k, "log": str(log), "proc": proc, "job": job}
+    print(f"[PIPE] start {k} pid={proc.pid}", flush=True)
+    save()
+
+
+def main():
+    print(f"[PIPE] root={ROOT} gpu={GPU} slots={SLOTS} jobs={len(jobs)}", flush=True)
+    for job in jobs:
+        if key(job) in state["completed"]:
+            continue
+        if (out_dir(job) / "val_probe_result.json").exists():
+            state["completed"].append(key(job))
+            save()
+            continue
+        while len(running) >= SLOTS:
+            poll()
+            if len(running) >= SLOTS:
+                time.sleep(POLL)
+        launch(job)
+        poll()
+    while running:
+        poll()
+        time.sleep(POLL)
+    if state.get("failed"):
+        state["status"] = "failed"
+        (ROOT / "P1_FAILED").write_text(json.dumps(state["failed"], indent=1))
+    else:
+        state["status"] = "completed"
+        (ROOT / "P1_DONE").write_text(json.dumps(state, indent=1))
+    save()
+    print("[PIPE] finished", state["status"], flush=True)
+
+
+if __name__ == "__main__":
+    main()
