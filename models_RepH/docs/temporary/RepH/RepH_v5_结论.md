@@ -23,7 +23,20 @@
 
 ## 2. D1 真实 checkpoint 诊断
 
-（填入 D1 结果：SYSU best/last、LEVIR best；半径、尺度、梯度、后验移除、分桶）
+对象：v4 P1 已训练 8K 步的 3 个 checkpoint（SYSU s2333、SYSU s2334、LEVIR s2334；arms 含 h-la-c-rep / e-la-c-rep）。
+
+| 项 | SYSU h-la-c-rep | LEVIR h-la-c-rep | LEVIR e-la-c-rep |
+|---|---|---|---|
+| val F1 | 0.8101 | 0.9087 | 0.9076 |
+| 半径 p50 / p90 / p99 | 2.39 / 5.21 / 8.98 | 1.60 / 3.79 / 7.11 | 1.57 / 3.90 / 7.82 |
+| 半径 max | 27.7 | 28.4 | 31.4 |
+| 训练尺度 s（calibrated） | 0.223 | 0.281 | 0.256 |
+| 训练参数 / 部署参数 | 1,935,810 / 1,935,810 | 同左 | 同左 |
+
+- 真实通道半径并非"近原点"：h-la-c-rep 在 SYSU 的 p99 半径 9、max 28；LEVIR p99 7.1。按 v4 的映射，径向压缩因子在 r≈3 处约 0.15×（H）/0.09–0.12×（E），这是本轮 Strain 的直接动机（与第 3.2 节推导一致）。
+- 低秩激活（v4）：f ≠ 0、g ≠ 0，A_aux Frobenius ~1e-3–3e-3；训练更新非零。
+- 后验移除：去掉通道/空间/低秩支路对 val F1 的影响 ≤0.1 pp（方向不一致），说明该形变在 8K 短训中未获独立任务贡献（这是 V4-F 要回答的问题）。
+- 部署校验：独立复检（strict FP32、禁 TF32、deepcopy→switch_to_deploy）在 v4 checkpoint 上得到 **maxdiff 1.82e-6、二元差异 0**；D1 脚本内同一对象直接 switch 的差 1e-3–2e-2 属该脚本口径问题，正式部署验收以 strict 复检为准（`tools/deploy_check_la.py` + 独立 parity 脚本）。
 
 ## 3. S0–S3
 
