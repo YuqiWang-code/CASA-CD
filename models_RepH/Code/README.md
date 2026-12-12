@@ -117,3 +117,16 @@
 - 单测（34 项）：`python -m pytest tests/ -q`；全臂冒烟：`python tools/smoke_reph_v2.py`。
 - 折叠：`switch_to_deploy` 后主 logits 最大差 5.96e-8（float32）。
 
+
+## 5. v3：LA-LGR（洛伦兹李代数重参数化）臂
+
+| `--la-arm` | 训练态 | 部署态 | 训练参数/层（8 组，每 level） |
+|---|---|---|---|
+| 无（默认） | 保留 v2 重参数化 | 同 v2 | — |
+| `e-la-plain` | Y=X0+S（同结构对照） | X0+K⊛S | 44×8 |
+| `h-la-plain` | Y=exp(Σcoef A)X0 后切空间混合 | X0+K⊛S | 44×8 |
+| `h-la-rep` | 上 + u/v 多支路（K=K0+Σ） | 折叠为单核 | 62×8 |
+| `h-la-channel` | 预组合 W=blkdiag(u,v)，u=s·a、v=s(2−a) | 折叠为单核 | 36×8 |
+| `h-la-diag` | 对角+中心系数 | 折叠为单核 | 44×8 |
+
+约束：`--la-arm` 要求 `--tar-variant reparam --decoder-variant reparam`；`--reph-arm legacy` 时 LA 接在 TAR 输出后。部署输出与训练输出逐位一致（≤2e-4）。
