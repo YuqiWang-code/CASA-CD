@@ -14,17 +14,16 @@ for ds in DATASETS:
                 continue
             with open(files[-1], encoding='utf-8') as f:
                 d = json.load(f)
-            m = d.get('metrics', {})
-            dep = d.get('deploy', {})
+            m = d.get('val_probe', {})
+            dep = d.get('deploy_check', {})
             rows.append(dict(dataset=ds, arm=arm, seed=seed,
                              best_epoch=d.get('best_epoch'),
                              val_f1=m.get('F1'),
-                             tp=m.get('TP'), fp=m.get('FP'), fn=m.get('FN'),
-                             changed_f1=m.get('changed_F1'),
-                             unchanged_f1=m.get('unchanged_F1'),
-                             deploy_maxdiff=dep.get('max_prob_diff'),
+                             precision=m.get('precision'), recall=m.get('recall'),
+                             iou=m.get('IoU'), oa=m.get('OA'),
+                             deploy_maxdiff=dep.get('max_diff'),
                              deploy_disagreement=dep.get('binary_disagreement'),
-                             lr=d.get('lr')))
+                             total_params_m=d.get('total_params_m')))
 with open(f'{ROOT}/results_v4f.csv', 'w', newline='', encoding='utf-8') as f:
     w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ['dataset'])
     w.writeheader(); w.writerows(rows)
