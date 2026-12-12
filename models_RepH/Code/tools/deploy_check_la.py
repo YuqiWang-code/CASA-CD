@@ -63,7 +63,8 @@ def main():
             manifest = json.load(open(mp, encoding="utf-8"))
             model = build(manifest)
             state = torch.load(cp, map_location="cpu", weights_only=False)
-            model.load_state_dict(state["model"])
+            state = state["model"] if isinstance(state, dict) and "model" in state else state
+            model.load_state_dict(state)
             model.eval()
             with torch.no_grad():
                 logits = model(a, b)[0]
@@ -74,6 +75,7 @@ def main():
             pd = torch.sigmoid(logits_d) > 0.5
             mismatch = int((p != pd).sum())
             params = sum(v.numel() for v in deploy.parameters())
+            params += sum(t.numel() for t in deploy.buffers() if t.is_floating_point())
             report = dict(max_diff=maxdiff, binary_disagreement=mismatch,
                           deploy_params=params, check="strict_fp32, random_input")
             with open(os.path.join(out, "deploy_check.json"), "w", encoding="utf-8") as fh:

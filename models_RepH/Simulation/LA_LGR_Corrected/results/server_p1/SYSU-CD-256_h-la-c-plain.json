@@ -1,0 +1,38 @@
+{
+  "protocol": "rep_h_v2_htar_lgr_rms_v1",
+  "arm": "h-la-c-plain",
+  "reph_arm": "legacy",
+  "la_arm": "h-la-c-plain",
+  "val_only": true,
+  "selection_split": "val",
+  "test_evaluated": false,
+  "val_probe": {
+    "Kappa": 0.7588239874262361,
+    "IoU": 0.6789719534213841,
+    "F1": 0.8087948128868848,
+    "OA": 0.9206536254882808,
+    "recall": 0.7794814921730275,
+    "precision": 0.8403991371700602,
+    "Pre": 0.6710022125958689
+  },
+  "deploy_check": {
+    "policy": "strict_fp32_fold_v1",
+    "tolerance": 0.0002,
+    "max_diff": 2.980232238769531e-07,
+    "per_scale_max_diff": [
+      2.980232238769531e-07,
+      3.5762786865234375e-07,
+      2.384185791015625e-07,
+      4.172325134277344e-07
+    ],
+    "binary_disagreement": 0
+  },
+  "best_epoch": 7,
+  "best_selection_f1": 0.8087948128868848,
+  "total_params_m": 2.047829,
+  "arm_config": {
+    "family": "h",
+    "spatial": "plain",
+    "center": true
+  }
+}

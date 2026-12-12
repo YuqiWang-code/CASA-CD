@@ -148,7 +148,10 @@ class LADeploy(nn.Module):
 
     def __init__(self, kernel, upper, b, family="h"):
         super().__init__()
-        self.kernel = None if kernel is None else kernel.clone()
+        if kernel is None:
+            self.kernel = None
+        else:
+            self.register_buffer("kernel", kernel.clone())
         self.register_buffer("upper", upper.clone())
         self.register_buffer("b", b.clone())
         self.family = family

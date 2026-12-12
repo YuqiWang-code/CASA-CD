@@ -130,3 +130,24 @@
 | `h-la-diag` | 对角+中心系数 | 折叠为单核 | 44×8 |
 
 约束：`--la-arm` 要求 `--tar-variant reparam --decoder-variant reparam`；`--reph-arm legacy` 时 LA 接在 TAR 输出后。部署输出与训练输出逐位一致（≤2e-4）。
+
+
+## 6. v4：LA-LGR-Corrected（统一局部回缩 + 时间优先李代数 + 低秩 f≠0/g=0）
+
+| `--la-arm` | 空间 | 中心生成元 | 展开 | 说明 |
+|---|---|---|---|---|
+| `none`（默认） | 无 | 无 | 无 | 旧 TAR（C0 基线） |
+| `h-lgr-c-plain` | H 零和标量核 | 无 | 单 | 同落点空间对照（C1） |
+| `e-la-c-plain` | E 零和标量核 | E 平移+反对称 | 单 | 同容量欧氏对照（C2） |
+| `e-la-c-rep` | E 零和标量核 | E 主+低秩 | 多 | 欧氏展开（C3） |
+| `h-la-c-plain` | H 零和标量核 | H 完整李代数 | 单 | 双曲直接训练（C4） |
+| `h-la-c-rep` | H 零和标量核 | H 主+低秩 | 多 | 核心候选（C5） |
+| `h-la-c-channel` | 无 | H 完整李代数 | 单 | 通道-only（C6） |
+
+- 实现：`model/layers/la_lgr_corrected.py`；`casa_net.py` 的 `--la-arm` 同时接受 v3/v4 表；
+  中心生成元 $A=\begin{bmatrix}0&b^\top\\ b&\Omega\end{bmatrix}$，低秩 $A_{aux}=fg^\top J-gf^\top J$，
+  $f\ne0,g=0$ 初始化（保证梯度非零）；折叠后每层只留 3×3 共享标量核、$b$、$\Omega$。
+- 验收：`tools/smoke_la_corrected.py`（12 项）+ `tests/test_la_lgr_corrected.py`（10 项）+
+  `Simulation/LA_LGR_Corrected/la_verify.py`（LA1–LA5）全部通过；部署 14/14 臂 `maxdiff ≤ 1.68e-8`。
+- P1（8K、seed 2333、val-only）结论见 `docs/temporary/RepH/RepH_v4_LA-LGR_结论.md`：
+  无跨库一致 ≥0.3 pp 增益；空间支与同族 Rep 有弱正向（<0.5 pp）。
