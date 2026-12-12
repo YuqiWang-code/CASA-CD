@@ -49,13 +49,17 @@ def squared_distance(zx: torch.Tensor, zy: torch.Tensor) -> torch.Tensor:
     d2 = (zx - zy).pow(2).sum(dim=-1)
     dt = (tx - ty).pow(2)
     h = 0.5 * (d2 - dt)
+    # h >= 0 mathematically; clamp tiny negative roundoff.
+    h = h.clamp_min(0.0)
     small = h < 1e-6
-    # asinh(sqrt(h/2)) for the regular branch; h>=0 mathematically.
-    hc = h.clamp_min(0.0)
-    a = torch.asinh((0.5 * hc).sqrt())
-    out = 4.0 * a * a
-    out_small = 2.0 * hc - hc * hc / 3.0
-    return torch.where(small, out_small, out)
+    # R0 fix: protect the inactive regular branch as well. sqrt(0) has Inf
+    # gradient; an unselected `where` branch with zero upstream grad still
+    # produces NaN on some PyTorch versions. Clamp the regular input.
+    h_regular = h.clamp_min(1e-6)
+    a = torch.asinh((0.5 * h_regular).sqrt())
+    regular = 4.0 * a * a
+    taylor = 2.0 * h - h * h / 3.0
+    return torch.where(small, taylor, regular)
 
 
 def distance(zx: torch.Tensor, zy: torch.Tensor) -> torch.Tensor:

@@ -21,6 +21,12 @@ def ap(scores, labels) -> float:
     """Non-interpolated Average Precision, tie-aware (sklearn definition)."""
     s = np.asarray(scores, dtype=np.float64).ravel()
     y = np.asarray(labels, dtype=np.int64).ravel()
+    n_pos = int((y == 1).sum())
+    n = int(y.size)
+    if n_pos == 0:      # no positives: AP is not defined -> NA
+        return float('nan')
+    if n_pos == n:      # all positives: sklearn convention AP = 1
+        return 1.0
     if np.unique(y).size < 2:
         return float('nan')
     order = np.argsort(-s, kind='mergesort')

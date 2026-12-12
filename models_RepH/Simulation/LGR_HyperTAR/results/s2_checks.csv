@@ -1,0 +1,83 @@
+check,case,value,tol,ok,stress,note
+fold_tangent==static,"D=2,G=1,H=8",4.440892098500626e-16,1e-10,1,0,
+fold_point==static,"D=2,G=1,H=8",1.0658141036401503e-14,1e-10,1,0,
+const_identity,"D=2,G=1,H=8",0.0,1e-12,1,0,
+noop_guard,"D=2,G=1,H=8",1.879128546784618,1e-06,1,0,random signed kernels must change output
+fold_tangent==static,"D=8,G=1,H=8",8.881784197001252e-16,1e-10,1,0,
+fold_point==static,"D=8,G=1,H=8",4.440892098500626e-14,1e-10,1,0,
+const_identity,"D=8,G=1,H=8",0.0,1e-12,1,0,
+noop_guard,"D=8,G=1,H=8",1.7512177153894486,1e-06,1,0,random signed kernels must change output
+fold_tangent==static,"D=8,G=8,H=16",1.0658141036401503e-14,1e-10,1,0,
+fold_point==static,"D=8,G=8,H=16",1.3500311979441904e-13,1e-10,1,0,
+const_identity,"D=8,G=8,H=16",0.0,1e-12,1,0,
+noop_guard,"D=8,G=8,H=16",25.51868566620672,1e-06,1,0,random signed kernels must change output
+fold_tangent==static,"D=16,G=8,H=32",1.7763568394002505e-14,1e-10,1,0,
+fold_point==static,"D=16,G=8,H=32",5.515587986337778e-13,1e-10,1,0,
+const_identity,"D=16,G=8,H=32",0.0,1e-12,1,0,
+noop_guard,"D=16,G=8,H=32",38.61486675129158,1e-06,1,0,random signed kernels must change output
+fold_tangent==static,"D=16,G=8,H=64",1.7763568394002505e-14,1e-10,1,0,
+fold_point==static,"D=16,G=8,H=64",5.080380560684716e-13,1e-10,1,0,
+const_identity,"D=16,G=8,H=64",0.0,1e-12,1,0,
+noop_guard,"D=16,G=8,H=64",42.57418814492144,1e-06,1,0,random signed kernels must change output
+two_layer,"D=8,G=8",2.546585164964199e-11,1e-10,1,0,
+fold_fp32,D=2,3.814697265625e-06,0.0002,1,0,
+fold_fp32,D=8,3.0517578125e-05,0.0002,1,0,
+fold_fp32,D=16,3.0517578125e-05,0.0002,1,0,
+fold_fp64_highradius,r=3.0,5.646138982878778e-14,1e-09,1,1,relative to max|x|; r>2 stress reported
+fold_fp32_highradius,r=3.0,0.000244140625,1.0,1,1,"stress: reported, not a gate"
+fold_fp64_highradius,r=6.0,1.8468029400558685e-11,1e-09,1,1,relative to max|x|; r>2 stress reported
+fold_fp32_highradius,r=6.0,3.0,1.0,1,1,"stress: reported, not a gate"
+branch_grad_nonzero,diag,0.0,0.0,1,0,every branch must receive a task gradient
+branch_grad_nonzero,h,0.0,0.0,1,0,every branch must receive a task gradient
+branch_grad_nonzero,main,0.0,0.0,1,0,every branch must receive a task gradient
+branch_grad_nonzero,v,0.0,0.0,1,0,every branch must receive a task gradient
+grad_fd,"main(0, 0)",1.1276085842837347e-08,0.0009983309797689799,1,0,
+grad_fd,"main(0, 3)",1.524756498838542e-08,0.002115942981788521,1,0,
+grad_fd,"main(1, 5)",3.1167246561381035e-08,0.010690033660125666,1,0,
+grad_point_vs_tangent,"tensor([[ 142.1742,  108.5438,  116.1532,  -42.9698],
+        [-357.0356, -671.2829, -104.8464, -506.0761],
+        [ 420.4535,  233.0816,  561.8705,  425.5583],
+        [-208.5225, -332.6627,  -98.2860, -368.1885],
+        [-344.6901, -611.7422, -612.6871, -702.5150],
+        [-222.8801, -252.6884, -167.6458, -548.7157],
+        [-194.4004,  -32.4901, -182.1056, -317.9828],
+        [  79.2913,  114.0623,  105.5854,   -7.5553]])",0.0,1e-09,1,0,
+grad_point_vs_tangent,"tensor([[  20.6063,  -52.7384],
+        [-187.8061, -210.1947],
+        [ 623.4835,  617.0801],
+        [-422.8477, -392.4796],
+        [-660.7103, -183.4351],
+        [-254.8978, -120.6016],
+        [ -88.3969,  -57.5379],
+        [  10.6039,  120.4267]])",0.0,1e-09,1,0,
+grad_point_vs_tangent,"tensor([[ 142.1742,  348.5345,  108.5438,   20.6063,  -52.7384,  116.1532,
+           26.6798,  -42.9698],
+        [-357.0356, -453.5983, -671.2829, -187.8061, -210.1947, -104.8464,
+         -215.0251, -506.0761],
+        [ 420.4535,  466.2659,  233.0816,  623.4835,  617.0801,  561.8705,
+          660.1644,  425.5583],
+        [-208.5225, -123.4253, -332.6627, -422.8477, -392.4796,  -98.2860,
+         -597.9941, -368.1885],
+        [-344.6901, -989.7249, -611.7422, -660.7103, -183.4351, -612.6871,
+         -904.3712, -702.5150],
+        [-222.8801,  195.1772, -252.6884, -254.8978, -120.6016, -167.6458,
+         -194.4847, -548.7157],
+        [-194.4004, -111.1035,  -32.4901,  -88.3969,  -57.5379, -182.1056,
+         -320.0808, -317.9828],
+        [  79.2913,  -27.8089,  114.0623,   10.6039,  120.4267,  105.5854,
+           39.0234,   -7.5553]])",0.0,1e-09,1,0,
+grad_point_vs_tangent,"tensor([[ 348.5345,   26.6798],
+        [-453.5983, -215.0251],
+        [ 466.2659,  660.1644],
+        [-123.4253, -597.9941],
+        [-989.7249, -904.3712],
+        [ 195.1772, -194.4847],
+        [-111.1035, -320.0808],
+        [ -27.8089,   39.0234]])",0.0,1e-09,1,0,
+init_EH_kernel_match,deploy kernel,0.0,0.0,1,0,by construction same noncentre coefficients -> same zero-sum kernel
+rms_stats_update,train,0.7634475155968916,0.001,1,0,EMA must move
+rms_stats_frozen,eval,0.0,0.0,1,0,
+rms_eval==deploy,frozen,5.329070518200751e-15,1e-10,1,0,
+deploy_reload,state_dict,0.0,0.0,1,0,
+deploy_idempotent,rebuild,0.0,0.0,1,0,
+train_smoke,30 Adam steps,1.2893578992303705,1e-12,1,0,loss 1.335e+00 -> 4.599e-02

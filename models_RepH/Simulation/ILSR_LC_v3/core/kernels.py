@@ -31,8 +31,9 @@ def scatter_kernel(u, v, support='J3'):
     """u: dict offset->value (>=0), v: dict cross offset->value. Returns (a,b) 3x3."""
     vals = list(u.values()) + list(v.values())
     dt = vals[0].dtype if vals else torch.get_default_dtype()
-    a = torch.zeros(3, 3, dtype=dt)
-    b = torch.zeros(3, 3, dtype=dt)
+    dev = vals[0].device if vals else torch.device('cpu')
+    a = torch.zeros(3, 3, dtype=dt, device=dev)
+    b = torch.zeros(3, 3, dtype=dt, device=dev)
     for (dy, dx), val in u.items():
         a[dy + 1, dx + 1] = val
     for (dy, dx), val in v.items():
@@ -77,7 +78,8 @@ class LorentzKernel(torch.nn.Module):
         u[(0, 0)] = u0
         with torch.no_grad():
             self.u_raw.copy_(inv_softplus(torch.tensor([max(u[o], 1e-12) for o in SUPPORTS[self.support]])))
-            self.v_raw.copy_(inv_softplus(torch.tensor([max(v[c], 1e-12) for c in SUPPORTS[self.support] if c in CROSS])))
+            if self.v_raw.numel() > 0:
+                self.v_raw.copy_(inv_softplus(torch.tensor([max(v[c], 1e-12) for c in SUPPORTS[self.support] if c in CROSS])))
 
     def coefficients(self):
         u = softplus(self.u_raw)

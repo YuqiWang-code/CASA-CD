@@ -1,0 +1,209 @@
+S3 mechanism scenes: 4056 rows, 95 gate checks, 95/95 gates pass, 0 failures
+FP64, G=8, D=8, field 32x32, seed 2333, torch 2.9.0+cpu
+scenes: constant, vstep, hstep, dstep, line, obj2, obj4, noise, weakobj2, weaknoise
+modes : spatial_amp, geodesic_d, common_boost
+operators: H-smooth, H-extrap, H-h, H-v, H-diag, H-smooth-eps, E-smooth, E-extrap, E-h, E-v, E-diag, E-smooth-eps, H-group-pos, H-group-pos-G2
+
+[1] cross-edge distance ratio, vertical step, geodesic d=0.5 (<1 blur, >1 sharpen)
+  operator          value
+  H-smooth          0.2232
+  E-smooth          0.2520
+  H-extrap          1.7768
+  E-extrap          1.7215
+  H-h               0.4804
+  H-v               1.0000
+  H-diag            0.0307
+  H-smooth-eps      0.2232
+  H-group-pos       0.8335
+  H-group-pos-G2    0.3525
+
+[2] cross-edge distance ratio, vertical step, spatial amplitude A=1.0
+  operator          value
+  H-smooth          0.1706
+  E-smooth          0.2537
+  H-extrap          1.8294
+  E-extrap          1.6939
+  H-h               0.4406
+  H-v               1.0000
+  H-diag            0.0889
+  H-smooth-eps      0.1706
+  H-group-pos       0.8339
+  H-group-pos-G2    0.3182
+
+[3] cross-edge distance ratio, horizontal step, geodesic d=0.5
+  operator          value
+  H-smooth          0.2232
+  E-smooth          0.2520
+  H-extrap          1.7768
+  E-extrap          1.7215
+  H-h               1.0000
+  H-v               0.4804
+  H-diag            0.0307
+  H-smooth-eps      0.2232
+  H-group-pos       0.8335
+  H-group-pos-G2    0.3525
+
+[4] cross-edge distance ratio, diagonal step, geodesic d=0.5
+  operator          value
+  H-smooth          0.2232
+  E-smooth          0.2520
+  H-extrap          1.7768
+  E-extrap          1.7215
+  H-h               0.4804
+  H-v               0.4804
+  H-diag            0.4804
+  H-smooth-eps      0.2232
+  H-group-pos       0.6670
+  H-group-pos-G2    0.3525
+
+[5] residual contrast ratio, 1px line, geodesic d=0.5
+  operator          value
+  H-smooth          0.1460
+  E-smooth          0.1237
+  H-extrap          2.1460
+  E-extrap          2.0238
+  H-h               0.2338
+  H-v               0.9642
+  H-diag            0.4800
+  H-smooth-eps      0.1460
+  H-group-pos       0.7416
+  H-group-pos-G2    0.3525
+
+[6] residual contrast ratio, 2x2 object, geodesic d=0.5
+  operator          value
+  H-smooth          0.0998
+  E-smooth          0.1281
+  H-extrap          1.9002
+  E-extrap          1.8043
+  H-h               0.6103
+  H-v               0.6103
+  H-diag            0.0228
+  H-smooth-eps      0.0998
+  H-group-pos       0.7502
+  H-group-pos-G2    0.3525
+
+[7] residual contrast ratio, 4x4 object, geodesic d=0.5
+  operator          value
+  H-smooth          0.1615
+  E-smooth          0.1900
+  H-extrap          1.8385
+  E-extrap          1.7629
+  H-h               0.6752
+  H-v               0.6752
+  H-diag            0.0268
+  H-smooth-eps      0.1615
+  H-group-pos       0.7919
+  H-group-pos-G2    0.3525
+
+[8] isolated-noise contrast ratio, weak amplitude, geodesic d=0.5
+  operator          value
+  H-smooth          0.1251
+  E-smooth          0.1250
+  H-extrap          2.1251
+  E-extrap          2.1227
+  H-h               0.3745
+  H-v               0.3745
+  H-diag            0.0000
+  H-smooth-eps      0.1251
+  H-group-pos       0.5833
+  H-group-pos-G2    0.3448
+
+[9] isolated-noise displacement gain, weak amplitude, geodesic d=0.5
+  operator          value
+  H-smooth          1.0000
+  E-smooth          1.0000
+  H-extrap          1.0000
+  E-extrap          0.9981
+  H-h               0.5004
+  H-v               0.5004
+  H-diag            1.0000
+  H-smooth-eps      1.0000
+  H-group-pos       0.3333
+  H-group-pos-G2    5.9663
+
+[10] weak 2x2 object displacement gain, geodesic d=0.5
+  operator          value
+  H-smooth          0.6254
+  E-smooth          0.6251
+  H-extrap          0.6254
+  E-extrap          0.6243
+  H-h               0.2502
+  H-v               0.2502
+  H-diag            0.7503
+  H-smooth-eps      0.6254
+  H-group-pos       0.1667
+  H-group-pos-G2    5.9663
+
+[11] within-region std on the constant background (must be 0 for all except group pooling)
+  operator          consistency_bg
+  H-smooth          0.000e+00
+  E-smooth          0.000e+00
+  H-extrap          0.000e+00
+  E-extrap          0.000e+00
+  H-h               0.000e+00
+  H-v               0.000e+00
+  H-diag            0.000e+00
+  H-smooth-eps      0.000e+00
+  H-group-pos       0.000e+00
+  H-group-pos-G2    0.000e+00
+
+[12] selectivity: structure retention vs isolated-noise retention (ratio of contrast_ratio over noise contrast_ratio)
+  operator          line      obj2      obj4      noise     line/noise  obj4/noise
+  H-smooth          0.1460    0.0998    0.1615    0.1251    1.167       1.291
+  E-smooth          0.1237    0.1281    0.1900    0.1250    0.990       1.521
+  H-extrap          2.1460    1.9002    1.8385    2.1251    1.010       0.865
+  E-extrap          2.0238    1.8043    1.7629    2.1227    0.953       0.830
+  H-h               0.2338    0.6103    0.6752    0.3745    0.624       1.803
+  H-v               0.9642    0.6103    0.6752    0.3745    2.574       1.803
+  H-diag            0.4800    0.0228    0.0268    0.0000    inf         inf
+  H-smooth-eps      0.1460    0.0998    0.1615    0.1251    1.167       1.291
+  H-group-pos       0.7416    0.7502    0.7919    0.5833    1.271       1.357
+  H-group-pos-G2    0.3525    0.3525    0.3525    0.3448    1.022       1.022
+
+[13] common-boost frame deviation (relative), geodesic vs boosted frame
+  operator          vstep edge_ratio    obj4 contrast       weaknoise contrast
+  H-smooth          3.730e-16           1.718e-16           1.849e-15
+  H-extrap          0.000e+00           0.000e+00           1.741e-16
+  E-smooth          1.850e-04           2.351e-04           3.306e-04
+  E-extrap          4.338e-04           3.794e-04           1.237e-04
+  H-group-pos       2.863e-04           3.225e-04           1.637e-05
+  H-group-pos-G2    1.902e-03           1.902e-03           1.803e-02
+
+[14] hand kernels (per group; kernel sum is over the 3x3 window)
+  smooth      sum=+0.0000 centre=-1.0000 main8=[0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125]
+  extrap      sum=+0.0000 centre=+1.0000 main8=[-0.125, -0.125, -0.125, -0.125, -0.125, -0.125, -0.125, -0.125]
+  h           sum=+0.0000 centre=-0.5000 main8=[0.0, 0.0, 0.0, 0.25, 0.25, 0.0, 0.0, 0.0]
+  v           sum=+0.0000 centre=-0.5000 main8=[0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0]
+  diag        sum=+0.0000 centre=-1.0000 main8=[0.25, 0.0, 0.25, 0.0, 0.0, 0.25, 0.0, 0.25]
+  smooth-eps  sum=+0.4000 centre=-0.9500 main8=[0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125]
+
+[15] construction distances (mean over groups)
+  spatial_amp   strong=0.862224 weak=0.146325
+  geodesic_d    strong=0.500000 weak=0.075000
+  common_boost  strong=0.500000 weak=0.075000
+
+Interpretation (report; these are mechanism readings, not a success claim):
+  * constant regions: every signed kernel is an exact no-op (displacement 0);
+    positive half-window log-space aggregation is also a no-op there, while
+    origin group pooling (G2) moves every point (disp 0.4533) and
+    collapses the group axis (group std 0.0e+00 vs input 0.161).
+  * positive smoothing blurs: cross-edge ratio 0.223 (H) / 0.252 (E); negative
+    extrapolation sharpens: 1.777 (H) / 1.721 (E).
+  * pure local extrapolation amplifies isolated noise to 2.13x its input
+    contrast while also boosting the 1px-line contrast to 2.15x (selectivity
+    1.01): it does not separate structure from noise; smoothing
+    removes both (noise 0.125x, selectivity 1.17).
+  * the diagonal-only kernel zeroes isolated noise (0.0000) but also destroys
+    2x2/4x4 objects (0.0228/0.0268); no single local signed kernel here
+    gives high structure retention with low noise retention, so "the receptive
+    radius grew" is not evidence of success.
+  * H signed updates are invariant to a common Lorentz boost (max relative
+    deviation 7.6e-14), while E signed updates deviate by
+    0.0e+00..2.0e-03 and origin aggregation by 1.0e-05..1.8e-02.
+  * the H path annihilates the kernel DC component exactly (smooth == smooth-eps),
+    so a non-zero-sum centre is invisible to it; the E path keeps the DC gain and
+    therefore drifts on constant regions (E-smooth-eps moves a constant field).
+
+figure: figures/s3_responses.png
+command: python s3_mech.py
+exit_code: 0
