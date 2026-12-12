@@ -579,3 +579,9 @@ docs/experiments/CASA-Pyramid/Run1保存12项完整日志、逐轮CSV、实际�
 P1-A 已完（单种子 2333、8K 步、val-only，val probe F1）：SYSU legacy 0.8109 / e-tar 0.8087 / h-tar 0.8055 / e-lgr-plain 0.8113 / h-lgr-plain 0.8085；LEVIR legacy 0.9070 / e-tar 0.9094 / h-tar 0.9097 / e-lgr-plain 0.9089 / h-lgr-plain 0.9081。Δ 在 ±0.3cp，未过预注册有效门；deploy maxdiff ≤1.3e-6、binary 0。
 
 P1-B（Rep/MatchedStep/RMS/Frozen-RMS × 双库 14 作业，2 槽）运行中，产物 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run2`（`outputs/<库>/<臂>`、`logs/`、`jobs_p1b.txt`、`collect_p1b.py`）。结论文档 `models_RepH/docs/temporary/RepH/RepH_v2_结论.md`。未改 `models/` 与 `train_scripts/CASA-MinorGoal`。
+
+## 2026-12-12 RepH v3（服务器，CASA-RepH/Run3，LA-LGR）
+
+按 `models_RepH/docs/temporary/RepH/RepH_v3_LA-LGR_洛伦兹李代数重参数化_完整研究与迭代方案.md` 实现训练态李代数混合 + 部署单核折叠：新增 `models_RepH/Code/model/layers/la_lgr.py`（6 臂：e-la-plain/h-la-plain/h-la-rep/h-la-channel/h-la-diag；`--la-arm`），`casa_net.py`/`train_CASA.py` 接入（`--la-arm`、`--val-only`、val-only 探针、resume/manifest），单测 `tests/test_la_lgr.py` 19 项 + 全套 53 通过；数学验收 `models_RepH/Simulation/LA_LGR/la_verify.py`（LA1–LA4 全过，折叠 fp64<7e-14、网络 deploy ≤1.4e-5、binary 0）。
+
+P1（GPU1 单槽，16 作业，15:54–21:12，8K 步/seed 2333/val-only）val probe F1：SYSU legacy 0.8103、e-lgr-v2 0.8024、h-lgr-v2 0.8016、e-la-plain 0.8078、h-la-plain 0.8043、h-la-rep 0.8109、h-la-channel 0.8097、h-la-diag 0.8087；LEVIR legacy 0.9090、e-lgr-v2 0.9095、h-lgr-v2 0.9087、e-la-plain 0.9069、h-la-plain 0.9073、h-la-rep 0.9074、h-la-channel 0.9086、h-la-diag 0.9068。Δ_E(SYSU −0.35/LEVIR +0.04cp)、Δ_Rep(+0.66/0.00cp)，全部在噪声带且方向不一致；部署 maxdiff ≤2.3e-6、binary 0。判定：LA-LGR 不进入真实训练主线，保留方法学结果。结论文档 `docs/temporary/RepH/RepH_v3_LA-LGR_结论.md`，原始 CSV `models_RepH/Simulation/LA_LGR/results/p1_results.csv`；未改 `models/`。

@@ -17,6 +17,7 @@ from dataset.dataset import Dataset
 from dataset import casa_transforms as transforms
 from model.casa_net import CASANet
 from model.str_tar import MultiScaleTAR
+from model.layers.la_lgr import LA_ARMS
 from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
@@ -315,6 +316,8 @@ def make_optimizer(model, encoder_lr_mult=1.0, matched_ids=None):
             context_decay.append(parameter)
         elif name.startswith("context."):
             no_decay.append(parameter)
+        elif name.startswith("la."):
+            no_decay.append(parameter)
         elif matched_ids is not None and id(parameter) in matched_ids:
             matched.append(parameter)
         else:
@@ -414,8 +417,8 @@ def verify_deployment(model, image):
 
 
 def source_files():
-    root = Path(__file__).resolve().parent.parent
-    return sorted(p.relative_to(root).as_posix() for p in (root / "models").rglob("*.py"))
+    root = Path(__file__).resolve().parent
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py"))
 
 
 def main():
@@ -477,6 +480,8 @@ def main():
                         help="enable the HRA optimisation (learnable contrast stretch and "
                              "direct prototype write-back; --module manifold only)")
     from model.layers.lgr_geometry import REPH_ARMS
+    parser.add_argument("--la-arm", choices=tuple(LA_ARMS), default="none",
+                        help="RepH v3 LA-LGR adapter arm (needs --reph-arm legacy)")
     parser.add_argument("--reph-arm", choices=tuple(REPH_ARMS),
         default="legacy",
         help="RepH arm: shared-W TAR (E or H) + local geometric re-parameterization")
@@ -502,6 +507,11 @@ def main():
         parser.error("the difference context needs a temporal difference stream")
     if args.reph_arm != "legacy" and args.module != "none":
         parser.error("--reph-arm replaces the TAR; run it with --module none")
+    if args.la_arm != "none":
+        if args.reph_arm != "legacy" or args.module != "none":
+            parser.error("--la-arm is an additive adapter; use the legacy TAR and --module none")
+        if (args.tar_variant, args.decoder_variant, args.reparam_mode) != ("reparam", "reparam", "reparam"):
+            parser.error("--la-arm requires reparam on the TAR, the decoder and the local blocks")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
@@ -535,7 +545,7 @@ def main():
                     edge_detach=args.edge_detach,
         prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
         reparam_mode=args.reparam_mode, hra_opt=args.hra_opt,
-                      reph_arm=args.reph_arm).to(device)
+                      reph_arm=args.reph_arm, la_arm=args.la_arm).to(device)
     matched = None
     if getattr(model, "reph", None) and model.reph.get("matched_step"):
         matched = {id(p) for p in model.tar.kernel_parameters()}
@@ -549,6 +559,9 @@ def main():
                     reparam_mode=args.reparam_mode,
                     reph_arm=args.reph_arm,
                     reph_config=dict(model.reph) if getattr(model, "reph", None) else None,
+                    la_arm=args.la_arm,
+                    la_config=(dict(LA_ARMS[args.la_arm]) if args.la_arm != "none" else None),
+                    la_parameters=(model.la is not None and sum(p.numel() for p in model.la.parameters())),
                     val_only=bool(args.val_only), test_evaluated=not bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,
@@ -645,7 +658,7 @@ def main():
                      "interior_positive_weight", "context_heads", "detail_head", "detail_target",
                      "tar_variant", "decoder_variant", "reparam_mode", "hra_opt",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
-                     "reph_arm", "val_only",
+                     "reph_arm", "la_arm", "val_only",
                      "support", "kv_hierarchy", "freeze_tau", "edge_supervision", "prototype_pooling"):
             stored = checkpoint["manifest"].get(name, manifest[name])
             if stored != manifest[name]:
@@ -675,6 +688,7 @@ def main():
                                                               tar_variant=args.tar_variant,
                                                               decoder_variant=args.decoder_variant,
                                                               reparam_mode=args.reparam_mode,
+                                                              la_arm=args.la_arm,
                                                               hra_opt=bool(args.hra_opt and args.module == "manifold"),
                                                               selection_split=args.selection_split,
                                                               detail_head=args.detail_head,
@@ -757,8 +771,7 @@ def main():
         save_checkpoint(dict(epoch=epoch + 1, step=step, state_dict=model.state_dict(),
                              optimizer=optimizer.state_dict(), best_f1=best_f1, best_epoch=best_epoch,
                              best_state_dict=best_weights, manifest=manifest, rng_state=rng_state(),
-                             loader_rng_state=dict(train=train_loader.generator.get_state(),
-                                                   evaluation=test_loader.generator.get_state())), checkpoint_path)
+                             loader_rng_state=dict(train=train_loader.generator.get_state())), checkpoint_path)
         if improved:
             save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
     val_loader.generator = torch.Generator().manual_seed(args.seed + 1)
@@ -771,14 +784,21 @@ def main():
         image, _ = next(iter(val_loader))
         image = image[:1].to(device).float()
         deploy, deployment = verify_deployment(model, image)
-        probe = dict(protocol=PROTOCOL, arm=args.reph_arm, val_only=True,
+        probe_arm = args.la_arm if args.la_arm != "none" else args.reph_arm
+        probe = dict(protocol=PROTOCOL, arm=probe_arm, reph_arm=args.reph_arm,
+                     la_arm=args.la_arm, val_only=True,
                      selection_split="val", test_evaluated=False,
                      val_probe=probe_score, deploy_check=deployment,
                      best_epoch=best_epoch, best_selection_f1=best_f1,
-                     total_params_m=params, arm_config=model.reph)
+                     total_params_m=params,
+                     arm_config=(dict(LA_ARMS[args.la_arm]) if args.la_arm != "none"
+                                 else (dict(model.reph) if getattr(model, "reph", None) else None)))
         (args.output_dir / "val_probe_result.json").write_text(json.dumps(probe, indent=2), encoding="utf-8")
         print("=== VAL PROBE ===", flush=True)
-        print(f"[MODE] rep_h_v2_{args.reph_arm}", flush=True)
+        if args.la_arm != "none":
+            print(f"[MODE] rep_h_v3_{args.la_arm}", flush=True)
+        else:
+            print(f"[MODE] rep_h_v2_{args.reph_arm}", flush=True)
         print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
         print(f"Recall={probe_score['recall']:.6f} | Precision={probe_score['precision']:.6f} | OA={probe_score['OA']:.6f} | F1={probe_score['F1']:.6f} | IoU={probe_score['IoU']:.6f} | Kappa={probe_score['Kappa']:.6f}", flush=True)
         print(f"[BEST-EPOCH] {best_epoch}", flush=True)

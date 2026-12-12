@@ -79,7 +79,7 @@ def test_r4_arm_table_explicit():
 def test_r1_manifest_fields_present():
     source = Path(train_CASA.__file__).read_text(encoding="utf-8")
     for needle in ("reph_config", "test_evaluated", "val_probe_result.json",
-                   '"reph_arm", "val_only"', "build_loaders"):
+                   '"reph_arm"', '"la_arm"', "build_loaders"):
         assert needle in source, needle
 
 

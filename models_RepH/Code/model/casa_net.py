@@ -20,7 +20,7 @@ class CASANet(nn.Module):
                  kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
                  edge_detach="retrieval", aggregate_mode="lorentz",
                  prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False,
-                 reph_arm="legacy"):
+                 reph_arm="legacy", la_arm="none"):
         super().__init__()
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
@@ -42,6 +42,19 @@ class CASANet(nn.Module):
             raise ValueError(f"unknown --reph-arm: {reph_arm}")
         self.reph_arm = reph_arm
         self.reph = dict(REPH_ARMS[reph_arm] or {})
+        from model.layers.la_lgr import LA_ARMS, MultiScaleLA
+        if la_arm not in LA_ARMS:
+            raise ValueError(f"unknown --la-arm: {la_arm}")
+        la_cfg = LA_ARMS[la_arm]
+        if la_cfg is not None:
+            if reph_arm != "legacy" or tar_variant != "reparam" or decoder_variant != "reparam" \
+                    or reparam_mode != "reparam":
+                raise ValueError("LA-LGR arms require --reph-arm legacy, --tar-variant reparam, "
+                                 "--decoder-variant reparam and reparam_mode reparam")
+        self.la_arm = la_arm
+        self.la = None
+        if la_cfg is not None:
+            self.la = MultiScaleLA((24, 32, 96, 320), dim=64, groups=8, **la_cfg)
         if self.reph:
             self.tar = MultiScaleHyperTAR(
                 (24, 32, 96, 320), dim=64, groups=8,
@@ -93,6 +106,8 @@ class CASANet(nn.Module):
             tar, difference = result
         else:
             tar = result
+        if self.la is not None:
+            tar = self.la(tar)
         if self.module in ("difference", "manifold"):
             enhanced, auxiliary = self.context(tar, difference,
                                                return_aux=return_aux and self.training)
@@ -134,6 +149,8 @@ class CASANet(nn.Module):
 
     def switch_to_deploy(self):
         self.tar.switch_to_deploy()
+        if self.la is not None:
+            self.la.switch_to_deploy()
         self.decoder.switch_to_deploy()
         # the edge heads are training-only supervision taps; they never take part
         # in the forward pass of the deployed model, so drop them from the budget
