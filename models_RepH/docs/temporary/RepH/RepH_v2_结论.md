@@ -62,3 +62,23 @@ python tools/smoke_reph_v2.py
 
 - 代码：`models_RepH/Code/model/layers/lgr_geometry.py`（新）、`model/str_hyper_tar.py`（重写）、`model/casa_net.py`、`train_CASA.py`、`tools/smoke_reph_v2.py`、`tests/test_lgr_geometry.py|test_lgr_deploy.py|test_hyper_tar.py|test_reph_v2.py|test_reph_protocol.py`
 - 文档：本文件、`models_RepH/docs/temporary/RepH_v2_H-TAR.md`、README 臂表
+
+## 6. 服务器 P1-A / P1-B 执行记录（2026-12-12）
+
+- 环境：`/home/yqwang/miniforge3/envs/lsrep/bin/python3`（torch 2.14.0+cu132, cv2 5.0.0）；GPU1（GPU0 被外部占用）；2 槽并行；训练 8,000 步（8250 实际步/22 epoch）、batch 32、seed 2333、`--val-only`、`module=none`、DCR reparam。
+- 暂存：`/home/yqwang/outputs/CASA-CD/CASA-RepH/Run2/runtime/Code`（本地 `models_RepH/Code` 全量上传，57 文件）；checkpoints 至 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run2/checkpoints/<DS>/<arm>`。
+- 冒烟（6 步）：`e-tar-v2-id` SYSU 通过，val probe F1 0.7889，折叠 maxdiff 2.98e-7，binary 0；正式 8K 步因残留 checkpoint 目录（冒烟产物）被守卫拦截，已清理后重跑。
+- P1-A（5 臂×2 库）当前结果（val probe，seed 2333）：
+
+| 库 | arm | val F1 | 训练参数 | deploy maxdiff |
+|---|---|---:|---:|---:|
+| SYSU | legacy | 0.8109 | 2.047 M | 9.5e-7 |
+| SYSU | e-tar-v2-id | 重跑中（旧值 0.7889 为冒烟残留） | 1.924 M | — |
+| SYSU | h-tar-v2-id | 0.8055 | 1.924 M | 4.2e-7 |
+| SYSU | e-lgr-v2-plain | 0.8113 | 1.924 M | 7.2e-7 |
+| SYSU | h-lgr-v2-plain | 0.8085 | 1.924 M | 3.0e-7 |
+| LEVIR | 5 臂 | 进行中 | — | — |
+
+- 初步（仅 SYSU、单种子、8K 步，**不是正式结论**）：H-Rep(v2 plain) − H-TAR-ID = +0.30 cp（0.8085 vs 0.8055）；E 侧待 e-tar 重跑后再算 Δ_E。
+- P1-B（7 臂×2 库）已排队，待 P1-A 完成后自动开始；分工：Rep、MatchedStep、Rep-RMS、Frozen-RMS。
+
