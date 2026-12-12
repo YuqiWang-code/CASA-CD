@@ -70,15 +70,17 @@ python tools/smoke_reph_v2.py
 - 冒烟（6 步）：`e-tar-v2-id` SYSU 通过，val probe F1 0.7889，折叠 maxdiff 2.98e-7，binary 0；正式 8K 步因残留 checkpoint 目录（冒烟产物）被守卫拦截，已清理后重跑。
 - P1-A（5 臂×2 库）当前结果（val probe，seed 2333）：
 
-| 库 | arm | val F1 | 训练参数 | deploy maxdiff |
-|---|---|---:|---:|---:|
-| SYSU | legacy | 0.8109 | 2.047 M | 9.5e-7 |
-| SYSU | e-tar-v2-id | 重跑中（旧值 0.7889 为冒烟残留） | 1.924 M | — |
+| 库 | arm | val F1 | 训练/deploy 参数 | deploy maxdiff |
+|---|---|---:|---|---:|
+| SYSU | legacy | 0.8109 | 2.047 M / 2.047 M | 9.5e-7 |
+| SYSU | e-tar-v2-id | 重跑中（0.7889 为冒烟残留） | 1.924 M | — |
 | SYSU | h-tar-v2-id | 0.8055 | 1.924 M | 4.2e-7 |
 | SYSU | e-lgr-v2-plain | 0.8113 | 1.924 M | 7.2e-7 |
 | SYSU | h-lgr-v2-plain | 0.8085 | 1.924 M | 3.0e-7 |
-| LEVIR | 5 臂 | 进行中 | — | — |
+| LEVIR | legacy | 0.9070 | 2.047 M | 8.0e-7 |
+| LEVIR | e-tar-v2-id | 0.9094 | 1.924 M | 1.1e-6 |
+| LEVIR | h-tar-v2-id | 0.9097 | 1.924 M | 1.3e-6 |
+| LEVIR | e-lgr-v2-plain | 0.9089 | 1.924 M | 1.2e-6 |
+| LEVIR | h-lgr-v2-plain | 0.9081 | 1.924 M | 1.3e-6 |
 
-- 初步（仅 SYSU、单种子、8K 步，**不是正式结论**）：H-Rep(v2 plain) − H-TAR-ID = +0.30 cp（0.8085 vs 0.8055）；E 侧待 e-tar 重跑后再算 Δ_E。
-- P1-B（7 臂×2 库）已排队，待 P1-A 完成后自动开始；分工：Rep、MatchedStep、Rep-RMS、Frozen-RMS。
-
+- 单种子初步：SYSU Δ_H = +0.30 cp，LEVIR Δ_H = −0.16 cp；LEVIR Δ_E = −0.05 cp。差异均在 ±0.3 cp 内，**未达到预注册的有效增益门**；与仿真 S3/S4 的"算子能力/学习收益消失"一致。P1-B（Rep/MatchedStep/RMS 三消融、14 作业）已在对
