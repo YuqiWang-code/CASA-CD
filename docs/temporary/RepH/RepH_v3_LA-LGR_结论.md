@@ -1,7 +1,7 @@
 # RepH v3（LA-LGR 洛伦兹李代数重参数化）仿真与 P1 结论
 
 > 日期：2026-12-12。协议 `rep_h_v3_la_lgr_v1`。数学验收在 `models_RepH/Simulation/LA_LGR/`，P1 学习消融在服务器 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run3`，本地留存 `models_RepH/Simulation/LA_LGR/results/p1_results.csv`。全程 val-only（`--val-only` 只加载 train/val 并跑 val probe），测试集未评估。
-> 实现：`models_RepH/Code/model/layers/la_lgr.py`、`model/str_hyper_tar.py`、`casa_net.py`（`--la-arm`）、`train_CASA.py`（`--la-arm`/`--val-only`）。方案：`models_RepH/docs/temporary/RepH/RepH_v3_LA-LGR_洛伦兹李代数重参数化_完整研究与迭代方案.md`。
+> 实现：`models_RepH/Code/model/layers/la_lgr.py`、`model/str_hyper_tar.py`、`casa_net.py`（`--la-arm`）、`train_CASA.py`（`--la-arm`/`--val-only`）。方案：`docs/temporary/RepH/RepH_v3_LA-LGR_洛伦兹李代数重参数化_完整研究与迭代方案.md`。
 
 ## 0. 结论速览
 
