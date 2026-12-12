@@ -571,3 +571,11 @@ docs/experiments/CASA-Pyramid/Run1保存12项完整日志、逐轮CSV、实际�
 ## 2026-12-10 ILSR 仿真（本地，MATLAB R2022a）
 
 按 `models_RepH/docs/temporary/ILSR/ILSR_研究设计与MATLAB仿真方案.md` 在 `models_RepH/Simulation/ILSR/` 完成 S1–S8（未改 `models_RepH/Code/`）：S1 等价 150/150（FP64 最差 1.5e-14）、S2 稳定性（FP32 首破 ρ=3–4，误差≈1.5·eps32·κ·|Y|，R²=0.977）、S3 负控制（N1/N5/N6/N7 通过，N2/N3 未过）、S4/S4b（严格收缩定理 450 万点对零违反）、S5 训练 130 组（同初值下展开≡折叠，线性叠加族无收益）、S6 检索（双曲等距≈欧氏无收益）、S7 卷积折叠原型（FP64 2.2e-16，FP32 2.4e-7，4 路共享 6.31×）、S8 成本（6.17M MAC = 投影 53.2% / 一次 QK^T 15.8%）。结论：`models_RepH/docs/temporary/ILSR/ILSR_仿真结论.md`（验收 A/B/C 过、D 不过、E 有条件、F 未做）；运行 `models_RepH/Simulation/ILSR/run_all.m`。
+
+## 2026-12-12 RepH v2（服务器，CASA-RepH/Run2）
+
+按 `models_RepH/docs/temporary/RepH/RepH_v2.md`（设计文档）实现 H-TAR v2 + LGR-Rep v2 + RMS/MatchedStep/DC，修复 B1–B10；单测/验收 R1–R6、T1–T3 通过（`models_RepH/Code/tests`，34/34）。仿真验证见 `models_RepH/Simulation/LGR_HyperTAR/`（S1–S4、P1 相关）。
+
+P1-A 已完（单种子 2333、8K 步、val-only，val probe F1）：SYSU legacy 0.8109 / e-tar 0.8087 / h-tar 0.8055 / e-lgr-plain 0.8113 / h-lgr-plain 0.8085；LEVIR legacy 0.9070 / e-tar 0.9094 / h-tar 0.9097 / e-lgr-plain 0.9089 / h-lgr-plain 0.9081。Δ 在 ±0.3cp，未过预注册有效门；deploy maxdiff ≤1.3e-6、binary 0。
+
+P1-B（Rep/MatchedStep/RMS/Frozen-RMS × 双库 14 作业，2 槽）运行中，产物 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run2`（`outputs/<库>/<臂>`、`logs/`、`jobs_p1b.txt`、`collect_p1b.py`）。结论文档 `models_RepH/docs/temporary/RepH/RepH_v2_结论.md`。未改 `models/` 与 `train_scripts/CASA-MinorGoal`。
