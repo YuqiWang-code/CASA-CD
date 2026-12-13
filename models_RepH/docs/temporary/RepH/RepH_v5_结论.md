@@ -65,8 +65,14 @@
 | LEVIR | e-la-c-plain | 2333 | 155 | 0.91448 | 2.44e-6 | 0 |
 | LEVIR | e-la-c-rep | 2333 | 151 | 0.91391 | — | — |
 | LEVIR | h-la-c-plain | 2333 | 155 | 0.91424 | — | — |
+| LEVIR | h-la-c-rep | 2333 | 178 | 0.91607 | — | — |
+| SYSU | none | 2333 | 20 | 0.80842 | 1.62e-6 | 0 |
+| SYSU | e-la-c-plain | 2333 | 7 | 0.81476 | — | — |
+| SYSU | e-la-c-rep | 2333 | 7 | 0.80907 | — | — |
+| SYSU | h-la-c-plain | 2333 | 4 | 0.81097 | — | — |
+| SYSU | h-la-c-rep | 2333 | 15 | 0.80796 | — | — |
 
-初读（LEVIR seed2333 四臂）：none 0.9153 > e-la-c-plain 0.9145 > h-la-c-plain 0.9142 > e-la-c-rep 0.9139；40K 明显高于 8K；当前差值均 ≤0.14 pp。继续等其余 26 个任务。
+初读（LEVIR seed2333 五臂完成）：h-la-c-rep 0.9161 > none 0.9153 > e-la-c-plain 0.9145 > h-la-c-plain 0.9142 > e-la-c-rep 0.9139；H-Rep−CTRL +0.081 pp、H-Rep−H-Plain +0.183 pp、E-Rep−E-Plain −0.057 pp（交互 +0.24 pp）。SYSU none 0.8084。继续等其余 25 个任务。
 
 ## 5. 判定与下一步
 

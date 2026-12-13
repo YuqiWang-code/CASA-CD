@@ -1,42 +1,83 @@
-"""Paired analysis of V4-F (5 arms x 2 datasets x 3 seeds, val probe F1)."""
+"""Analyze V4-F paired results: per-arm means, paired deltas, interaction.
+
+Reads v4f_runs.csv (collect_v4f.py output); writes analysis_v4f.md.
+"""
 import csv
-import statistics as st
+import statistics
+from collections import defaultdict
+from pathlib import Path
 
-PATH = 'results_v4f.csv'
-rows = list(csv.DictReader(open(PATH, encoding='utf-8')))
-data = {}
-for r in rows:
-    data[(r['dataset'], r['arm'], int(r['seed']))] = float(r['val_f1'])
+HERE = Path(__file__).resolve().parent
+CSV = HERE / "results" / "v4f_runs.csv"
+OUT = HERE / "results" / "analysis_v4f.md"
+ARMS = ["none", "e-la-c-plain", "e-la-c-rep", "h-la-c-plain", "h-la-c-rep"]
 
-def pair(ds, a, b):
-    ds_d = []
-    for s in (2333, 2334, 2335):
-        ds_d.append((data[(ds, a, s)] - data[(ds, b, s)]) * 100)
-    return st.mean(ds_d), st.stdev(ds_d) if len(ds_d) > 1 else 0.0, ds_d
 
-comparisons = [
-    ('rep_H', 'h-la-c-rep', 'h-la-c-plain'),
-    ('rep_E', 'e-la-c-rep', 'e-la-c-plain'),
-    ('geo_plain', 'h-la-c-plain', 'e-la-c-plain'),
-    ('geo_rep', 'h-la-c-rep', 'e-la-c-rep'),
-    ('h_plain_vs_ctrl', 'h-la-c-plain', 'none'),
-    ('h_rep_vs_ctrl', 'h-la-c-rep', 'none'),
-    ('e_plain_vs_ctrl', 'e-la-c-plain', 'none'),
-    ('e_rep_vs_ctrl', 'e-la-c-rep', 'none'),
-]
-print('n=', len(rows))
-for cname, a, b in comparisons:
-    out = []
-    for ds in ('LEVIR-CD-256', 'SYSU-CD-256'):
-        m, sd, ds_d = pair(ds, a, b)
-        out.append(f'{ds.split("-")[0]} {m:+.2f}±{sd:.2f} (seeds {["%+.2f" % v for v in ds_d]})')
-    print(f'{cname:20s} ' + ' | '.join(out))
-# interaction (H rep effect - E rep effect), per dataset
-print()
-for ds in ('LEVIR-CD-256', 'SYSU-CD-256'):
-    inter = []
-    for s in (2333, 2334, 2335):
-        h = data[(ds, 'h-la-c-rep', s)] - data[(ds, 'h-la-c-plain', s)]
-        e = data[(ds, 'e-la-c-rep', s)] - data[(ds, 'e-la-c-plain', s)]
-        inter.append((h - e) * 100)
-    print(f'interaction {ds.split("-")[0]}: {st.mean(inter):+.2f}±{st.stdev(inter):.2f} pp')
+def load():
+    rows = []
+    if not CSV.exists():
+        return rows
+    with CSV.open(encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            v = (r.get("val_f1") or r.get("probe_f1") or "").strip()
+            if v.lower() in ("", "nan", "none"):
+                continue
+            try:
+                rows.append({"ds": r["dataset"], "arm": r["arm"], "seed": int(r["seed"]),
+                             "f1": float(v)})
+            except ValueError:
+                pass
+    return rows
+
+
+def main():
+    rows = load()
+    by = defaultdict(list)
+    for r in rows:
+        by[(r["ds"], r["arm"])].append(r["f1"])
+    lines = ["# V4-F paired analysis", ""]
+    lines.append("| dataset | arm | n | mean F1 | std |")
+    lines.append("|---|---|---:|---:|---:|")
+    for ds in ["LEVIR-CD-256", "SYSU-CD-256"]:
+        for arm in ARMS:
+            v = by.get((ds, arm), [])
+            if v:
+                lines.append(f"| {ds} | {arm} | {len(v)} | {statistics.mean(v):.5f} | "
+                             f"{statistics.stdev(v) if len(v) > 1 else 0.0:.5f} |")
+    lines.append("")
+    pairs = [("H-Rep − H-Plain", "h-la-c-rep", "h-la-c-plain"),
+             ("E-Rep − E-Plain", "e-la-c-rep", "e-la-c-plain"),
+             ("H-Rep − CTRL", "h-la-c-rep", "none"),
+             ("E-Rep − CTRL", "e-la-c-rep", "none"),
+             ("H-Plain − E-Plain", "h-la-c-plain", "e-la-c-plain")]
+    for ds in ["LEVIR-CD-256", "SYSU-CD-256"]:
+        lines.append(f"## {ds} paired deltas (pp)")
+        lines.append("")
+        lines.append("| pair | seeds | mean Δ (pp) | sd (pp) |")
+        lines.append("|---|---:|---:|---:|")
+        per = defaultdict(dict)
+        for r in rows:
+            if r["ds"] == ds:
+                per[r["seed"]][r["arm"]] = r["f1"]
+        for name, a, b in pairs:
+            ds_seeds = sorted(k for k, v in per.items() if a in v and b in v)
+            deltas = [(per[s][a] - per[s][b]) * 100 for s in ds_seeds]
+            if deltas:
+                sd = statistics.stdev(deltas) if len(deltas) > 1 else 0.0
+                lines.append(f"| {name} | {len(deltas)} | {statistics.mean(deltas):+.3f} | {sd:.3f} |")
+        # interaction: (Hrep-Hplain) - (Erep-Eplain)
+        ds_seeds = sorted(k for k, v in per.items() if {"h-la-c-rep", "h-la-c-plain", "e-la-c-rep", "e-la-c-plain"} <= set(v))
+        inter = [((per[s]["h-la-c-rep"] - per[s]["h-la-c-plain"]) -
+                  (per[s]["e-la-c-rep"] - per[s]["e-la-c-plain"])) * 100 for s in ds_seeds]
+        if inter:
+            lines.append(f"| interaction (ΔH−ΔE) | {len(inter)} | {statistics.mean(inter):+.3f} | "
+                         f"{(statistics.stdev(inter) if len(inter) > 1 else 0.0):.3f} |")
+        lines.append("")
+    lines.append("Notes: single-seed rows give no sd; do not claim stability before 3 seeds. "
+                 "All values are val-probe F1 at best val F1 epoch, test never used.")
+    OUT.write_text("\n".join(lines), encoding="utf-8")
+    print("wrote", OUT)
+
+
+if __name__ == "__main__":
+    main()
