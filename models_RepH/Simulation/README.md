@@ -81,3 +81,21 @@ cd models_RepH/Simulation/ILSR
 结果与口径见 `ILSR/README.md`；结论见 `models_RepH/docs/temporary/ILSR/ILSR_仿真结论.md`。
 一句话：折叠本身严格成立（FP64 1e-16），但“展开训练有收益”不成立（同函数族内逐位相同），
 双曲等距相对欧氏正交在合成检索中无可测收益。
+
+## RepH v2–v5 与后续仿真目录（2026-12 新增）
+
+以下目录是 2026-12 各轮研究协议配套的仿真实现。除注明 MATLAB 外均为 Python（torch CPU，验收与口径见各自 README 与结论文档）：
+
+| 目录 | 内容 | 结论文档 |
+|---|---|---|
+| `ILSR_BN/` | ILSR-BN：分组广播 BN、S10–S14（S13-v2 学习型 Q/K 检索为 Python） | `docs/temporary/ILSR/ILSR-BN_仿真结论.md`、`ILSR-BN_S13-v2_学习型QK检索实验.md` |
+| `ILSR_LC/` | ILSR-LC：局部参考系 LC1–LC5（MATLAB 入口 `experiments/lc*.m`） | `docs/temporary/ILSR/ILSR-LC_仿真结论.md` |
+| `ILSR_LC_v2/` | LC4/LC5 可信重建 + LR1–LR4 局部参考（MATLAB；LC4R/LC5R 学习为 Python） | `docs/temporary/ILSR/ILSR-LC_v2_修复与局部参考系_仿真结论.md` |
+| `ILSR_LC_v3/` | R0 复核版 + LR6-A 真实特征诊断（Python） | `docs/temporary/ILSR/ILSR-LC_v3_仿真结论.md` |
+| `CALE_GroupRep/` | CALE：分组 Lorentz 通道聚合与 G1/G2/G3/G4（Python） | `docs/temporary/ILSR/CALE_GroupRep_结论.md` |
+| `LGR_HyperTAR/` | RepH v1：LGR 局部几何收回 + H-TAR（Python） | `docs/temporary/RepH/RepH_结论.md` |
+| `LA_LGR/` | RepH v3：李代数重参数化首轮（`la_verify.m` 为 MATLAB 入口，其余 Python） | `docs/temporary/RepH/RepH_v3_LA-LGR_结论.md` |
+| `LA_LGR_Corrected/` | RepH v4：修正 LA-LGR（Python） | `docs/temporary/RepH/RepH_v4_LA-LGR_结论.md` |
+| `Lorentz_Strain/` | RepH v5：Lorentz Strain 数学、D1 真实诊断、V4-F 配对矩阵（Python） | `docs/temporary/RepH/RepH_v5_结论.md` |
+
+纯 Python 目录的运行方式以各自 `README.md` 或结论文档「复现」一节为准；`run_all.m` 只收录 MATLAB 可执行入口。

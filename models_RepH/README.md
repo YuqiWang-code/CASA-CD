@@ -224,3 +224,11 @@ flowchart TB
 
 - 效率：训练参数 2,061,664 == 部署参数 2,061,664（CTRL 训练 2,111,283）；部署折叠 maxdiff = 0（CTRL 4.8e-7~1.6e-5）；训练峰值显存 −0.87 GiB（−8%）；训练墙钟 SYSU −1.3% / LEVIR −3.7%。
 - 详细对照（含 per-image TP/FP/FN）见 `models_RepH/docs/temporary/analysis_CASA-LRepOpt_Run1.md`；本线指标见 `models_RepH/docs/metrics_CASA-LRepOpt.xlsx`（8 行，Run1 全量），快照 `models_RepH/docs/temporary/models_and_metrics_CASA-LRepOpt_Run1.txt`。
+
+## RepH v2–v5 研究线（2026-12，结论均入库）
+
+- **v2（H-TAR）**：修正 TAR 的 ID 坍缩/参数账本，引入 H-TAR（H 中点+切向变化 boost+逐点 gate）与 LGR-Rep；服务器 P1-A/B 24 个 8K 任务显示 Rep/MatchedStep/RMS 无 >0.5 pp 稳定增益。结论：`docs/temporary/RepH/RepH_v2_结论.md`。
+- **v3（LA-LGR）**：李代数侧分解重参数化（Ω/t 侧分解、指数映射返回、部署折叠）；P1 8K 七臂无一致增益，机制上"侧分解=核空间旋转+尺度"。结论：`docs/temporary/RepH/RepH_v3_LA-LGR_结论.md`。
+- **v4（LA-LGR-Corrected）**：修正 v3 的"线性近似只改振幅"——切空间平移 + 严格 2 层闭式；P1 8K 无增益（v3 学到的 u/v 在推理态为零，见 R0）。结论：`docs/temporary/RepH/RepH_v4_LA-LGR_结论.md`。
+- **v5（Lorentz Strain）**：对角/对称 Strain 严格折叠（训练=部署参数）、D1 真实 checkpoint 诊断；**V4-F 30 任务 40K 配对矩阵三种子完成**：H-Rep−H-Plain +0.108±0.118（LEVIR，数据依赖）/ −0.192±0.295（SYSU）pp，E-Rep−E-Plain −0.042±0.017 / −0.459±0.843 pp；E-Plain 是唯一两库均不低于 CTRL 的臂。结论：**不支持"双曲重参数化稳定精度收益"**（折叠机制成立，精度无证据）。`docs/temporary/RepH/RepH_v5_结论.md`。
+- 共同结论（四轮）：折叠/部署层可做到严格等价与零参数膨胀；精度瓶颈不在折叠，而在"几何算子对变化检测没有可学到的额外信号"；可复现收益来自普通线性 LA 通道，而非几何或重参数化。

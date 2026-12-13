@@ -1,3 +1,12 @@
+## 2026-12-14 07:40 · RepH v5 Lorentz Strain 完成：V4-F 40K 配对矩阵三种子（30 任务）
+
+- 依据 `models_RepH/docs/temporary/RepH_v5_LA-LGR.md`：R0 修复（部署检查 logits 直比、冒烟 raw logits、E 路径冗余、协议/collector/续训/参数账本）、S0–S3、Lorentz Strain 实现（`models_RepH/Code/model/layers/lorentz_strain.py`，W̃=W(I+A)、A=f gᵀJ−g fᵀJ，闭合式收回，训练=部署参数 1.924M）、D1 真实诊断、V4-F。
+- V4-F：GPU0 两槽、40K、val-only、seeds 2333/2334/2335 × 5 臂（CTRL/E-Plain/E-Rep/H-Plain/H-Rep）× LEVIR/SYSU = 30 任务，2026-12-13 03:57 → 12-14 07:36。服务器产物 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run5/`。
+- 最终读数（val probe F1，%）：LEVIR 91.447/91.482/91.441/91.404/91.511；SYSU 80.902/81.111/80.652/80.804/80.612。配对差：LEVIR H-Rep−H-Plain +0.108±0.118、E-Rep−E-Plain −0.042±0.017、交互 +0.149±0.117 pp；SYSU −0.192±0.295、−0.459±0.843、+0.267±1.118 pp。
+- 判定：**不支持"双曲重参数化稳定精度收益"**（数据依赖/不稳定；E-Plain 是唯一两库均不低于 CTRL 的臂 +0.035/+0.209 pp）；折叠机制成立（maxdiff ≤2.3e-6、binary 0、参数零膨胀）。
+- 文档：`models_RepH/docs/temporary/RepH/RepH_v5_结论.md`（已完成版，含 §4 全表/§5 判定）；CSV 与配对分析：`train_scripts/CASA-RepH/Run5_LorentzStrain/results/`；图：`models_RepH/Simulation/Lorentz_Strain/figures/v4f_f1.png`。
+- 未执行：V5-S/V5-F、I1 尺度矩阵、test 评价（`eval_locked.py` 按协议锁定后一次跑）。跨轮结论已汇总到 `models_RepH/README.md` 的 v2–v5 节。
+
 ## 2026-12-10 15:58 · CASA-LRepExpand / Run2 起跑（GPU0，12 任务）：双曲多支重参数化 + HRA 优化
 
 - 依据用户要求（已写入 `models_RepH/README.md`）：重参数化整体在双曲空间内做；训练/部署参数 1~5×；部署严格等价；训练多支→部署单路；展开至少两点更强知识；探索可合并/可展开算子。
