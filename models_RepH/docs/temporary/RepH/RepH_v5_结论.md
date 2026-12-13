@@ -63,9 +63,34 @@
 |---|---|---|---|---|---|---|
 | LEVIR | none | 2333 | 180 | 0.91526 | 2.74e-6 | 0 |
 | LEVIR | e-la-c-plain | 2333 | 155 | 0.91448 | 2.44e-6 | 0 |
+| LEVIR | e-la-c-rep | 2333 | 151 | 0.91391 | — | — |
+| LEVIR | h-la-c-plain | 2333 | 155 | 0.91424 | — | — |
 
-初读：40K 下两臂均比 8K 时高（0.9153 vs 0.9065；0.9145 vs 0.9089），差值 within ±0.1 pp；继续等其余 28 个任务。
+初读（LEVIR seed2333 四臂）：none 0.9153 > e-la-c-plain 0.9145 > h-la-c-plain 0.9142 > e-la-c-rep 0.9139；40K 明显高于 8K；当前差值均 ≤0.14 pp。继续等其余 26 个任务。
 
 ## 5. 判定与下一步
 
 （待 V4-F 完成后按 §13 判定表填写）
+
+## 6. 未执行项、限制与事实口径
+
+- 本轮只执行 V4-F（30 任务）与 D1、S0–S3；**未执行** V5-S（对称 Strain 面试探）与 V5-F（锁定结构后的正式验证）、I1 尺度诊断矩阵、test 评价（`eval_locked.py` 已备但未跑，按协议锁定后一次）。
+- 全部读数来自 **val 探针**（`--val-only`，test_evaluated=false，固定阈值 0.5，val 选模）；不构成 test 成绩。
+- 训练协议：Adam，lr 5e-4 poly(0.9)+200 步 warmup，batch 32，40K 步（实际 40,125/40,182），seed ∈ {2333,2334,2335}，数据增强为项目共同协议。
+- 调度：单调度器、GPU0、2 slot；GPU1 被外部 18.8 GB 占用未使用；3 slot 会 OOM（31.35 GB 上限）。运行期间外部作业占 GPU0 2.2–3.3 GB。
+- 早前 v4/8K 读数与 40K 不可直接比较；跨轮比较只用本矩阵内配对。
+- 失败/中断任务保留原始日志与权重，未自动重跑；如重跑会使用新 attempt 并登记。
+- 参数账本：`none`/`e-la-c-plain` 2.047M；`e-la-c-rep` 1.924M/2.074M；`h-la-c-plain`/`h-la-c-rep` 1.924M（训练=部署，Strain 折叠零膨胀）。
+
+## 7. 复现
+
+```bash
+# 服务器（runtime 冻结于 Run5/runtime/v5-strain/Code）
+cd /home/yqwang/outputs/CASA-CD/CASA-RepH/Run5
+python3 pipeline.py            # 唯一调度器，REPH_ROOT/GPU/SLOTS 见启动命令
+python3 collect_v4f.py         # val 探针 -> results_v4f.csv
+python3 analyze_v4f.py         # 配对均值/标准差、交互项
+# 本地仿真（数学验收与 D1）
+matlab -batch "addpath(genpath('models_RepH/Simulation/Lorentz_Strain')); s1_math; s2_fold; s3_grad"
+python models_RepH/Simulation/Lorentz_Strain/d1_la.py   # 服务器特征诊断，见 §2
+```
