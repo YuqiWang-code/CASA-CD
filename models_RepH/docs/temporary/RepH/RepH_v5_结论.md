@@ -71,6 +71,16 @@
 | SYSU | e-la-c-rep | 2333 | 7 | 0.80907 | — | — |
 | SYSU | h-la-c-plain | 2333 | 4 | 0.81097 | — | — |
 | SYSU | h-la-c-rep | 2333 | 15 | 0.80796 | — | — |
+| LEVIR | none | 2334 | 179 | 0.91409 | — | — |
+| LEVIR | e-la-c-plain | 2334 | 171 | 0.91474 | — | — |
+| LEVIR | e-la-c-rep | 2334 | 128 | 0.91451 | — | — |
+| LEVIR | h-la-c-plain | 2334 | 153 | 0.91414 | — | — |
+| LEVIR | h-la-c-rep | 2334 | 158 | 0.91582 | — | — |
+| SYSU | none | 2334 | 17 | 0.81097 | — | — |
+| SYSU | e-la-c-plain | 2334 | 10 | 0.81297 | — | — |
+| SYSU | e-la-c-rep | 2334 | 34 | 0.80056 | — | — |
+| SYSU | h-la-c-plain | 2334 | 10 | 0.80370 | — | — |
+| SYSU | h-la-c-rep | 2334 | 33 | 0.80513 | — | — |
 
 初读（LEVIR seed2333 五臂完成）：h-la-c-rep 0.9161 > none 0.9153 > e-la-c-plain 0.9145 > h-la-c-plain 0.9142 > e-la-c-rep 0.9139；H-Rep−CTRL +0.081 pp、H-Rep−H-Plain +0.183 pp、E-Rep−E-Plain −0.057 pp（交互 +0.24 pp）。SYSU none 0.8084。继续等其余 25 个任务。
 
