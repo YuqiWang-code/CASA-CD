@@ -1,0 +1,13 @@
+== C1 geometry ==
+checks=10 failed=0
+PASS	lift stays on hyperboloid (fp64)	value=1.77636e-15	threshold=1e-12
+PASS	lift stays on hyperboloid (fp32)	value=9.53674e-07	threshold=0.0001
+PASS	local_update retraction stays on manifold (fp64)	value=8.52651e-14	threshold=1e-10
+PASS	closed form vs dense reference (relative)	value=3.93934e-16	threshold=1e-08
+PASS	euclidean level finite	value=1	threshold=1
+PASS	distance non-negative	value=0.00360493	threshold=0
+PASS	d(x,x)=0	value=0	threshold=1e-12
+PASS	distance symmetry	value=0	threshold=1e-12
+PASS	shared-isometry invariance	value=7.79676e-15	threshold=1e-09
+PASS	small-h branch accuracy	value=3.76177e-12	threshold=1e-09
+

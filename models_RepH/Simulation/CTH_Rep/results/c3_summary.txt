@@ -1,0 +1,23 @@
+== C3 kernel ==
+checks=20 failed=0
+PASS	plain kernel zero-sum/0	value=1.86265e-08	threshold=1e-06
+PASS	plain centre = -sum(neighbours)/0	value=2.98023e-08	threshold=1e-06
+PASS	plain branch-sum identity/0	value=0	threshold=1e-07
+PASS	plain kernel zero-sum/1	value=5.96046e-08	threshold=1e-06
+PASS	plain centre = -sum(neighbours)/1	value=5.96046e-08	threshold=1e-06
+PASS	plain branch-sum identity/1	value=0	threshold=1e-07
+PASS	plain kernel zero-sum/2	value=2.98023e-08	threshold=1e-06
+PASS	plain centre = -sum(neighbours)/2	value=2.98023e-08	threshold=1e-06
+PASS	plain branch-sum identity/2	value=0	threshold=1e-07
+PASS	rep kernel zero-sum/0	value=7.45058e-08	threshold=1e-06
+PASS	rep centre = -sum(neighbours)/0	value=7.45058e-08	threshold=1e-06
+PASS	rep branch-sum identity/0	value=0	threshold=1e-07
+PASS	rep kernel zero-sum/1	value=5.96046e-08	threshold=1e-06
+PASS	rep centre = -sum(neighbours)/1	value=1.19209e-07	threshold=1e-06
+PASS	rep branch-sum identity/1	value=0	threshold=1e-07
+PASS	rep kernel zero-sum/2	value=1.19209e-07	threshold=1e-06
+PASS	rep centre = -sum(neighbours)/2	value=1.19209e-07	threshold=1e-06
+PASS	rep branch-sum identity/2	value=0	threshold=1e-07
+PASS	fixed spatial field is zero	value=0	threshold=1e-09
+PASS	conv linearity of folded kernels	value=3.57628e-07	threshold=1e-05
+

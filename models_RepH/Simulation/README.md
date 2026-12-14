@@ -97,5 +97,6 @@ cd models_RepH/Simulation/ILSR
 | `LA_LGR/` | RepH v3：李代数重参数化首轮（`la_verify.m` 为 MATLAB 入口，其余 Python） | `docs/temporary/RepH/RepH_v3_LA-LGR_结论.md` |
 | `LA_LGR_Corrected/` | RepH v4：修正 LA-LGR（Python） | `docs/temporary/RepH/RepH_v4_LA-LGR_结论.md` |
 | `Lorentz_Strain/` | RepH v5：Lorentz Strain 数学、D1 真实诊断、V4-F 配对矩阵（Python） | `docs/temporary/RepH/RepH_v5_结论.md` |
+| `CTH_Rep/` | RepH v6：跨时相双曲度量（CTH）的 C1–C6 验收：几何、严格折叠、零和核、梯度、拓扑、参数预算（Python） | `docs/temporary/RepH/RepH_v6_CTH-Rep_结论.md` |
 
 纯 Python 目录的运行方式以各自 `README.md` 或结论文档「复现」一节为准；`run_all.m` 只收录 MATLAB 可执行入口。

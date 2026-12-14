@@ -174,3 +174,30 @@
   （闭合式 vs DenseRef 差 0，一阶 1.1e-7，重载 0，q 2.7e-15）；部署张量构建 + 重载回读。
 - R0 修复（沿用 v5 审查）：部署检查改为 raw logits 逐级比较（`tools/deploy_check_la.py`），
   训练事件/冒烟同步改为 raw logits；欧氏路径不再执行双曲卷积。
+
+## 8. v6：CTH-Rep 跨时相双曲度量结构重参数化（`--cth-arm`）
+
+在 TAR 的 32²@32ch 与 16²@96ch 两级上并联一个跨时相双曲度量头：
+`x = lift(macro(f))`（Lorentz 嵌入 + CF-RELU，尺度 `s_l` 由训练集特征 RMS 标定），
+`d² = m_μ(a,b)² + |r_a|² + |r_b|²`（`m_μ` 为学习中心 `μ` 的双曲度量，`r` 为切空间欧氏残差），
+证据 `g = conv1x1(relu(-τ·log d²))`，`δ = ε·d²·g`。训练态几何是三支路、可折叠、零和核的
+洛伦兹多步结构；部署态精确折叠为 `μ` + 每级 32 个空间槽系数（compact geometry）+ 一个 1×1 head。
+
+| `--cth-arm` | 度量族 | 训练态几何参数 | 部署新增参数 | 说明 |
+|---|---|---|---|---|
+| `none`（默认） | — | 0 | 0 | C0 对照（与 v5 CTRL 逐位一致） |
+| `e-metric-fixed` | E | 1600 | 1024 + 720 | 中心 + 恒等度量 |
+| `e-metric-plain` | E | 1728 | 1024 + 720 | 中心 + 现场度量 |
+| `e-metric-rep` | E | 2144 | 1024 + 720 | 中心 + RepVGG 式三支 |
+| `h-metric-fixed` | H | 1600 | 1024 + 720 | 双曲对照（同参数量） |
+| `h-metric-plain` | H | 1728 | 1024 + 720 | 双曲中心 + 现场 |
+| `h-metric-rep` | H | 2144 | 1024 + 720 | 核心候选 |
+
+- 约束：`--cth-arm` 要求 `--reph-arm legacy --module none --la-arm none --strain-arm none`
+  以及 reparam 的 TAR/decoder；`--cth-scale-file` 由 `tools/calibrate_cth.py` 在 train split 上生成。
+- 折叠：训练态三支路核 `S0+U1 e1ᵀ+U2 e2ᵀ` 严格折叠为部署核（±ρ 槽位、μ 更新、compact 系数），
+  整网部署检查沿用 `strict_fp32_fold_v1`（raw logits 逐级，≤2e-4）；P1 实测 7e-7 量级。
+- 验收：`tests/test_cth.py`（15 项，含实测梯度有限差分）；`Simulation/CTH_Rep/` 的 C1–C6
+  （几何合法性/严格折叠/零和核/梯度/度量拓扑/参数预算）全部通过；CTH 关闭时与 v5 源码
+  逐位一致（P4 maxdiff 0）。
+- P1 结论见 `docs/temporary/RepH/RepH_v6_CTH-Rep_结论.md`。

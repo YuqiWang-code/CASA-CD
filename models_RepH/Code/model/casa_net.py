@@ -20,7 +20,8 @@ class CASANet(nn.Module):
                  kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
                  edge_detach="retrieval", aggregate_mode="lorentz",
                  prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False,
-                 reph_arm="legacy", la_arm="none", strain_arm="none"):
+                 reph_arm="legacy", la_arm="none", strain_arm="none",
+                 cth_arm="none", cth_scales=None):
         super().__init__()
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
@@ -73,6 +74,23 @@ class CASANet(nn.Module):
             cfg = dict(STRAIN_ARMS[strain_arm])
             self.strain = MultiScaleStrain(groups=8, family=cfg["family"],
                                            strain=cfg["strain"], trep=cfg["trep"])
+        from model.layers.cth_rep import ARMS as CTH_ARMS, MultiScaleCTH
+        if cth_arm not in CTH_ARMS:
+            raise ValueError(f"unknown --cth-arm: {cth_arm}")
+        if cth_arm != "none":
+            if (reph_arm != "legacy" or la_arm != "none" or strain_arm != "none"
+                    or module != "none" or tar_variant != "reparam"
+                    or decoder_variant != "reparam" or reparam_mode != "reparam"):
+                raise ValueError("CTH arms require --reph-arm legacy, --module none, "
+                                 "--la-arm none, --strain-arm none and the reparam TAR/decoder")
+        self.cth_arm = cth_arm
+        if cth_arm != "none":
+            # the evidence head is zero-initialised; keep the global RNG stream
+            # untouched so CTRL and every CTH arm start from identical weights
+            with torch.random.fork_rng():
+                self.cth = MultiScaleCTH(cth_arm, scales=cth_scales)
+        else:
+            self.cth = None
         if self.reph:
             self.tar = MultiScaleHyperTAR(
                 (24, 32, 96, 320), dim=64, groups=8,
@@ -124,6 +142,9 @@ class CASANet(nn.Module):
             tar, difference = result
         else:
             tar = result
+        if self.cth is not None:
+            deltas = self.cth(features_a[1:], features_b[1:])
+            tar = [t + d if d is not None else t for t, d in zip(tar, deltas)]
         if self.la is not None:
             tar = self.la(tar)
         if self.strain is not None:
@@ -152,6 +173,13 @@ class CASANet(nn.Module):
 
     def forward(self, a, b, return_aux=False):
         """Return four probabilities, or raw logits and change-guide supervision."""
+        out = self.forward_logits(a, b, return_aux=return_aux)
+        if return_aux:
+            return out
+        return tuple(x.sigmoid() for x in out)
+
+    def forward_logits(self, a, b, return_aux=False):
+        """Raw logits at the four supervised scales (single sigmoid outside)."""
         pyramid, auxiliary, detail = self._decode(a, b, return_aux=return_aux)
         coarse = self.head(pyramid[0])
         primary = self._primary(coarse, detail, a.shape[-2:])
@@ -159,7 +187,7 @@ class CASANet(nn.Module):
             auxiliary["detail_logits"] = self._resize(coarse, detail.shape[-2:]) + detail
             auxiliary["detail_target"] = self.detail_target
         logits = (primary, *(self._resize(self.head(feature), a.shape[-2:]) for feature in pyramid[1:]))
-        return (logits, auxiliary) if return_aux else tuple(x.sigmoid() for x in logits)
+        return (logits, auxiliary) if return_aux else logits
 
     def predict(self, a, b):
         """Return the final change probability without auxiliary prediction heads."""
@@ -174,6 +202,8 @@ class CASANet(nn.Module):
         if self.strain is not None:
             self.strain.switch_to_deploy()
         self.decoder.switch_to_deploy()
+        if self.cth is not None:
+            self.cth.switch_to_deploy()
         # the edge heads are training-only supervision taps; they never take part
         # in the forward pass of the deployed model, so drop them from the budget
         self.tar.edge_head = None

@@ -1,0 +1,51 @@
+== C6 arch ==
+checks=48 failed=0
+PASS	e-metric-fixed train params	value=1600	threshold=5000
+PASS	e-metric-fixed deploy params	value=1744	threshold=5000
+PASS	e-metric-fixed compact geometry	value=720	threshold=1000
+PASS	e-metric-fixed encoder weights match CTRL	value=0	threshold=0
+PASS	e-metric-fixed init equivalence with CTRL	value=0	threshold=1e-09
+PASS	e-metric-fixed no-op guard (evidence moved)	value=0.000348851	threshold=0.0001
+PASS	e-metric-fixed deploy has no trainable geometry	value=0	threshold=0
+PASS	e-metric-fixed deploy buffers	value=1298	threshold=5000
+PASS	h-metric-fixed train params	value=1600	threshold=5000
+PASS	h-metric-fixed deploy params	value=1744	threshold=5000
+PASS	h-metric-fixed compact geometry	value=720	threshold=1000
+PASS	h-metric-fixed encoder weights match CTRL	value=0	threshold=0
+PASS	h-metric-fixed init equivalence with CTRL	value=0	threshold=1e-09
+PASS	h-metric-fixed no-op guard (evidence moved)	value=0.000348814	threshold=0.0001
+PASS	h-metric-fixed deploy has no trainable geometry	value=0	threshold=0
+PASS	h-metric-fixed deploy buffers	value=1298	threshold=5000
+PASS	e-metric-plain train params	value=1728	threshold=5000
+PASS	e-metric-plain deploy params	value=1744	threshold=5000
+PASS	e-metric-plain compact geometry	value=720	threshold=1000
+PASS	e-metric-plain encoder weights match CTRL	value=0	threshold=0
+PASS	e-metric-plain init equivalence with CTRL	value=0	threshold=1e-09
+PASS	e-metric-plain no-op guard (evidence moved)	value=0.000348851	threshold=0.0001
+PASS	e-metric-plain deploy has no trainable geometry	value=0	threshold=0
+PASS	e-metric-plain deploy buffers	value=1298	threshold=5000
+PASS	h-metric-plain train params	value=1728	threshold=5000
+PASS	h-metric-plain deploy params	value=1744	threshold=5000
+PASS	h-metric-plain compact geometry	value=720	threshold=1000
+PASS	h-metric-plain encoder weights match CTRL	value=0	threshold=0
+PASS	h-metric-plain init equivalence with CTRL	value=0	threshold=1e-09
+PASS	h-metric-plain no-op guard (evidence moved)	value=0.000348814	threshold=0.0001
+PASS	h-metric-plain deploy has no trainable geometry	value=0	threshold=0
+PASS	h-metric-plain deploy buffers	value=1298	threshold=5000
+PASS	e-metric-rep train params	value=2144	threshold=5000
+PASS	e-metric-rep deploy params	value=1744	threshold=5000
+PASS	e-metric-rep compact geometry	value=720	threshold=1000
+PASS	e-metric-rep encoder weights match CTRL	value=0	threshold=0
+PASS	e-metric-rep init equivalence with CTRL	value=0	threshold=1e-09
+PASS	e-metric-rep no-op guard (evidence moved)	value=0.000348851	threshold=0.0001
+PASS	e-metric-rep deploy has no trainable geometry	value=0	threshold=0
+PASS	e-metric-rep deploy buffers	value=1298	threshold=5000
+PASS	h-metric-rep train params	value=2144	threshold=5000
+PASS	h-metric-rep deploy params	value=1744	threshold=5000
+PASS	h-metric-rep compact geometry	value=720	threshold=1000
+PASS	h-metric-rep encoder weights match CTRL	value=0	threshold=0
+PASS	h-metric-rep init equivalence with CTRL	value=0	threshold=1e-09
+PASS	h-metric-rep no-op guard (evidence moved)	value=0.000348814	threshold=0.0001
+PASS	h-metric-rep deploy has no trainable geometry	value=0	threshold=0
+PASS	h-metric-rep deploy buffers	value=1298	threshold=5000
+

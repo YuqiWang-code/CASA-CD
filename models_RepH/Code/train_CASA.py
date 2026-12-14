@@ -26,7 +26,7 @@ from model.edge_supervision import edge_loss, sobel_edge_map
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
-PROTOCOL = "rep_h_v5_strain_v1"
+PROTOCOL = "rep_h_v6_cth_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -322,6 +322,9 @@ def make_optimizer(model, encoder_lr_mult=1.0, matched_ids=None):
             no_decay.append(parameter)
         elif name.startswith("la."):
             no_decay.append(parameter)
+        elif name.startswith("cth."):
+            # CTH geometry and evidence heads use weight decay 0 by contract
+            no_decay.append(parameter)
         elif matched_ids is not None and id(parameter) in matched_ids:
             matched.append(parameter)
         else:
@@ -406,14 +409,20 @@ def verify_deployment(model, image):
     model.eval()
     deploy = copy.deepcopy(model).switch_to_deploy().eval()
     with strict_fold_precision():
-        original = model(image[:, :3], image[:, 3:])
-        folded = deploy(image[:, :3], image[:, 3:])
-        if not all(torch.isfinite(x).all() for x in (*original, *folded)):
+        original_logits = model.forward_logits(image[:, :3], image[:, 3:])
+        folded_logits = deploy.forward_logits(image[:, :3], image[:, 3:])
+        original = tuple(x.sigmoid() for x in original_logits)
+        folded = tuple(x.sigmoid() for x in folded_logits)
+        if not all(torch.isfinite(x).all() for x in (*original, *folded, *original_logits, *folded_logits)):
             raise FloatingPointError("non-finite deployment verification output")
         differences = [float((a-b).abs().max()) for a, b in zip(original, folded)]
+        logit_differences = [float((a-b).abs().max()) for a, b in zip(original_logits, folded_logits)]
         disagreement = int(((original[0] > 0.5) != (folded[0] > 0.5)).sum())
     report = dict(policy=DEPLOY_POLICY, tolerance=2e-4, max_diff=differences[0],
-                  per_scale_max_diff=differences, binary_disagreement=disagreement)
+                  per_scale_max_diff=differences,
+                  per_scale_logit_max_diff=logit_differences,
+                  logit_max_diff=logit_differences[0],
+                  binary_disagreement=disagreement)
     print(f"[DEPLOY-VERIFICATION] {json.dumps(report)}", flush=True)
     if differences[0] > 2e-4:
         raise RuntimeError(f"deploy folding mismatch: {differences[0]}")
@@ -491,6 +500,12 @@ def main():
         help="RepH arm: shared-W TAR (E or H) + local geometric re-parameterization")
     parser.add_argument("--strain-arm", choices=tuple(STRAIN_ARMS), default="none",
                         help="RepH v5 Lorentz Strain arm (additive adapter; mutually exclusive with --la-arm)")
+    from model.layers.cth_rep import ARMS as CTH_ARMS
+    parser.add_argument("--cth-arm", choices=tuple(CTH_ARMS), default="none",
+                        help="RepH v6 CTH-Rep arm: split-metric + local foldable reparam "
+                             "(additive on TAR levels 2/3; exclusive with other adapters)")
+    parser.add_argument("--cth-scale-file", default="",
+                        help="train-only JSON with per-level feature norms for CTH lift")
     parser.add_argument("--val-only", action="store_true",
         help="P1 protocol: train on the val list only (no test-set access)")
     args = parser.parse_args()
@@ -525,6 +540,22 @@ def main():
             parser.error("--strain-arm is an additive adapter; use the legacy TAR and --module none")
         if (args.tar_variant, args.decoder_variant, args.reparam_mode) != ("reparam", "reparam", "reparam"):
             parser.error("--strain-arm requires reparam on the TAR, the decoder and the local blocks")
+    cth_scales = None
+    if args.cth_arm != "none":
+        if args.la_arm != "none" or args.strain_arm != "none":
+            parser.error("--cth-arm is exclusive with --la-arm and --strain-arm")
+        if args.reph_arm != "legacy" or args.module != "none":
+            parser.error("--cth-arm is an additive adapter; use the legacy TAR and --module none")
+        if (args.tar_variant, args.decoder_variant, args.reparam_mode) != ("reparam", "reparam", "reparam"):
+            parser.error("--cth-arm requires reparam on the TAR, the decoder and the local blocks")
+        if not args.cth_scale_file:
+            parser.error("--cth-arm requires --cth-scale-file (train-only calibration)")
+        with open(args.cth_scale_file, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        cth_scales = dict(payload.get("scales", payload))
+        for key in ("1", "2"):
+            if key not in cth_scales:
+                parser.error(f"--cth-scale-file lacks level {key}")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
@@ -533,7 +564,7 @@ def main():
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.benchmark = True
-    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = args.cth_arm == "none"
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -559,7 +590,8 @@ def main():
         prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
         reparam_mode=args.reparam_mode, hra_opt=args.hra_opt,
                       reph_arm=args.reph_arm, la_arm=args.la_arm,
-                      strain_arm=args.strain_arm).to(device)
+                      strain_arm=args.strain_arm, cth_arm=args.cth_arm,
+                      cth_scales=cth_scales).to(device)
     if getattr(model, "strain", None) is not None:
         with torch.no_grad():
             batch_img, _ = next(iter(train_loader))
@@ -591,6 +623,9 @@ def main():
                     strain_parameters=(model.strain is not None and sum(p.numel() for p in model.strain.parameters())),
                     strain_scales=([float(x.scale) for x in model.strain.layers]
                                    if getattr(model, "strain", None) is not None else None),
+                    cth_arm=args.cth_arm,
+                    cth_scales=(cth_scales if args.cth_arm != "none" else None),
+                    cth_assets=(model.cth.assets() if getattr(model, "cth", None) is not None else None),
                     val_only=bool(args.val_only), test_evaluated=not bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,

@@ -1,0 +1,10 @@
+== C4 gradient ==
+checks=7 failed=0
+PASS	step0 geometry grads are zero (evidence=0)	value=0	threshold=1e-12
+PASS	step0 evidence gradient non-zero	value=0.00117616	threshold=0
+PASS	step1 main gradient non-zero	value=0.000338364	threshold=0
+PASS	step1 low-rank g gradient non-zero	value=5.43579e-13	threshold=0
+PASS	all trainable grads non-zero at step2	value=0	threshold=0
+PASS	frozen f has no gradient	value=0	threshold=1e-12
+PASS	finite-difference gradient (worst relative)	value=1.01105e-07	threshold=0.0001
+
