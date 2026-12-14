@@ -325,6 +325,9 @@ def make_optimizer(model, encoder_lr_mult=1.0, matched_ids=None):
         elif name.startswith("cth."):
             # CTH geometry and evidence heads use weight decay 0 by contract
             no_decay.append(parameter)
+        elif name.startswith("mcs."):
+            # MCS geometry (upper/a/alpha) and evidence use weight decay 0
+            no_decay.append(parameter)
         elif matched_ids is not None and id(parameter) in matched_ids:
             matched.append(parameter)
         else:
@@ -506,8 +509,15 @@ def main():
                              "(additive on TAR levels 2/3; exclusive with other adapters)")
     parser.add_argument("--cth-scale-file", default="",
                         help="train-only JSON with per-level feature norms for CTH lift")
+    from model.layers.mcs_rep import ARMS as MCS_ARMS
+    parser.add_argument("--mcs-arm", choices=tuple(MCS_ARMS), default="none",
+                        help="RepH v7 MCS-Rep arm: midpoint-frame symmetric strain "
+                             "(additive on TAR levels 2/3; exclusive with other adapters)")
+    parser.add_argument("--mcs-scale-file", default="",
+                        help="train-only JSON with per-level-group p95 feature norms for MCS")
     parser.add_argument("--val-only", action="store_true",
-        help="P1 protocol: train on the val list only (no test-set access)")
+        help="P1/P2 protocol: restrict training to the train list and select on val, "
+             "never read the test list")
     args = parser.parse_args()
     if args.interior_positive_weight < 1:
         parser.error("interior positive weight must be at least 1")
@@ -556,6 +566,23 @@ def main():
         for key in ("1", "2"):
             if key not in cth_scales:
                 parser.error(f"--cth-scale-file lacks level {key}")
+    mcs_scales = None
+    if args.mcs_arm != "none":
+        for other in (args.la_arm, args.strain_arm, args.cth_arm):
+            if other != "none":
+                parser.error("--mcs-arm is exclusive with --la-arm/--strain-arm/--cth-arm")
+        if args.reph_arm != "legacy" or args.module != "none":
+            parser.error("--mcs-arm is an additive adapter; use the legacy TAR and --module none")
+        if (args.tar_variant, args.decoder_variant, args.reparam_mode) != ("reparam", "reparam", "reparam"):
+            parser.error("--mcs-arm requires reparam on the TAR, the decoder and the local blocks")
+        if not args.mcs_scale_file:
+            parser.error("--mcs-arm requires --mcs-scale-file (train-only calibration)")
+        with open(args.mcs_scale_file, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        mcs_scales = dict(payload.get("scales", payload))
+        for key in ("1", "2"):
+            if key not in mcs_scales:
+                parser.error(f"--mcs-scale-file lacks level {key}")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
@@ -564,8 +591,10 @@ def main():
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.benchmark = True
-    torch.backends.cudnn.allow_tf32 = args.cth_arm == "none"
+    # R0-4: every arm (including CTRL) runs with the same numerics: no TF32.
+    torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
     device = torch.device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -591,7 +620,8 @@ def main():
         reparam_mode=args.reparam_mode, hra_opt=args.hra_opt,
                       reph_arm=args.reph_arm, la_arm=args.la_arm,
                       strain_arm=args.strain_arm, cth_arm=args.cth_arm,
-                      cth_scales=cth_scales).to(device)
+                      cth_scales=cth_scales, mcs_arm=args.mcs_arm,
+                      mcs_scales=mcs_scales).to(device)
     if getattr(model, "strain", None) is not None:
         with torch.no_grad():
             batch_img, _ = next(iter(train_loader))
@@ -626,6 +656,9 @@ def main():
                     cth_arm=args.cth_arm,
                     cth_scales=(cth_scales if args.cth_arm != "none" else None),
                     cth_assets=(model.cth.assets() if getattr(model, "cth", None) is not None else None),
+                    mcs_arm=args.mcs_arm,
+                    mcs_scales=(mcs_scales if args.mcs_arm != "none" else None),
+                    mcs_assets=(model.mcs.assets() if getattr(model, "mcs", None) is not None else None),
                     val_only=bool(args.val_only), test_evaluated=not bool(args.val_only),
                     hra_opt=bool(args.hra_opt and args.module == "manifold"),
                     context_seed=args.context_seed,

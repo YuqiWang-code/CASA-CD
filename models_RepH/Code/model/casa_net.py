@@ -21,7 +21,7 @@ class CASANet(nn.Module):
                  edge_detach="retrieval", aggregate_mode="lorentz",
                  prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False,
                  reph_arm="legacy", la_arm="none", strain_arm="none",
-                 cth_arm="none", cth_scales=None):
+                 cth_arm="none", cth_scales=None, mcs_arm="none", mcs_scales=None):
         super().__init__()
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
@@ -91,6 +91,24 @@ class CASANet(nn.Module):
                 self.cth = MultiScaleCTH(cth_arm, scales=cth_scales)
         else:
             self.cth = None
+        from model.layers.mcs_rep import ARMS as MCS_ARMS, MultiScaleMCS
+        if mcs_arm != "none" and mcs_arm not in MCS_ARMS:
+            raise ValueError(f"unknown --mcs-arm: {mcs_arm}")
+        if mcs_arm != "none":
+            if (reph_arm != "legacy" or la_arm != "none" or strain_arm != "none"
+                    or cth_arm != "none" or module != "none"
+                    or tar_variant != "reparam" or decoder_variant != "reparam"
+                    or reparam_mode != "reparam"):
+                raise ValueError("MCS arms require --reph-arm legacy, --module none, "
+                                 "--la-arm/--strain-arm/--cth-arm none and the reparam TAR/decoder")
+        self.mcs_arm = mcs_arm
+        if mcs_arm != "none":
+            # zero-init evidence and a local generator for a; keep the global
+            # RNG stream untouched so CTRL and every MCS arm share init weights
+            with torch.random.fork_rng():
+                self.mcs = MultiScaleMCS(mcs_arm, scales=mcs_scales)
+        else:
+            self.mcs = None
         if self.reph:
             self.tar = MultiScaleHyperTAR(
                 (24, 32, 96, 320), dim=64, groups=8,
@@ -144,6 +162,9 @@ class CASANet(nn.Module):
             tar = result
         if self.cth is not None:
             deltas = self.cth(features_a[1:], features_b[1:])
+            tar = [t + d if d is not None else t for t, d in zip(tar, deltas)]
+        if self.mcs is not None:
+            deltas = self.mcs(features_a[1:], features_b[1:])
             tar = [t + d if d is not None else t for t, d in zip(tar, deltas)]
         if self.la is not None:
             tar = self.la(tar)
@@ -204,6 +225,8 @@ class CASANet(nn.Module):
         self.decoder.switch_to_deploy()
         if self.cth is not None:
             self.cth.switch_to_deploy()
+        if self.mcs is not None:
+            self.mcs.switch_to_deploy()
         # the edge heads are training-only supervision taps; they never take part
         # in the forward pass of the deployed model, so drop them from the budget
         self.tar.edge_head = None
