@@ -49,6 +49,20 @@ state = load(status_path, {"status": "running", "protocol": PROTOCOL, "stage": S
 running = {}
 
 
+class ExternalProc:
+    """Wraps a pid adopted from a previous pipeline instance (alive check)."""
+
+    def __init__(self, pid):
+        self.pid = pid
+
+    def poll(self):
+        try:
+            os.kill(self.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return 0
+        return None
+
+
 def out_dir(job):
     return (ROOT / "outputs" / STAGE / job["dataset"] / job["arm"] /
             f'seed{job["seed"]}' / f'steps{job["steps"]}' / "attempt01")
@@ -101,10 +115,39 @@ def launch(job):
     save()
 
 
+def adopt_active():
+    """Adopt still-running jobs recorded in state['active'] (pid -> key)."""
+    for pid_s, k in list((state.get("active") or {}).items()):
+        try:
+            pid = int(pid_s)
+        except (TypeError, ValueError):
+            continue
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            continue
+        parts = str(k).split("|")
+        if len(parts) != 4:
+            continue
+        try:
+            job = {"dataset": parts[0], "arm": parts[1],
+                   "seed": int(parts[2].lstrip("s")), "steps": int(parts[3])}
+        except ValueError:
+            continue
+        if k in state.get("completed", []) or k in state.get("failed", []):
+            continue
+        log = ROOT / "logs" / f'{job["dataset"]}__{job["arm"]}__s{job["seed"]}.outer.log'
+        running[pid] = {"key": k, "log": str(log), "proc": ExternalProc(pid), "job": job}
+        print(f"[PIPE] adopt {k} pid={pid}", flush=True)
+
+
 def main():
     print(f"[PIPE] root={ROOT} gpu={GPU} slots={SLOTS} jobs={len(jobs)}", flush=True)
+    adopt_active()
     for job in jobs:
         if key(job) in state["completed"]:
+            continue
+        if key(job) in {v["key"] for v in running.values()}:
             continue
         if (out_dir(job) / "val_probe_result.json").exists():
             state["completed"].append(key(job))

@@ -100,7 +100,7 @@ SYSU 的 Recall/Precision 变化（CTRL 79.10/82.32 → MCS E-plain 79.92/83.28�
 ## 5. 建议的下一步（P2 已按最小化矩阵启动）
 
 - **P2 最小化**：SYSU 优先，`CTRL`、`MCS-E-plain`、`MCS-H-plain`、`CTH-v6-H-plain`（旧正向对照）各 3 seeds × 40K 从头训练（12 任务，2 GPU 约 2–3 天量级）；如要 E/H 归因更稳，可加 `CTH-v6-E-plain` 3 seeds（+6 任务）。rep 两臂不进 P2。
-- **P2 启动记录（2026-12-15 11:05，按用户指令仅用 GPU 1、SLOTS=1）**：`jobs_P2.json` 共 24 任务 = SYSU 4 臂 × seeds {2333,2334,2335}（先跑）+ LEVIR 同一 4 臂 × 3 seeds；40K 步从 ImageNet 预训练权重起（不接 8K）、`--val-only --selection-split val`、seed 2333 与前轮同值。流水线 `STAGE=P2 GPU=1 SLOTS=1 pipeline.py`，状态 `pipeline_P2_status.json`，完成标记 `P2_DONE`；结果 `outputs/P2/<ds>/<arm>/seed<s>/steps40000/attempt01/val_probe_result.json`，汇总脚本 `collect_p2.py` / 作图 `plot_p2.py`（`results/p2_summary.csv`、`results/p2_means.csv`）。按单卡顺序估计：SYSU 每任务约 1.3 h（107 epochs × ~43 s），LEVIR 每任务约 0.5 h，总计约 21–22 h。
+- **P2 启动记录（2026-12-15 11:05，按用户指令仅用 GPU 1、SLOTS=1）**：`jobs_P2.json` 共 24 任务 = SYSU 4 臂 × seeds {2333,2334,2335}（先跑）+ LEVIR 同一 4 臂 × 3 seeds；40K 步从 ImageNet 预训练权重起（不接 8K）、`--val-only --selection-split val`、seed 2333 与前轮同值。流水线 `STAGE=P2 GPU=1 SLOTS=3 pipeline.py`（12:05 起 3 任务并行，共约 27 GB 显存；pipeline 支持按 active pid 接管已运行任务），状态 `pipeline_P2_status.json`，完成标记 `P2_DONE`；结果 `outputs/P2/<ds>/<arm>/seed<s>/steps40000/attempt01/val_probe_result.json`，汇总脚本 `collect_p2.py` / 作图 `plot_p2.py`（`results/p2_summary.csv`、`results/p2_means.csv`）。按单卡顺序估计：SYSU 每任务约 1.3 h（107 epochs × ~43 s），LEVIR 每任务约 0.5 h，总计约 21–22 h。
 - 若 SYSU 40K×3 仍保持 ≥+0.5 pp 且 LEVIR 不退（≥−0.3 pp），再进入 §14 的锁定 test 与部署替代实验；否则按 NO-GO 归档，只保留 MCS 作为简洁的可学习度量模块备选。
 - 可选 D7 诊断（未做）：在现有 18 个 checkpoint 上输出分桶/证据消融/梯度/谱（需 GPU，约 30–60 min），用于解释 SYSU 增益的来源（小目标/弱变化/精确率-召回率的哪一侧），但不改变本轮判定。
 
