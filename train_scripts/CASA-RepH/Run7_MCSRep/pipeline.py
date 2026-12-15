@@ -17,6 +17,7 @@ ROOT = Path(os.environ.get("REPH_ROOT", "/home/yqwang/outputs/CASA-CD/CASA-RepH/
 GPU = os.environ.get("GPU", "0")
 SLOTS = int(os.environ.get("SLOTS", "2"))
 POLL = float(os.environ.get("POLL", "20"))
+STAGE = os.environ.get("STAGE", "P1")
 PROTOCOL = "rep_h_v7_mcs_v1"
 
 lock = ROOT / "pipeline.pid"
@@ -30,9 +31,9 @@ if lock.exists():
         pass
 lock.write_text(str(os.getpid()))
 
-jobs = json.loads((ROOT / "jobs_P1.json").read_text())
-status_path = ROOT / "pipeline_status.json"
-placement_path = ROOT / "placement.json"
+jobs = json.loads((ROOT / f"jobs_{STAGE}.json").read_text())
+status_path = ROOT / f"pipeline_{STAGE}_status.json"
+placement_path = ROOT / f"placement_{STAGE}.json"
 
 
 def load(path, default):
@@ -42,14 +43,14 @@ def load(path, default):
         return default
 
 
-state = load(status_path, {"status": "running", "protocol": PROTOCOL,
+state = load(status_path, {"status": "running", "protocol": PROTOCOL, "stage": STAGE,
                            "completed": [], "failed": [], "active": {},
                            "started": time.strftime("%Y-%m-%d %H:%M:%S")})
 running = {}
 
 
 def out_dir(job):
-    return (ROOT / "outputs" / "P1" / job["dataset"] / job["arm"] /
+    return (ROOT / "outputs" / STAGE / job["dataset"] / job["arm"] /
             f'seed{job["seed"]}' / f'steps{job["steps"]}' / "attempt01")
 
 
@@ -120,10 +121,10 @@ def main():
         time.sleep(POLL)
     if state.get("failed"):
         state["status"] = "failed"
-        (ROOT / "P1_FAILED").write_text(json.dumps(state["failed"], indent=1))
+        (ROOT / f"{STAGE}_FAILED").write_text(json.dumps(state["failed"], indent=1))
     else:
         state["status"] = "completed"
-        (ROOT / "P1_DONE").write_text(json.dumps(state, indent=1))
+        (ROOT / f"{STAGE}_DONE").write_text(json.dumps(state, indent=1))
     save()
     print("[PIPE] finished", state["status"], flush=True)
 

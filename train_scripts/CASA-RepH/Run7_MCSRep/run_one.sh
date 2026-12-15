@@ -4,10 +4,11 @@
 set -e
 ROOT=${ROOT:-/home/yqwang/outputs/CASA-CD/CASA-RepH/Run7}
 PY=${PY:-/home/yqwang/miniforge3/envs/lsrep/bin/python3}
+STAGE=${STAGE:-P1}
 ARM=$1; DS=$2; GPU=$3; STEPS=$4; SEED=$5
 DATA=/share_datasets/CD/$DS
-OUT=$ROOT/outputs/P1/$DS/$ARM/seed$SEED/steps$STEPS/attempt01
-CKPT=$ROOT/checkpoints/P1/$DS/$ARM/seed$SEED/steps$STEPS/attempt01
+OUT=$ROOT/outputs/$STAGE/$DS/$ARM/seed$SEED/steps$STEPS/attempt01
+CKPT=$ROOT/checkpoints/$STAGE/$DS/$ARM/seed$SEED/steps$STEPS/attempt01
 mkdir -p "$OUT" "$CKPT"
 cd "$ROOT/runtime/v7-mcs/Code"
 EXTRA=""
