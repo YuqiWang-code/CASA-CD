@@ -1,3 +1,11 @@
+## 2026-12-16 20:10 · RepH v8 P1S 缩小探索完成（种子 2333，5 臂 × 2 库，GPU1）
+
+- 提交前的冻结 runtime：`runtime/v8-midtar-7f9c626956c8`（提交 `904b917`，100 文件，清单 sha `284dae56…`），仅用 GPU1 两槽；`pipeline.py --stage P1S` 17:22 → 20:00 完成 10/10、0 失败。产物在 `Run8/outputs/P1S/` 与 `Run8/checkpoints/P1S/`，汇总 `Run8/outputs/P1S/p1s_summary.csv`（本地 `outputs/CASA-RepH/Run8/analysis/p1s/`）。
+- val probe F1（LEVIR / SYSU，best epoch）：`cg` 0.907567 / 0.817832；`cg_mid_e_rep` 0.909328（Δ +0.176 pp）/ 0.812138（−0.569）；`cg_mid_h_plain` 0.906765（−0.080）/ 0.814466（−0.337）；`cg_mid_h_rep` 0.908548（+0.098）/ 0.819165（+0.133）；`cg_mid_o_rep` 0.907088（−0.048）/ 0.815183（−0.265）。10/10 部署检查通过（maxdiff ≤1.31e-6、logit ≤9.54e-6、二值翻转 0），`cudnn_tf32=false`、`matmul_tf32=false`；`selection_split=val`，`test_evaluated=false`。
+- 全量 val 诊断（H-Rep 相对 CG）：LEVIR 净 FP +8,280（增多）、净 FN −11,941（减少），增益来自 boundary_inner 漏检回收、代价为 boundary_outer 误检增加（−14,217）；SYSU 净 FP −761,197（减少）、净 FN +402,240（增多），增益来自 background/boundary_outer 误检压低、代价为 interior/boundary_inner/small 漏检增加。两库误差桶方向相反，不是一致的目标错误桶改善。
+- 判断：H-Rep 是唯一两库相对 CG 均为正且两库均优于 H-Plain/H-O-Rep 的臂，`rep` 在 H 族两库都为正；但增益仅约 0.10–0.13 pp、单种子，且此前的 D0 仍否，不能称稳定优于 CG。下一步建议先补种子 2334 同口径确认（10 任务，GPU1 两槽，约 2.5–3 小时），过 P1 门后再补 E-Plain 与评估 P2；目前未启动额外任务，未做 test 评估。
+- 文档已同步：`models_RepH/docs/temporary/RepH/RepH_v8_MidpointTAR_结论.md` 更新 §0 并新增 §7（P1S 结果、误差桶诊断、判断与下一步）。
+
 ## 2026-12-16 17:00 · RepH v8 MidpointTAR 服务器校准 / D0 / S0 完成，D0 未过 → 未启动 P1
 
 - 提交：`01509c9`（本地 §5 修复）、`acff67a`（D0 探针 + deploy_check 修复）、`d6c5a57`（upload.py 生成文件 LF）。Run8 冻结 runtime：`/home/yqwang/outputs/CASA-CD/CASA-RepH/Run8/runtime/v8-midtar-d23fb23a10fa`（99 文件，清单 sha 6e971077…），仅用 GPU1。

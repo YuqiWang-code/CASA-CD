@@ -23,10 +23,18 @@
    在服务器完成（见 §6）：**S0 工程验收通过**（真实批次 cg/H-Rep 试跑，完整 val
    四级 FP32 最大概率差 ~1.8e−6，H-Rep 局部 FP64 折叠 3.33e−16），**D0 未通过
    放行判据**（SYSU 加入 $B$ 后 AP 仅 +0.0001，远低于 +0.2pp，三条路径均无增量；
-   LEVIR 略降），因此**未启动 P1/P2**。
-5. **下一步**（若继续）：D0 未通过，需先按 §5.5 定位对应错位、权重过小或 $B$ 被
-   门控削弱，再决定是否启动 P1 六臂（CG、E-Plain/Rep、H-Plain/Rep、H-O-Rep）×
-   两库 × 种子 2333/2334（8K、val-only、`--module none --decoder-variant reparam`）。
+   LEVIR 略降），因此**未按 §5.5 自动启动 P1/P2**。
+5. **P1S 缩小探索（2026-12-16 晚，按用户指令在 GPU1 执行）**：固定种子 2333、
+   5 臂 × 2 库共 10 个 8K val-only 任务全部完成（见 §7）。**H-Rep 是唯一相对 CG
+   两库都为正的臂**（LEVIR +0.098 pp，SYSU +0.133 pp），且两库均高于 H-Plain
+   （+0.178 / +0.470 pp）与 H-O-Rep（+0.146 / +0.398 pp）；E-Rep 在 LEVIR
+   +0.176 pp 但 SYSU −0.569 pp。不过绝对增益很小、仅单种子，且相对 CG 的
+   FP/FN 变化两库方向相反（LEVIR 换召回、SYSU 换精度），**尚不能认定 v8 优于
+   CG**；仅支持用第二种子 2334 做确认。
+6. **下一步**：D0 仍未通过；P1S 仅给出弱正向的单种子信号。若要继续，建议先按
+   §5.5 的 P1 口径补种子 2334（同 5 臂 × 2 库），确认 H-Rep 的 SYSU F1 差是否
+   在两种子都为正、LEVIR 是否 ≥ −0.3 pp 及目标错误桶是否改善；通过后再完成
+   P1 六臂（补 E-Plain 与 2334）并评估是否进入 P2。正式 test 仍未执行。
 
 ## 1. 代码改动清单
 
@@ -308,3 +316,62 @@ $$
 - **当前决策**：D0 未过放行判据，**不启动 Run8 P1/P2**；S0 工程验收已通过，
   双槽并发所需的显存测量已留档。后续若推进，需先定位 D0 对应错位/权重过小/B 被
   门控削弱的问题，再重新评估。当前仍不能给出 v8 的真实 F1 结论。
+
+## 7. P1S 缩小探索（2026-12-16 晚，GPU1，种子 2333）
+
+按用户后续指令（缩小规模 P1 探索，固定种子 2333，共 10 个任务，双槽并行），
+在冻结 runtime `v8-midtar-7f9c626956c8`（提交 `904b917`，100 文件，
+`runtime_manifest_sha256=284dae56e194049248669629e6eb913e88a4480bfd1be8dc7350e5f2213153d1`）
+上运行 `pipeline.py --stage P1S`，仅使用 GPU1。P1S 清单见
+`train_scripts/CASA-RepH/Run8_MidpointTAR/jobs_P1S.json`：5 臂
+（`cg`、`cg_mid_e_rep`、`cg_mid_h_plain`、`cg_mid_h_rep`、`cg_mid_o_rep`，
+不含 E-Plain）× 2 库（LEVIR/CD、SYSU/CD）× 种子 2333 × 8K，三轮协议统一
+`rep_h_v8_midtar_v1 --module none --decoder-variant reparam --val-only
+--selection-split val`；所有产物 `deploy_check` 通过，`test_evaluated=false`。
+
+- **进度与产物**：17:22 启动，20:00 完成 10/10、0 失败；日志
+  `logs/P1S/<ds>__<arm>__s2333__steps8000__attempt01.log`，结果目录
+  `outputs/P1S/<ds>/<arm>/seed2333/steps8000/attempt01/`，权重
+  `checkpoints/P1S/.../best_model.pth`。`collect_p1.py --stage P1S` 生成
+  `outputs/P1S/p1s_summary.csv` 与 `p1s_means.csv`（本地备份
+  `outputs/CASA-RepH/Run8/analysis/p1s/`）。
+- **浅层校验**：10/10 `selection_split=val`、`val_only=true`、`test_evaluated=false`，
+  协议均 `rep_h_v8_midtar_v1`，`cudnn_tf32=false`、`matmul_tf32=false`；
+  实际步数 LEVIR 8214（37 epoch）、SYSU 8250（22 epoch）；参数
+  cg 2,093,461、`cg_mid_h_plain` 2,093,301、各 rep 臂 2,093,321；
+  fold 部署检查 `deploy_max_diff` 最大 1.311e−6（LEVIR h-plain），
+  `deploy_logit_max_diff` 最大 9.537e−6，`binary_disagreement=0`×10。
+- **val probe F1（best epoch，全部为 val 选模/报告，非 test）**：
+
+  | 臂 | LEVIR val F1 | Δ vs CG (pp) | SYSU val F1 | Δ vs CG (pp) |
+  |---|---|---|---|---|
+  | `cg` | 0.907567 | 0.000 | 0.817832 | 0.000 |
+  | `cg_mid_e_rep` | 0.909328 | +0.176 | 0.812138 | −0.569 |
+  | `cg_mid_h_plain` | 0.906765 | −0.080 | 0.814466 | −0.337 |
+  | `cg_mid_h_rep` | 0.908548 | +0.098 | 0.819165 | +0.133 |
+  | `cg_mid_o_rep` | 0.907088 | −0.048 | 0.815183 | −0.265 |
+
+  相对消融：LEVIR 上 H-Rep−H-Plain +0.178 pp、H-Rep−E-Rep −0.078 pp、
+  H-Rep−O-Rep +0.146 pp；SYSU 上 H-Rep−H-Plain +0.470 pp、
+  H-Rep−E-Rep +0.703 pp、H-Rep−O-Rep +0.398 pp。
+  best epoch（LEVIR/SYSU）：CG 34/6；E-Rep 33/6；H-Plain 33/6；
+  H-Rep 33/5；O-Rep 31/6。
+- **全量 val 误差分解（`diagnose_midtar.py --batches 0`，H-Rep 相对 CG）**：
+  - LEVIR（val 1024 图）：FP→TN 46,669、TN→FP 54,949（净 FP +8,280，增多）；
+    FN→TP 47,192、TP→FN 35,251（净 FN −11,941，减少）。分桶净修正
+    （FP 减少为正 / FN 减少为正）：no_change FP +1,374；boundary_inner FN
+    +13,115；boundary_outer FP −14,217；interior FN −1,174；small FN +21。
+  - SYSU（val 4000 图）：FP→TN 3,410,537、TN→FP 2,649,340（净 FP −761,197，
+    减少）；FN→TP 2,718,028、TP→FN 3,120,268（净 FN +402,240，增多）。
+    分桶：background FP +761,197；boundary_outer FP +131,580；
+    boundary_inner FN −137,026；interior FN −265,214；small FN −14,240。
+  - 即 H-Rep 相对 CG 在 LEVIR 主要换回边界内侧漏检、代价是外边界误检增加；
+    在 SYSU 主要压低背景/外边界误检、代价是内部与小目标漏检增加。两库的
+    误差桶变化方向相反，**不是一致的目标误差桶改善**。
+- **判断（保留边界）**：H-Rep 是 5 臂中唯一两库相对 CG 均为正、且两库均优于
+  H-Plain 与 H-O-Rep 的臂；`rep` 相对 `plain` 在 H 族两库均正，E 族不稳
+  （SYSU 明显退化）。这支持「完整结构 + 平行移动」的单种子信号，但增益幅度
+  （0.10–0.13 pp）与此前观察到的种子波动同量级，且 D0 仍未过、目标错误桶未
+  一致改善，故**不能给出 v8 稳定优于 CG 的结论**，也不应直接进入 P2。下一步
+  建议先做种子 2334 同口径确认（5 臂 × 2 库，约 2.5–3 小时，GPU1 两槽）；
+  若两种子 SYSU 的三个配对差均正且 LEVIR ≥ −0.3 pp，再补全 P1 六臂并评估 P2。
