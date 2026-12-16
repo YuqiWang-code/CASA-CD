@@ -10,7 +10,7 @@
    `mid_scale`；`train_CASA` 新增 `--mid-scale-file` 与协议 `rep_h_v8_midtar_v1`，
    记录 `mid_arm/mid_layer/mid_scale`，把 `tar.stage2.pt.*` 放入无衰减组；新增
    `tools/calibrate_midtar.py`、`tools/diagnose_midtar.py`、`tests/test_midpoint_tar.py`。
-2. **本地仿真 S1–S5 全部通过**：S1 121 项、S2 26 项、S3 325 行、S4 附录 A 复现 54 行、
+2. **本地仿真 S1–S5 全部通过**：S1 121 项、S2 26 项、S3 325 行、S4 附录 A 复现 67 行、
    S5 附录 B 复现 16 行；代码测试 15 项（全仓 118 项）通过。**所有数值与方案 §6.3/附录 A/B
    自报的读数逐项一致**（见 §3）。
 3. **数学性质成立**：中点/半差是精确分解（交换对称、零差 $D=0$、可重建）；邻域运输
@@ -57,7 +57,7 @@
   的合成式）、朴素公式（逐项）、$q$ 泰勒式（$q<10^{-4}$ 时 $4q-\tfrac43q^2+\tfrac{32}{45}q^3$）、
   范数下限 $1\text{e-}3$、$\rho\in\{0,0.5,1\}$、$\lambda\in\{0.05,\ldots,8\}$、
   折叠（理想 plain + $k^\star$）与权重误差；记录合法性、重建误差、非有限值。
-- **S4 附录 A 复现（54 行）**：三族（e/via_o/h）init=0、swap=0、同图 $D=0$、FP32 折叠、
+- **S4 附录 A 复现（67 行）**：三族（e/via_o/h）init=0、swap=0、同图 $D=0$、FP32 折叠、
   参数量、梯度范数、FP64 核折叠；整网 `cg→mid` 替换（256² 与 128²）logit/prob/翻转/
   交换差；负对照（via_o、E、缩放、仅门控、去空间核）与 manifold 模式。
 - **S5 附录 B 复现（16 行）**：4096 邻域、$\rho\in\{0,0.8\}$、$\lambda\in\{0.25,0.5,1,2\}$、
