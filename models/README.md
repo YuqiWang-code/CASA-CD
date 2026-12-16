@@ -4,8 +4,6 @@
 
 **本树对应 CASA-MinorGoal / Run7 的口径**（协议 `casa_minor_run7_manifold_pooling_v1`）：TAR 用 `--tar-variant cg` 的门控融合，检索用 `--module manifold`，原型池化轴为 `--prototype-pooling {euclidean,lorentz}`。更早的 `spp` / `difference`（Run1–Run3）、H/E 几何对照（CASA-Pyramid Run12–Run16）与 `qkv` 遗留臂都还在这棵树里、可复现。Run8 的尺寸无损分解（CD²-TAR）、Run9 的换骨干、Run10 的双曲层次原型**已从本树移除**，只在 `docs/`、`train_scripts/` 与 git 历史里留档。
 
-> **TAR 回退（2026-12-09）**：CASA-TAR-Ablation / Run2 把 TAR 重建为严格对称门控（`SymCGStage`，提交 `034c985`），预注册对照 0/2 通过，判定 fail。据此本树 TAR 已回退到 Run1 的 `ChangeGateTARStage`；Run2 的代码、协议与结论保留在 `train_scripts/CASA-TAR-Ablation/Run2/`、`docs/temporary/CASA-TAR-Ablation_Run2/` 与 git 历史里。
-
 ## 组件与开关
 
 ### TAR：时相融合与通道投影（`model/str_tar.py`）
