@@ -111,7 +111,7 @@ def compare_outputs(reference, candidate, flip_limit):
             flat = flip_mask.reshape(flip_mask.shape[0], -1).any(dim=1)
             samples = [int(i) for i in torch.nonzero(flat, as_tuple=False).reshape(-1).tolist()]
             for sample in samples:
-                per_sample = flip_mask[sample]
+                per_sample = flip_mask[sample, 0]
                 coords = per_sample.nonzero(as_tuple=False)
                 for y, x in coords.tolist():
                     if len(stats["flips"]) >= flip_limit:
@@ -271,10 +271,11 @@ def main():
                 P64, Q64 = P.double(), Q.double()
                 norm = lambda x: x / F.avg_pool2d(  # noqa: E731
                     x.abs(), 7, 1, 3).clamp_min(1e-3)
-                m, _, r, R = fields(norm(P64), norm(Q64), stage.scale.double(),
+                scale64 = stage.scale.detach().cpu().double()
+                m, _, r, R = fields(norm(P64), norm(Q64), scale64,
                                     stage.family)
                 z = list(increments(m, r, R, stage.family))
-                pt64 = copy.deepcopy(stage.pt).double().eval()
+                pt64 = copy.deepcopy(stage.pt).cpu().double().eval()
                 folded64 = copy.deepcopy(pt64).switch_to_deploy()
                 err = float((pt64(z) - folded64(z)).abs().max())
             fp64 = dict(samples=int(P.shape[0]), family=stage.family,
