@@ -1,3 +1,9 @@
+## 2026-12-17 00:45 · RepH v9 曲率可学三分支探索性仿真完成并更新设计文档（未动 Code，未用服务器）
+
+- 用户要求重设计 v9（三分支各自表达不同范畴、真正使用双曲/流形特性与学习曲率、可学习且能提升、可检验曲率作用等）。在 `models_RepH/Simulation/CurvedRepV9/` 新建仿真：`hyperbolic.py`（lift 含逐组可学 `scales`、midpoint_half、feature_change、transport_feature、boosted_spatial、holonomy_terms/action、exp_map、local_norm）、`operators.py`（`CurvedTriOp` T/S/H 与 `folded_weights`、`OldV9Op`、`EuclideanOp`）、`decision.py`（`HypPlaneHead`/`HypProtoHead`）、`tasks.py`（合成几何任务 T/S/H/Hcomm/J/J2/Jorth）、`bench.py`、`suite_runner.py`、`analyze_results.py`、`make_figures.py`、`verify_rep.py`、`verify_fold.py`；共 8 个 sweep（350 runs 结果 JSON，另 24 runs 历史 tune 已删）与图 4 张。
+- 结果：最终推荐 `full_cyclic_uniform + HypPlaneHead`（主套件 J/J2 AUC .9737/.9518；final 组合 .9809/.9575），首备选 HypProto；旧 v9 折叠式 .8208/.7911（learn .8930/.8619），euc .9196/.9018；异质曲率 learn .9671/.9523 vs fixed .9285/.9168 vs oracle .9709/.9501；roles 中 T/S/H 各自任务最好；commutator H 弱（.5389/.6937）；attention uniform 优于 hyp/euc；验证 holo action FP32 3.58e-7、cyclic product FP32 5.96e-7/FP64 1.33e-15、fold final_uniform FP32 2.38e-7、梯度全非零（97+ 项检查失败 0）。
+- 文档：覆盖更新 `models_RepH/docs/temporary/RepH/RepH_v9_双曲闭路平行移动与结构重参数化.md`（§0 结论、§2 几何、§3 T/S/H、§4 流形头、§5 仿真全表、§6 推荐架构、§7 Code 接入清单/风险：仿真中折叠仅合并通道线性混合，非线性几何特征仍需计算，不声称零开销卷积折叠；未验证真实检测收益）；更新 `models_RepH/README.md` v9 条目；仿真 README 已写。未改 `models_RepH/Code/`、`train_scripts/`、服务器或训练任务。
+
 ## 2026-12-16 20:10 · RepH v8 P1S 缩小探索完成（种子 2333，5 臂 × 2 库，GPU1）
 
 - 提交前的冻结 runtime：`runtime/v8-midtar-7f9c626956c8`（提交 `904b917`，100 文件，清单 sha `284dae56…`），仅用 GPU1 两槽；`pipeline.py --stage P1S` 17:22 → 20:00 完成 10/10、0 失败。产物在 `Run8/outputs/P1S/` 与 `Run8/checkpoints/P1S/`，汇总 `Run8/outputs/P1S/p1s_summary.csv`（本地 `outputs/CASA-RepH/Run8/analysis/p1s/`）。

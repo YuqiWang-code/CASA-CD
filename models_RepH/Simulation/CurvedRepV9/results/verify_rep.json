@@ -1,0 +1,43 @@
+{
+ "holo_action_vs_matrix_fp32": 3.5762786865234375e-07,
+ "holo_cyclic_vs_matrix_fp32": 5.960464477539062e-07,
+ "holo_cyclic_vs_matrix_fp64": 1.3322676295501878e-15,
+ "exp_map_point_error_vs_xb": 5.245208740234375e-06,
+ "exp_map_hyperboloid_norm_error": 3.814697265625e-06,
+ "exp_map_log_roundtrip": 2.682209014892578e-06,
+ "fold_cyclic_diff": 2.384185791015625e-07,
+ "fold_cyclic_param_sum": 96,
+ "train_param_sum": 96,
+ "fold_both_diff": 2.980232238769531e-07,
+ "fold_both_param_sum": 128,
+ "grad_norm": {
+  "W_T": 147.11390686035156,
+  "W_S": 54.68976593017578,
+  "W_H": 56.76765441894531,
+  "log_s": 53.117549896240234
+ },
+ "branch_additivity_diff": 0.0,
+ "hyp_proto_logit_shape": [
+  2,
+  36
+ ],
+ "hyp_proto_grads": {
+  "p": 0.019175708293914795,
+  "raw_w": 0.004944458603858948,
+  "log_s": 0.0022873959969729185
+ },
+ "hyp_plane_logit_shape": [
+  2,
+  36
+ ],
+ "hyp_plane_grads": {
+  "w": 0.001979287015274167,
+  "raw_scale": 0.0006444918690249324,
+  "log_s": 0.0009382530115544796
+ },
+ "euc_head_shape": [
+  2,
+  6,
+  6
+ ]
+}
