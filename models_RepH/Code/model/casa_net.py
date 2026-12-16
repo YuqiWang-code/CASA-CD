@@ -110,21 +110,26 @@ class CASANet(nn.Module):
                 self.mcs = MultiScaleMCS(mcs_arm, scales=mcs_scales)
         else:
             self.mcs = None
+        from model.layers.midpoint_tar import MID_VARIANTS as MID_TAR_VARIANTS
+        if tar_variant in MID_TAR_VARIANTS:
+            # Validate before the reph branch: a hyper-TAR arm must not bypass
+            # the midpoint TAR's exclusivity contract (reph_arm must be legacy).
+            if mid_scale is None:
+                raise ValueError("midpoint TAR variants require mid_scale "
+                                 "(train-only calibration)")
+            if (reph_arm != "legacy" or la_arm != "none" or strain_arm != "none"
+                    or cth_arm != "none" or mcs_arm != "none"):
+                raise ValueError("midpoint TAR variants require --reph-arm legacy and "
+                                 "--la-arm/--strain-arm/--cth-arm/--mcs-arm none")
+            if decoder_variant != "reparam" or reparam_mode != "reparam":
+                raise ValueError("midpoint TAR variants require reparam on the "
+                                 "decoder and the local blocks")
         if self.reph:
             self.tar = MultiScaleHyperTAR(
                 (24, 32, 96, 320), dim=64, groups=8,
                 family=self.reph["family"], kind=self.reph["kind"],
                 rms=self.reph["rms"], dc=self.reph["dc"])
         else:
-            from model.layers.midpoint_tar import MID_VARIANTS as MID_TAR_VARIANTS
-            if tar_variant in MID_TAR_VARIANTS:
-                if mid_scale is None:
-                    raise ValueError("midpoint TAR variants require mid_scale "
-                                     "(train-only calibration)")
-                if (reph_arm != "legacy" or la_arm != "none" or strain_arm != "none"
-                        or cth_arm != "none" or mcs_arm != "none"):
-                    raise ValueError("midpoint TAR variants require --reph-arm legacy and "
-                                     "--la-arm/--strain-arm/--cth-arm/--mcs-arm none")
             self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
                                  variant=tar_variant,

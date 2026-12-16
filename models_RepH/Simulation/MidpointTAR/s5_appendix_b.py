@@ -2,9 +2,18 @@
 
 Reproduces the script of the v8 design doc (lines 650-693) and writes one row
 per (dtype, rho, lambda) with the printed quantities.
+
+Failure rules:
+  * all values must be finite;
+  * numerical identities (fold_energy_err, ortho_residual <p_mid, x> == 0,
+    norm_err energy(x) == energy(r) under transport) must hold within
+    FP64 <= 1e-12 / FP32 <= 2e-5;
+  * h_vs_ho_pct and h_vs_e_pct are observations of how large other transport
+    choices are, not pass/fail targets.
 """
 import argparse
 import csv
+import math
 import sys
 from pathlib import Path
 
@@ -45,6 +54,7 @@ def run(dtype, rho, rows):
 
     delta = f[:, :, 1] - f[:, :, 0]
     e = pool(delta / (4 + delta.square().sum(-1, True)).sqrt(), w).square().sum(-1, True)
+    tol = 1e-12 if dtype == t.float64 else 2e-5
     for s in [.25, .5, 1., 2.]:
         z = s * f
         a, b = t.cat(((1 + z.square().sum(-1, True)).sqrt(), z), -1).unbind(2)
@@ -59,13 +69,24 @@ def run(dtype, rho, rows):
         u = energy(pool(x, k + .2 * h - .1 * d))
         via = energy(pool(pt(o, p, pt(m, o, r)), w))
         rel = lambda val: float((u - val).norm() / u.norm() * 100)  # noqa: E731
-        rows.append(dict(
-            dtype=str(dtype).replace("torch.", ""), rho=rho, lam=s,
-            h_vs_ho_pct=rel(via), h_vs_e_pct=rel(e),
+        values = dict(
+            h_vs_ho_pct=rel(via),
+            h_vs_e_pct=rel(e),
             fold_energy_err=float((u - y).abs().max()),
             ortho_residual=float(j(p, x).abs().max()),
             norm_err=float((energy(x) - energy(r)).abs().max()),
-        ))
+        )
+        row = dict(dtype=str(dtype).replace("torch.", ""), rho=rho, lam=s)
+        for name, value in values.items():
+            finite = math.isfinite(value)
+            if name in ("h_vs_ho_pct", "h_vs_e_pct"):
+                passed, tp = bool(finite), ""
+            else:
+                passed, tp = bool(finite and value <= tol), tol
+            row[name] = value
+            row[f"{name}_tol"] = tp
+            row[f"{name}_pass"] = passed
+        rows.append(row)
 
 
 def main():
@@ -78,11 +99,23 @@ def main():
         for rho in [0., .8]:
             run(dtype, rho, rows)
     args.out.mkdir(parents=True, exist_ok=True)
+    fieldnames = ["dtype", "rho", "lam", "h_vs_ho_pct", "h_vs_e_pct",
+                  "fold_energy_err", "ortho_residual", "norm_err"]
+    for name in ("fold_energy_err", "ortho_residual", "norm_err"):
+        fieldnames += [f"{name}_tol", f"{name}_pass"]
+    for name in ("h_vs_ho_pct", "h_vs_e_pct"):
+        fieldnames += [f"{name}_tol", f"{name}_pass"]
     with open(args.out / "S5_appendix_b.csv", "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(fh, fieldnames=fieldnames)
         w.writeheader()
         w.writerows(rows)
-    print(f"S5 rows={len(rows)}")
+    failures = []
+    for r in rows:
+        for name in ("h_vs_ho_pct", "h_vs_e_pct", "fold_energy_err",
+                     "ortho_residual", "norm_err"):
+            if not r[f"{name}_pass"]:
+                failures.append((r["dtype"], r["rho"], r["lam"], name, r[name]))
+    print(f"S5 rows={len(rows)} failures={len(failures)}")
     for r in rows:
         print(r)
     for dt in ("float64", "float32"):
@@ -90,6 +123,10 @@ def main():
         print(dt, "max fold", max(r["fold_energy_err"] for r in sub),
               "max ortho", max(r["ortho_residual"] for r in sub),
               "max norm", max(r["norm_err"] for r in sub))
+    for f in failures[:20]:
+        print("  FAIL", f)
+    if failures:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

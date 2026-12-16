@@ -2,8 +2,12 @@
 
 All checks in fp64:
   1. v6-style shared Lorentz isometry generator A (A^T J + J A = 0):
-     d/deps <(I+eps A)X_A,(I+eps A)X_B>|_0 = 0 (first order invisible),
-     second order != 0; symmetric (non-isometry) shared generator visible.
+     d/deps <(I+eps A)X_A,(I+eps A)X_B>|_0 = 0 (first order invisible);
+     the exact group action exp(eps A) preserves the inner product to all
+     orders (checked explicitly with torch.matrix_exp), while the single-step
+     truncation I+eps A is NOT an isometry and has a nonzero second-order
+     term (reported separately, never attributed to exp(eps A));
+     symmetric (non-isometry) shared generator visible.
   2. v7 metric W=I+S: symmetric perturbation visible (dq = 2 v^T sym(dS) v),
      antisymmetric perturbation invisible.
   3. v8 tangent field: all 13 kernel parameters (k_0..7, eta_0..3, alpha)
@@ -83,22 +87,47 @@ def main():
             rows_add(rows, "shared_generator", "symmetric_antisym_residual_nonzero", res, 0.0,
                      res > 1e-3)
 
-        def inner(e):
+        def inner_lin(e):
             M = torch.eye(9, dtype=torch.float64) + e * A
             return pair_lor(torch.einsum("ij,ngjhw->ngihw", M, XA),
                             torch.einsum("ij,ngjhw->ngihw", M, XB))
 
-        d0 = inner(torch.tensor(0.0, dtype=torch.float64))
-        der = (inner(torch.tensor(eps, dtype=torch.float64)) -
-               inner(torch.tensor(-eps, dtype=torch.float64))) / (2 * eps)
+        def inner_exp(e):
+            M = torch.matrix_exp(e * A)
+            return pair_lor(torch.einsum("ij,ngjhw->ngihw", M, XA),
+                            torch.einsum("ij,ngjhw->ngihw", M, XB))
+
+        d0 = pair_lor(XA, XB)
+        der = (inner_lin(torch.tensor(eps, dtype=torch.float64)) -
+               inner_lin(torch.tensor(-eps, dtype=torch.float64))) / (2 * eps)
         mag = float(der.abs().max())
         if kind == "symmetric":
             rows_add(rows, "shared_generator", "symmetric_first_order_visible", mag, 1e-6, mag > 1e-4)
+            chg = float((inner_exp(torch.tensor(0.1, dtype=torch.float64)) - d0).abs().max())
+            rows_add(rows, "shared_generator", "symmetric_exp_distance_visible", chg, 1e-4,
+                     chg > 1e-4)
         else:
             rows_add(rows, "shared_generator", f"{kind}_first_order_invisible", mag, 1e-9, mag < 1e-9)
-            second = float(((inner(torch.tensor(0.1, dtype=torch.float64)) - d0) / 0.01).abs().max())
-            rows_add(rows, "shared_generator", f"{kind}_second_order_nonzero", second, 0.0,
+            # The nonzero second-order value belongs to the linear truncation
+            # I + eps A; it is a truncation error, not an effect of the exact
+            # Lorentz action exp(eps A).
+            second = float(((inner_lin(torch.tensor(0.1, dtype=torch.float64)) - d0) / 0.01).abs().max())
+            rows_add(rows, "shared_generator", f"{kind}_truncation_second_order_nonzero", second, 0.0,
                      second > 1e-3)
+            # Exact exp(eps A): all orders preserve the inner product.
+            for e_val in (0.1, 0.5, 1.0):
+                e_t = torch.tensor(e_val, dtype=torch.float64)
+                chg = float((inner_exp(e_t) - d0).abs().max())
+                rows_add(rows, "shared_generator", f"{kind}_exp_isometry_eps{e_val}", chg, 1e-12,
+                         chg < 1e-12)
+            e01 = torch.tensor(0.1, dtype=torch.float64)
+            second_exp = float(((inner_exp(e01) - d0) / 0.01).abs().max())
+            rows_add(rows, "shared_generator", f"{kind}_exp_second_order_invisible", second_exp, 1e-9,
+                     second_exp < 1e-9)
+            Me = torch.matrix_exp(1.0 * A)
+            group_res = float((Me.T @ J @ Me - J).abs().max())
+            rows_add(rows, "shared_generator", f"{kind}_exp_group_residual", group_res, 1e-12,
+                     group_res < 1e-12)
 
     # 2. v7 metric W = I + S
     g = torch.Generator().manual_seed(3)
