@@ -1,17 +1,21 @@
-# RepH v7 MCS-Rep 研究结论（2026-12-14）
+# RepH v7 MCS-Rep 研究结论（2026-12-14 / P2 更新 2026-12-16）
 
 方案：`docs/temporary/RepH/RepH_v7_MCS-Rep_双曲中点形变结构重参数化_完整研究与执行方案.md`。
-本轮完成：MCS 新算子实现（`models_RepH/Code/`）、数学/梯度/部署/成本自检 M1–M6、服务器 Run7 的 S0 快速检查与 P1 全部 18 个 8K 任务（`--val-only --selection-split val`，无 test）。
-未做：P2 40K×3 seeds、D7 深度诊断、I1 变体、test 锁定评价；未改动主模型与既有主线。
+本轮完成：MCS 新算子实现（`models_RepH/Code/`）、数学/梯度/部署/成本自检 M1–M6、服务器 Run7 的 S0 快速检查、P1 全部 18 个 8K 任务与 P2 全部 24 个 40K×3 seeds 确认任务（两者均 `--val-only --selection-split val`，无 test）。
+未做：D7 深度诊断、I1 变体、test 锁定评价；未改动主模型与既有主线。
 
 ## 0. 结论速览
 
 - **MCS 实现通过全部数值与工程门**：M1–M6 共 170 项断言 + M5 129 行稳定性扫描全部通过（M1 几何恒等/合法性/重建/交换最差 3.6e-12；M2 解析导数 1.8e-10、反对称扰动一阶零；M3 中点闭式 vs 独立参考 6.1e-12，而 naive 相对误差中位数 3.16；M4 部署折叠 66 项 0 失败、资产 1026/2050/2050；M5 129 行无 NaN/Inf、FP32 折叠 2.5e-7、Taylor 2.8e-14；M6 整网集成 60 项：零头等价、梯度通路、部署折叠 0 翻转）；`tests/test_mcs.py` 8 项通过；18/18 P1 任务部署最大概率差 ≤3.2e-6、二值翻转 0。
 - **P1 结果（8K，seed 2333，val-only）**：LEVIR 上 9 臂相对 CTRL 全部在 +0.06…+0.22 pp（噪声内）；SYSU 上可学习度量臂一致为正：MCS E-plain **+0.89 pp**、MCS H-plain **+0.86 pp**、MCS E-rep +0.82 pp、CTH-v6 H-plain +0.80 pp；MCS E/H-fixed ≈0（−0.00/+0.02 pp）。
 - **机制归因**：SYSU 增益来自**可学习的相对位移度量 W**（plain−fixed = +0.89 pp，576 个几何参数），不是双曲几何 H（H−E = −0.04 pp，两库同向为负）、不是低秩重参数化（rep−plain = −0.07 pp，H-rep 更差 −0.44 pp）、也不是 evidence 头本身（fixed≈0）。
-- **预设门判定**：`H > E ≥ +0.3 pp（至少一库）` 不通过；`Rep > Plain ≥ +0.3 pp` 不通过；`整体 vs CTRL` 仅在 SYSU 一库达到 +0.89 pp（单种子 8K），LEVIR +0.17 pp → 记为**待确认的正面信号**，不是稳定结论，不进入正式 test。
+- **预设门判定**：`H > E ≥ +0.3 pp（至少一库）` 不通过；`Rep > Plain ≥ +0.3 pp` 不通过；`整体 vs CTRL` 仅在 SYSU 一库达到 +0.89 pp（单种子 8K），LEVIR +0.17 pp → 记为**待确认的正面信号**，不是稳定结论，不进入正式 test（P2 确认未复现，见下）。
 - **效率对照**：MCS plain 部署仅 576 个几何参数（vs CTH-v6 1728 几何+空间，其 E-plain 在 SYSU 只 +0.45 pp），且折叠为单矩阵 `W^T J W` 无运行时 AD 分支；MAC 0.92M vs CTH 2.54M（按方案 §8 预算口径，含 evidence 头）。
-- **建议**：若要做 P2，最小化只保留 **MCS-E-plain（+CTRL，可选 MCS-H-plain 与 CTH-v6-H-plain 旧正向对照）**，优先 SYSU、40K×3 seeds 从头训练；不把 H 或 rep 作为主推候选。MCS 的新算子本身可留作后续「可学习度量形变」的干净底座。
+- **P2 确认（40K×3 seeds，val-only，24/24 完成，2026-12-16 06:58）**：
+  - SYSU val F1 均值±std：CTRL 0.80881±0.00145；MCS-E-plain 0.81029±0.00286（Δ +0.15±0.42 pp）；MCS-H-plain 0.81064±0.00237（Δ +0.18±0.38 pp）；CTH-v6-H-plain 0.81000±0.00336（Δ +0.12±0.21 pp）。
+  - LEVIR val F1 均值±std：CTRL 0.91495±0.00008；MCS-E-plain 0.91456±0.00042（Δ −0.04±0.04 pp）；MCS-H-plain 0.91497±0.00029（Δ +0.00±0.02 pp）；CTH-v6-H-plain 0.91483±0.00049（Δ −0.01±0.05 pp）。
+  - → P1 的 SYSU +0.89/+0.86/+0.80 pp **未复现**（3 种子均值仅 +0.12…+0.18 pp，种子间 std 0.21–0.42 pp，与臂间差同量级）；LEVIR 全部在 ±0.05 pp 内。**P2 确认门（SYSU ≥+0.5 pp 且 LEVIR ≥−0.3 pp）不通过 → NO-GO**：不进 test / 部署替代实验；MCS 仅作为「可学习度量形变」的轻量实现留档（576 几何参数、单核折叠、部署概率差 ≤3.2e-6、二值翻转 0）。
+- **建议**：P2 已执行并确认 NO-GO；不再为 MCS/CTH 开新训练，MCS 算子本身可留作后续「可学习度量形变」研究的干净底座。
 
 ## 1. 研究问题与设计回顾
 
@@ -97,24 +101,38 @@ SYSU 的 Recall/Precision 变化（CTRL 79.10/82.32 → MCS E-plain 79.92/83.28�
    - CTH-v6 H-plain 的 +0.80 pp 在同轮复现，但 CTH-v6 E-plain 仅 +0.45 pp，而 MCS E-plain 用 576 几何参数达到 +0.89 pp ⇒ CTH 的 51 组、三支与空间核不是该增益的必要因素；「E/H 之间的差」在 CTH 里偏大（+0.35 pp）而 MCS 里为 ~0，提示旧 CTH 的 H 增益更可能来自其 H 分支特有的读出/数值尺度，而不是双曲性本身。
    - 因此，如果保留「可学习度量形变」作为研究方向，干净底座是 **MCS-E-plain**；双曲（H）与重参数化（rep）在当前证据下都不贡献。
 
-## 5. 建议的下一步（P2 已按最小化矩阵启动）
+## 5. P2 确认结果与最终判定
 
-- **P2 最小化**：SYSU 优先，`CTRL`、`MCS-E-plain`、`MCS-H-plain`、`CTH-v6-H-plain`（旧正向对照）各 3 seeds × 40K 从头训练（12 任务，2 GPU 约 2–3 天量级）；如要 E/H 归因更稳，可加 `CTH-v6-E-plain` 3 seeds（+6 任务）。rep 两臂不进 P2。
-- **P2 启动记录（2026-12-15 11:05，按用户指令仅用 GPU 1、SLOTS=1）**：`jobs_P2.json` 共 24 任务 = SYSU 4 臂 × seeds {2333,2334,2335}（先跑）+ LEVIR 同一 4 臂 × 3 seeds；40K 步从 ImageNet 预训练权重起（不接 8K）、`--val-only --selection-split val`、seed 2333 与前轮同值。流水线 `STAGE=P2 GPU=1 SLOTS=3 pipeline.py`（12:05 起 3 任务并行，共约 27 GB 显存；pipeline 支持按 active pid 接管已运行任务），状态 `pipeline_P2_status.json`，完成标记 `P2_DONE`；结果 `outputs/P2/<ds>/<arm>/seed<s>/steps40000/attempt01/val_probe_result.json`，汇总脚本 `collect_p2.py` / 作图 `plot_p2.py`（`results/p2_summary.csv`、`results/p2_means.csv`）。按单卡顺序估计：SYSU 每任务约 1.3 h（107 epochs × ~43 s），LEVIR 每任务约 0.5 h，总计约 21–22 h。
-- 若 SYSU 40K×3 仍保持 ≥+0.5 pp 且 LEVIR 不退（≥−0.3 pp），再进入 §14 的锁定 test 与部署替代实验；否则按 NO-GO 归档，只保留 MCS 作为简洁的可学习度量模块备选。
-- 可选 D7 诊断（未做）：在现有 18 个 checkpoint 上输出分桶/证据消融/梯度/谱（需 GPU，约 30–60 min），用于解释 SYSU 增益的来源（小目标/弱变化/精确率-召回率的哪一侧），但不改变本轮判定。
+- **P2 执行记录（2026-12-15 11:05 启动，按用户指令仅用 GPU 1；12:05 起 `SLOTS=3` 并行，共约 27 GB 显存）**：`jobs_P2.json` 24 任务 = SYSU 4 臂（`CTRL`、`MCS-E-plain`、`MCS-H-plain`、`CTH-v6-H-plain`）× seeds {2333,2334,2335}（先跑）+ LEVIR 同一 4 臂 × 3 seeds；40K 步从 ImageNet 预训练权重起（不接 8K）、`--val-only --selection-split val`、seed 2333 与前轮同值。状态 `pipeline_P2_status.json`（completed，24/24，0 失败），`P2_DONE` 写入 2026-12-16 06:58（历时 19 h 53 min）。生成了 `results/p2_summary.csv`（24 行）与 `results/p2_means.csv`（8 行）。
+
+| 数据集 | 臂 | F1 mean ± std (3 seeds) | Δ vs CTRL (pp) | per-seed F1 | recall | precision |
+|---|---|---|---|---|---|---|
+| SYSU | CTRL | 0.80881 ± 0.00145 | — | 0.8072 / 0.8091 / 0.8101 | 0.7821 | 0.8377 |
+| SYSU | MCS-E-plain | 0.81029 ± 0.00286 | +0.15 ± 0.42 | 0.8136 / 0.8085 / 0.8088 | 0.7959 | 0.8255 |
+| SYSU | MCS-H-plain | 0.81064 ± 0.00237 | +0.18 ± 0.38 | 0.8134 / 0.8093 / 0.8092 | 0.7853 | 0.8387 |
+| SYSU | CTH-v6-H-plain | 0.81000 ± 0.00336 | +0.12 ± 0.21 | 0.8071 / 0.8092 / 0.8137 | 0.7908 | 0.8304 |
+| LEVIR | CTRL | 0.91495 ± 0.00008 | — | 0.9150 / 0.9149 / 0.9149 | 0.9087 | 0.9213 |
+| LEVIR | MCS-E-plain | 0.91456 ± 0.00042 | −0.04 ± 0.04 | 0.9146 / 0.9141 / 0.9150 | 0.9119 | 0.9172 |
+| LEVIR | MCS-H-plain | 0.91497 ± 0.00029 | +0.00 ± 0.02 | 0.9152 / 0.9147 / 0.9150 | 0.9104 | 0.9196 |
+| LEVIR | CTH-v6-H-plain | 0.91483 ± 0.00049 | −0.01 ± 0.05 | 0.9151 / 0.9143 / 0.9151 | 0.9127 | 0.9170 |
+
+- **解释**：P1 的单种子 8K SYSU 正向（+0.89/+0.86/+0.80 pp）在 40K×3 seeds 下回归到 +0.12…+0.18 pp，远低于 +0.5 pp 确认门；种子间 std（0.21–0.42 pp）与臂间差同量级 → 该正向是种子×预算噪声，不是稳定增益。LEVIR 四臂全在 ±0.05 pp 内（CTRL std 8e-5）。
+- **工程一致性**：24/24 部署 max|Δp| ≤ 3.2e-6、logit ≤ 1.9e-5、二值翻转 0；best_epoch 范围 2–178（val 选模，存在选择偏差）。
+- **最终判定**：P2 确认门（SYSU ≥ +0.5 pp 且 LEVIR ≥ −0.3 pp）**不通过 → NO-GO**，按方案 §14 归档：不进入 test，不开展部署替代；CTH-v6 / MCS 不再进入新训练。MCS 新算子与 M1–M6 自检/脚本可作为后续「可学习度量形变」研究的干净底座保留。
+- 可选 D7 诊断（未做）：在 42 个 checkpoint 上输出分桶/证据消融/梯度/谱，用于解释噪声来源，但不改变本轮判定。
 
 ## 6. 产物与复现
 
 - 本地仿真：`models_RepH/Simulation/MCS_Rep/`（`m1_geometry.py` … `m6_realbatch.py`、`run_all.py`、`results/`、`figures/`）。
-- 训练/汇总/作图：`train_scripts/CASA-RepH/Run7_MCSRep/`（`pipeline.py`、`run_one.sh`、`jobs_P1.json`、`collect_p1.py`、`plot_p1.py`、`make_table.py`）。
+- 训练/汇总/作图：`train_scripts/CASA-RepH/Run7_MCSRep/`（`pipeline.py`、`run_one.sh`、`jobs_P1.json`、`collect_p1.py`、`plot_p1.py`、`make_table.py`；P2：`jobs_P2.json`、`collect_p2.py`、`plot_p2.py`，`STAGE` 环境变量切换 P1/P2）。
 - 代码：`models_RepH/Code/model/layers/mcs_geometry.py`、`mcs_rep.py`、`model/casa_net.py`、`models_RepH/Code/train_CASA.py`、`tools/calibrate_mcs.py`、`tools/diagnose_cth_v7.py`、`tools/profile_mcs.py`、`tests/test_mcs.py`。
-- 服务器：`/home/yqwang/outputs/CASA-CD/CASA-RepH/Run7/`（18 个 P1 任务、`results/p1_summary.csv`、`logs/pipeline.log`）；汇总副本在本目录 `results/P1_cloud/p1_summary.csv`。
-- 图表：`Simulation/MCS_Rep/figures/p1_val_f1.png`、`p1_deploy.png`（由 `plot_p1.py` 生成）。
+- 服务器：`/home/yqwang/outputs/CASA-CD/CASA-RepH/Run7/`（18 个 P1 任务 + 24 个 P2 任务、`results/p1_summary.csv`、`results/p2_summary.csv`、`results/p2_means.csv`、`logs/pipeline_P2.log`）；汇总副本在 `Simulation/MCS_Rep/results/P1_cloud/p1_summary.csv` 与 `results/P2_cloud/p2_{summary,means}.csv`。
+- 图表：`Simulation/MCS_Rep/figures/p1_val_f1.png`、`p1_deploy.png`（`plot_p1.py`）、`p2_val_f1.png`（`plot_p2.py`，3 种子均值±std + 逐种子散点）。
 
 ## 7. 局限与说明
 
 - P1 是 8K 步、单 seed、val-only；没有 test 结果，不能称正式精度或稳定提升；`best_epoch` 在 val 上选，存在选择偏差。
 - Manifest 的 `protocol` 字段沿用 `rep_h_v6_cth_v1` 常量（代码里统一 proto 常量未改），本轮臂由 `mcs_arm/cth_arm` 字段区分；实际配置以各任务 `run_manifest.json` 的 `mcs_arm/mcs_assets/mcs_scales/cth_arm` 为准。
-- 未做 D7（分桶/消融）；P2 已在 2026-12-15 启动（结果待补）；未测部署延迟（仅按方案 §8 的静态 MAC 口径）；未运行 I1 变体。
+- 未做 D7（分桶/消融）；P2 已完成（2026-12-16 06:58，24/24，val-only）；未测部署延迟（仅按方案 §8 的静态 MAC 口径）；未运行 I1 变体。
+- P2 与 P1 均为 val 口径（`--val-only`，无 test loader），所有数字只代表 val 选模；不称正式精度。
 - 本结论只对应 `models_RepH/Code` 的 v7 实现与 Run7 服务器结果；不涉及主模型/主线的任何改动。
