@@ -164,8 +164,9 @@ def validate_jobs(jobs, stage):
     duplicates = sorted({key for key in keys if keys.count(key) > 1})
     if duplicates:
         errors.append(f"duplicate jobs: {duplicates}")
+    arms = spec.get("arms", C.ARMS)
     expected = {f"{ds}|{arm}|s{seed}|{spec['steps']}"
-                for ds in C.DATASETS for arm in C.ARMS for seed in spec["seeds"]}
+                for ds in C.DATASETS for arm in arms for seed in spec["seeds"]}
     actual = set(keys)
     missing = sorted(expected - actual)
     extra = sorted(actual - expected)

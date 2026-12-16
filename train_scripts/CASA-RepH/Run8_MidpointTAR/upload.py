@@ -140,7 +140,8 @@ def stage_runtime(staging_root):
         "arms": ["cg", "cg_mid_e_plain", "cg_mid_h_plain", "cg_mid_e_rep",
                  "cg_mid_h_rep", "cg_mid_o_rep"],
         "stages": {"P1": {"steps": 8000, "seeds": [2333, 2334], "jobs": 24},
-                   "P2": {"steps": 40000, "seeds": [2333, 2334, 2335], "jobs": 36}},
+                   "P2": {"steps": 40000, "seeds": [2333, 2334, 2335], "jobs": 36},
+                   "P1S": {"steps": 8000, "seeds": [2333], "jobs": 10}},
         "selection_split": "val",
         "test_primary_threshold": 0.5,
         "files": [{

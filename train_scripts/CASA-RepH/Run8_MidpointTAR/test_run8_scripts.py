@@ -130,6 +130,15 @@ class Run8ScriptTests(unittest.TestCase):
         self.assertTrue(P.validate_jobs(broken, "P1"))
         broken = p1 + [dict(p1[0])]
         self.assertTrue(P.validate_jobs(broken, "P1"))
+        p1s = json.loads((HERE / "jobs_P1S.json").read_text())
+        self.assertEqual(len(p1s), 10)
+        self.assertEqual({job["arm"] for job in p1s},
+                         {"cg", "cg_mid_e_rep", "cg_mid_h_plain",
+                          "cg_mid_h_rep", "cg_mid_o_rep"})
+        self.assertEqual({job["seed"] for job in p1s}, {2333})
+        self.assertEqual(P.validate_jobs(p1s, "P1S"), [])
+        self.assertTrue(P.validate_jobs(p1s[:-1], "P1S"))
+        self.assertTrue(P.validate_jobs(p1s + [dict(p1s[0])], "P1S"))
 
     def test_upload_staging_manifest(self):
         runtime_dir, info = self._runtime_copy("upload")

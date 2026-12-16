@@ -21,6 +21,11 @@ DEFAULT_DATA_ROOT = "/share_datasets/CD"
 STAGE_SPECS = {
     "P1": {"steps": 8000, "seeds": (2333, 2334), "count": 24},
     "P2": {"steps": 40000, "seeds": (2333, 2334, 2335), "count": 36},
+    # 缩小规模的 5 臂筛查轮：固定 seed 2333，单库单种子 8K，两库共 10 任务。
+    "P1S": {"steps": 8000, "seeds": (2333,),
+            "arms": ("cg", "cg_mid_e_rep", "cg_mid_h_plain",
+                     "cg_mid_h_rep", "cg_mid_o_rep"),
+            "count": 10},
 }
 SN_SINGS = {
     "cg": "CTRL",
