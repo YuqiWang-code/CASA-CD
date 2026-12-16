@@ -21,7 +21,8 @@ class CASANet(nn.Module):
                  edge_detach="retrieval", aggregate_mode="lorentz",
                  prototype_pooling="euclidean", reparam_mode="reparam", hra_opt=False,
                  reph_arm="legacy", la_arm="none", strain_arm="none",
-                 cth_arm="none", cth_scales=None, mcs_arm="none", mcs_scales=None):
+                 cth_arm="none", cth_scales=None, mcs_arm="none", mcs_scales=None,
+                 mid_scale=None):
         super().__init__()
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
@@ -115,12 +116,21 @@ class CASANet(nn.Module):
                 family=self.reph["family"], kind=self.reph["kind"],
                 rms=self.reph["rms"], dc=self.reph["dc"])
         else:
+            from model.layers.midpoint_tar import MID_VARIANTS as MID_TAR_VARIANTS
+            if tar_variant in MID_TAR_VARIANTS:
+                if mid_scale is None:
+                    raise ValueError("midpoint TAR variants require mid_scale "
+                                     "(train-only calibration)")
+                if (reph_arm != "legacy" or la_arm != "none" or strain_arm != "none"
+                        or cth_arm != "none" or mcs_arm != "none"):
+                    raise ValueError("midpoint TAR variants require --reph-arm legacy and "
+                                     "--la-arm/--strain-arm/--cth-arm/--mcs-arm none")
             self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
                                  variant=tar_variant,
                                  return_difference=module in ("difference", "manifold"),
                                  edge_supervision=edge_supervision and tar_variant in MultiScaleTAR.CHANGE_GATE_VARIANTS,
-                                 reparam_mode=reparam_mode)
+                                 reparam_mode=reparam_mode, mid_scale=mid_scale)
         self.decoder = build_decoder(dim=64, use_aux=True, use_residual=True,
                                      variant=decoder_variant, reparam_mode=reparam_mode)
         self.head = nn.Conv2d(64, 1, 1)

@@ -27,6 +27,7 @@ from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
 PROTOCOL = "rep_h_v6_cth_v1"
+MIDTAR_PROTOCOL = "rep_h_v8_midtar_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -328,6 +329,10 @@ def make_optimizer(model, encoder_lr_mult=1.0, matched_ids=None):
         elif name.startswith("mcs."):
             # MCS geometry (upper/a/alpha) and evidence use weight decay 0
             no_decay.append(parameter)
+        elif name.startswith("tar.stage2.pt."):
+            # RepH v8 midpoint tangent kernels and gains: weight decay 0 for
+            # Plain and Rep arms alike
+            no_decay.append(parameter)
         elif matched_ids is not None and id(parameter) in matched_ids:
             matched.append(parameter)
         else:
@@ -363,10 +368,11 @@ def save_checkpoint(value, path):
     temporary.replace(path)
 
 
-def restore_training_state(checkpoint, model, optimizer, actual_steps, train_batches):
+def restore_training_state(checkpoint, model, optimizer, actual_steps, train_batches,
+                           protocol=PROTOCOL):
     manifest = checkpoint["manifest"]
     epoch, step = checkpoint["epoch"], checkpoint["step"]
-    if (manifest["protocol"] != PROTOCOL or manifest["module"] != model.module or
+    if (manifest["protocol"] != protocol or manifest["module"] != model.module or
             manifest["actual_steps"] != actual_steps or step != epoch * train_batches or
             manifest["encoder_lr_mult"] != optimizer.param_groups[0]["lr_scale"] or
             not 0 <= step <= actual_steps):
@@ -515,6 +521,10 @@ def main():
                              "(additive on TAR levels 2/3; exclusive with other adapters)")
     parser.add_argument("--mcs-scale-file", default="",
                         help="train-only JSON with per-level-group p95 feature norms for MCS")
+    from model.layers.midpoint_tar import MID_VARIANTS as MID_TAR_VARIANTS
+    parser.add_argument("--mid-scale-file", default="",
+                        help="RepH v8: train-only JSON with the midpoint scale lambda "
+                             "(required for the cg_mid_* TAR variants)")
     parser.add_argument("--val-only", action="store_true",
         help="P1/P2 protocol: restrict training to the train list and select on val, "
              "never read the test list")
@@ -583,6 +593,33 @@ def main():
         for key in ("1", "2"):
             if key not in mcs_scales:
                 parser.error(f"--mcs-scale-file lacks level {key}")
+    mid_arm = args.tar_variant in MID_TAR_VARIANTS
+    run_protocol = MIDTAR_PROTOCOL if mid_arm else PROTOCOL
+    mid_scale = None
+    if mid_arm:
+        for other in (args.la_arm, args.strain_arm, args.cth_arm, args.mcs_arm):
+            if other != "none":
+                parser.error("cg_mid_* TAR variants are exclusive with "
+                             "--la-arm/--strain-arm/--cth-arm/--mcs-arm")
+        if args.reph_arm != "legacy":
+            parser.error("cg_mid_* TAR variants require --reph-arm legacy")
+        if args.decoder_variant != "reparam" or args.reparam_mode != "reparam":
+            parser.error("cg_mid_* TAR variants require reparam on the decoder "
+                         "and the local blocks")
+        if not args.mid_scale_file:
+            parser.error("cg_mid_* TAR variants require --mid-scale-file "
+                         "(train-only calibration)")
+        with open(args.mid_scale_file, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        mid_payload = payload.get("scales", payload)
+        if isinstance(mid_payload, dict) and "2" in mid_payload:
+            mid_scale = float(mid_payload["2"])
+        elif "lambda" in payload:
+            mid_scale = float(payload["lambda"])
+        else:
+            parser.error("--mid-scale-file must contain scales['2'] or lambda")
+        if not mid_scale > 0:
+            parser.error("--mid-scale-file: midpoint scale must be positive")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is not available on this host")
     torch.set_num_threads(4)
@@ -621,7 +658,7 @@ def main():
                       reph_arm=args.reph_arm, la_arm=args.la_arm,
                       strain_arm=args.strain_arm, cth_arm=args.cth_arm,
                       cth_scales=cth_scales, mcs_arm=args.mcs_arm,
-                      mcs_scales=mcs_scales).to(device)
+                      mcs_scales=mcs_scales, mid_scale=mid_scale).to(device)
     if getattr(model, "strain", None) is not None:
         with torch.no_grad():
             batch_img, _ = next(iter(train_loader))
@@ -639,10 +676,14 @@ def main():
                                matched_ids=matched)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
-    manifest = dict(protocol=PROTOCOL, module=args.module, seed=args.seed,
+    manifest = dict(protocol=run_protocol, module=args.module, seed=args.seed,
                     device=str(device),
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
                     reparam_mode=args.reparam_mode,
+                    mid_arm=(args.tar_variant if mid_arm else None),
+                    mid_layer=(2 if mid_arm else None),
+                    mid_scale=mid_scale,
+                    mid_scale_file=(args.mid_scale_file if mid_arm else None),
                     reph_arm=args.reph_arm,
                     reph_config=dict(model.reph) if getattr(model, "reph", None) else None,
                     la_arm=args.la_arm,
@@ -756,12 +797,14 @@ def main():
                      "tar_variant", "decoder_variant", "reparam_mode", "hra_opt",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
                      "reph_arm", "la_arm", "strain_arm", "val_only",
+                     "mid_arm", "mid_scale",
                      "support", "kv_hierarchy", "freeze_tau", "edge_supervision", "prototype_pooling"):
             stored = checkpoint["manifest"].get(name, manifest[name])
             if stored != manifest[name]:
                 raise RuntimeError(f"checkpoint training configuration differs: {name}")
         start_epoch, step, restored_rng = restore_training_state(
-            checkpoint, model, optimizer, actual_steps, len(train_loader))
+            checkpoint, model, optimizer, actual_steps, len(train_loader),
+            protocol=run_protocol)
         best_f1, best_epoch = checkpoint["best_f1"], checkpoint["best_epoch"]
         best_weights = checkpoint["best_state_dict"]
         manifest = dict(checkpoint["manifest"])
@@ -797,7 +840,7 @@ def main():
                                                               kv_hierarchy=args.kv_hierarchy,
                                                               freeze_tau=args.freeze_tau,
                                                               kv_tokens=manifest["kv_tokens"]), indent=2), encoding="utf-8")
-    evaluation_manifest = dict(protocol=PROTOCOL, deploy_verification=DEPLOY_POLICY,
+    evaluation_manifest = dict(protocol=run_protocol, deploy_verification=DEPLOY_POLICY,
                                tolerance=2e-4, source_files=identity, continuation=continuation,
                                selection_split=args.selection_split,
                                independent_test=args.selection_split == "val" and not args.val_only,
@@ -805,7 +848,7 @@ def main():
                                test_backend="training settings restored after fold verification")
     (args.output_dir / "evaluation_manifest.json").write_text(
         json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
-    print(f"[PROTOCOL-VERSION] {PROTOCOL}", flush=True)
+    print(f"[PROTOCOL-VERSION] {run_protocol}", flush=True)
     print(f"[GUIDE-OBJECTIVE] {manifest['guide_objective']}", flush=True)
     print(f"[CONFIG] {json.dumps(manifest)}", flush=True)
     print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
@@ -889,8 +932,13 @@ def main():
         image = image[:1].to(device).float()
         deploy, deployment = verify_deployment(model, image)
         probe_arm = (args.la_arm if args.la_arm != "none"
-                     else (args.strain_arm if args.strain_arm != "none" else args.reph_arm))
-        probe = dict(protocol=PROTOCOL, arm=probe_arm, reph_arm=args.reph_arm,
+                     else (args.strain_arm if args.strain_arm != "none"
+                           else (args.reph_arm if args.tar_variant == "reparam"
+                                 else args.tar_variant)))
+        probe = dict(protocol=run_protocol, arm=probe_arm, tar_variant=args.tar_variant,
+                     mid_arm=(args.tar_variant if mid_arm else None),
+                     mid_layer=(2 if mid_arm else None), mid_scale=mid_scale,
+                     reph_arm=args.reph_arm,
                      la_arm=args.la_arm, strain_arm=args.strain_arm, val_only=True,
                      selection_split="val", test_evaluated=False,
                      val_probe=probe_score, deploy_check=deployment,
@@ -899,13 +947,20 @@ def main():
                      arm_config=(dict(LA_ALL_ARMS[args.la_arm]) if args.la_arm != "none"
                                  else (dict(STRAIN_ALL_ARMS[args.strain_arm])
                                        if args.strain_arm != "none"
-                                       else (dict(model.reph) if getattr(model, "reph", None) else None))))
+                                       else (dict(model.reph) if getattr(model, "reph", None)
+                                             else (dict(family=model.tar.stage2.family,
+                                                        rep=model.tar.stage2.rep,
+                                                        layer=2,
+                                                        scale=float(model.tar.stage2.scale))
+                                                   if mid_arm else None)))))
         (args.output_dir / "val_probe_result.json").write_text(json.dumps(probe, indent=2), encoding="utf-8")
         print("=== VAL PROBE ===", flush=True)
         if args.la_arm != "none":
             print(f"[MODE] rep_h_v5_{args.la_arm}", flush=True)
         elif args.strain_arm != "none":
             print(f"[MODE] rep_h_v5_{args.strain_arm}", flush=True)
+        elif mid_arm:
+            print(f"[MODE] rep_h_v8_{args.tar_variant}", flush=True)
         else:
             print(f"[MODE] rep_h_v5_{args.reph_arm}", flush=True)
         print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
@@ -948,14 +1003,14 @@ def main():
                  batch_size=args.batch_size, threshold=.5, images=len(table),
                  list_entries=len(list_lines), list_path=str(list_path),
                  list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
-                 protocol=PROTOCOL, seed=args.seed, selection_split=args.selection_split)
+                 protocol=run_protocol, seed=args.seed, selection_split=args.selection_split)
         print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
               f"(list {len(list_lines)} entries)", flush=True)
     (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
         selection_split=args.selection_split, calibration_split="val", best_epoch=best_epoch,
         validation=calibration, test_calibrated=secondary.curve()[0]), indent=2), encoding="utf-8")
     deploy_params = sum(p.numel() for p in deploy.parameters()) / 1e6
-    result = dict(protocol=PROTOCOL, module=args.module, metrics=score, best_epoch=best_epoch,
+    result = dict(protocol=run_protocol, module=args.module, metrics=score, best_epoch=best_epoch,
                   selection_split=args.selection_split,
                   independent_test=args.selection_split == "val", best_selection_f1=best_f1,
                   last_val_f1=last_val_score['F1'], calibration_split="val",

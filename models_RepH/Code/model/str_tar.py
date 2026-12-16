@@ -12,6 +12,7 @@ from model.str_reparam import fold_conv_bn, switch_module_to_deploy
 from model.str_dcr import PlainLocalBlock, RepLocalBlock
 from model.str_lrepopt import LRepLocalBlock, LRepSPPBlock, LRepTemporal1x1
 from model.edge_supervision import EdgeHead
+from model.layers.midpoint_tar import MID_VARIANTS, MidpointTARStage
 
 
 def embed_depthwise_kernel(weight, target):
@@ -431,17 +432,24 @@ class MultiScaleTAR(nn.Module):
     and every other mechanism identical, so the ablation reads one axis at a time.
     """
 
-    CHANGE_GATE_VARIANTS = ("cg", "cg_nocontrast", "cg_nogate", "cg_noprop")
+    CHANGE_GATE_VARIANTS = ("cg", "cg_nocontrast", "cg_nogate", "cg_noprop", *MID_VARIANTS)
 
     def __init__(self, encoder_dims=(64, 64, 64, 64), dim=64,
                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True, deploy=False,
                  variant="reparam", return_difference=False, edge_supervision=False,
-                 reparam_mode="reparam"):
+                 reparam_mode="reparam", mid_scale=None):
         super().__init__()
         if variant not in ("reparam", "plain", "diff", "spp", "spp1") + self.CHANGE_GATE_VARIANTS:
             raise ValueError(f"unknown TAR variant: {variant}")
         if reparam_mode not in ("reparam", "lrepopt", "lrep_expand"):
             raise ValueError(f"unknown re-parameterization mode: {reparam_mode}")
+        if variant in MID_VARIANTS:
+            if mid_scale is None:
+                raise ValueError("midpoint TAR variants require mid_scale (train-only calibration)")
+            if reparam_mode != "reparam":
+                raise ValueError("midpoint TAR variants require reparam_mode reparam")
+            if encoder_dims[1] != 32:
+                raise ValueError("the midpoint TAR stage expects 32 channels at the second scale")
         self.variant = variant
         self.reparam_mode = reparam_mode
         self.return_difference = return_difference
@@ -484,6 +492,18 @@ class MultiScaleTAR(nn.Module):
                                              use_dcr_aux, use_residual, deploy,
                                              contrast=contrast, gate_mode=gate_mode,
                                              reparam_mode=reparam_mode)
+            if variant in MID_VARIANTS:
+                # RepH v8: keep the cg baseline's four-stage construction and its
+                # RNG stream, then swap only stage2 inside a forked RNG so that
+                # every midpoint arm (and the cg baseline) shares the same
+                # initialisation of the other three stages; the fork also leaves
+                # the enclosing stream untouched, so decoder/head/context weights
+                # match cg for the same seed.
+                family, rep = MID_VARIANTS[variant]
+                with torch.random.fork_rng():
+                    self.stage2 = MidpointTARStage(mid_scale, family, rep)
+                if deploy:
+                    self.stage2.switch_to_deploy()
         else:
             # "spp" is the multi-scale pooling; "spp1" keeps the same branch
             # structure but with the 1x1 kernel only, so the gain of widening the
