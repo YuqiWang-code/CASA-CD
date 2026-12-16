@@ -29,6 +29,11 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def write_text_lf(path, text):
+    """Write UTF-8 text with LF endings regardless of host platform."""
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+
+
 def normalize_bytes(path, data):
     """Return (runtime_bytes, source_sha256, runtime_sha256, normalized)."""
     source_sha = sha256_bytes(data)
@@ -121,10 +126,10 @@ def stage_runtime(staging_root):
         "files": files,
         "count": len(files),
     }
-    (stage_dir / "runtime_manifest.json").write_text(
-        json.dumps(runtime_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_text_lf(stage_dir / "runtime_manifest.json",
+                  json.dumps(runtime_manifest, indent=2, ensure_ascii=False) + "\n")
     sums = "".join(f"{digest}  {arcname}\n" for digest, arcname in sorted(manifest_rows, key=lambda x: x[1]))
-    (stage_dir / "SHA256SUMS").write_text(sums, encoding="utf-8")
+    write_text_lf(stage_dir / "SHA256SUMS", sums)
     source_manifest = {
         "protocol": PROTOCOL,
         "runtime_name": name,
@@ -146,8 +151,8 @@ def stage_runtime(staging_root):
             "normalized_lf": row["normalized_lf"],
         } for row in entries],
     }
-    (stage_dir / "source_manifest.json").write_text(
-        json.dumps(source_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_text_lf(stage_dir / "source_manifest.json",
+                  json.dumps(source_manifest, indent=2, ensure_ascii=False) + "\n")
 
     bundle_path = staging_root / f"{name}.tar.gz"
     with bundle_path.open("wb") as raw:
@@ -240,7 +245,7 @@ def publish(info, root, set_current=True, client=None):
                 print(f"[upload] runtime {name} frozen at {target}")
             if set_current:
                 pointer = (info["stage_dir"] / "runtime_current.json")
-                pointer.write_text(json.dumps({
+                write_text_lf(pointer, json.dumps({
                     "protocol": PROTOCOL,
                     "runtime_name": name,
                     "runtime_dir": f"runtime/{name}",
@@ -251,7 +256,7 @@ def publish(info, root, set_current=True, client=None):
                     "bundle_sha256": info["bundle_sha256"],
                     "runtime_manifest_sha256": info["runtime_manifest_sha256"],
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                }, indent=2, ensure_ascii=False) + "\n")
                 tmp_pointer = f"{root}/runtime_current.json.tmp"
                 sftp.put(str(pointer), tmp_pointer)
                 remote_run(client, f"mv '{tmp_pointer}' '{root}/runtime_current.json'")
