@@ -1,3 +1,12 @@
+## 2026-12-16 17:00 · RepH v8 MidpointTAR 服务器校准 / D0 / S0 完成，D0 未过 → 未启动 P1
+
+- 提交：`01509c9`（本地 §5 修复）、`acff67a`（D0 探针 + deploy_check 修复）、`d6c5a57`（upload.py 生成文件 LF）。Run8 冻结 runtime：`/home/yqwang/outputs/CASA-CD/CASA-RepH/Run8/runtime/v8-midtar-d23fb23a10fa`（99 文件，清单 sha 6e971077…），仅用 GPU1。
+- 真实尺度校准（`tools/calibrate_midtar.py`，train 1024 对）：LEVIR scale 0.13377898931503296（Q95 7.475015），SYSU scale 0.13838310539722443（Q95 7.2263155），产物 `Run8/scales/<ds>.json`。
+- D0（Run7 `none`/`tar_variant=reparam` 冻结特征，固定核 k=16/256）：SYSU 基线 logit AP 0.8718 → +A_h 0.8719 → +A+B_h 0.8719（AP +0.0001，bootstrap 95% CI [−0.0008,+0.0007]，同召回 FP/img 72.61→72.89）；LEVIR 0.9613→0.9599→0.9592；H/H-O/E 三路径均无增量。**放行判据（SYSU AP +≥0.2pp 且同召回 FP 下降）未通过**，按 §5.5 不启动 P1/P2。报告 `Run8/analysis/d0/<ds>/report.json`。
+- S0 工程验收通过：Run7 none 全量 val 折叠一致（LEVIR 最大概率差 3.16e-6/翻转1；SYSU 2.44e-6/翻转19，均阈值边界）；LEVIR 真实批次试跑 cg（222 steps 1 epoch，F1 0.81795，`[MODE] rep_h_v8_midtar_v1_cg`）与 cg_mid_h_rep（F1 0.80700，`[MODE] rep_h_v8_midtar_v1_cg_mid_h_rep`）产物跑独立 `deploy_check_midtar.py`：四级最大概率差 1.85e-6、H-Rep 局部 FP64 折叠 3.33e-16（容差 1e-12）、folded vs reloaded 0、翻转 1–2 个，passed=true；报告 `Run8/analysis/s0_trial/LEVIR-CD-256/<arm>/deploy_check.json`。
+- GPU 实测（`measure_gpu.py`，H-Rep batch 32）：0.0636–0.1045 s/step，峰值 allocated ≈8.7 GiB / reserved ≈9.1 GiB（RTX 5090 32GB，torch 2.14.0+cu132），`Run8/gpu_measurement.json`。
+- 文档已同步：`models_RepH/docs/temporary/RepH/RepH_v8_MidpointTAR_结论.md` 新增 §6 服务器执行记录并更新 §0/§4/§5 边界；`models_RepH/README.md` v8 条目更新。下一步若继续：定位 D0 无增量的原因（错位/权重过小/B 被门控削弱）后再决定是否开 P1。
+
 ## 2026-12-14 07:40 · RepH v5 Lorentz Strain 完成：V4-F 40K 配对矩阵三种子（30 任务）
 
 - 依据 `models_RepH/docs/temporary/RepH_v5_LA-LGR.md`：R0 修复（部署检查 logits 直比、冒烟 raw logits、E 路径冗余、协议/collector/续训/参数账本）、S0–S3、Lorentz Strain 实现（`models_RepH/Code/model/layers/lorentz_strain.py`，W̃=W(I+A)、A=f gᵀJ−g fᵀJ，闭合式收回，训练=部署参数 1.924M）、D1 真实诊断、V4-F。

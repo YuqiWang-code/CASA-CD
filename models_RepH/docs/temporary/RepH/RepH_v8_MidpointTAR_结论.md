@@ -19,13 +19,14 @@
    $\le 2.7\times10^{-7}$、翻转 0）；共享生成元在恒等点一阶不可见（$10^{-10}$ 量级），
    对称度量扰动可见（27 量级），与方案第 4 节的动机一致。
 4. **仿真边界**：S1–S5 是随机特征、固定 $\lambda$ 的 CPU 数值验证，不含遥感数据、
-   不含训练；**不能**换算成 F1。方案 §7 的 D0、S0（真实批次/完整 val 的
-   `strict_fold_precision`）、P1（24×8K）、P2（36×40K）均未执行——按用户指示
-   「先不要上服务器训练」，`calibrate_midtar.py` 与 Run8 脚本仅备好未上传/未运行。
-5. **下一步**（若继续）：服务器上用 train 特征跑 `calibrate_midtar.py` 得到每库
-   $\lambda=1/(\mathrm{Q95}+10^{-8})$，再做 S0 真实批次折叠与 val 全量检查；然后按方案
-   §7.3 开 P1 六臂（CG、E-Plain/Rep、H-Plain/Rep、H-O-Rep）× 两库 × 种子 2333/2334，
-   8K、val-only、`--module none --decoder-variant reparam`。
+   不含训练；**不能**换算成 F1。方案 §7 的 D0、S0 与两库校准已于 2026-12-16
+   在服务器完成（见 §6）：**S0 工程验收通过**（真实批次 cg/H-Rep 试跑，完整 val
+   四级 FP32 最大概率差 ~1.8e−6，H-Rep 局部 FP64 折叠 3.33e−16），**D0 未通过
+   放行判据**（SYSU 加入 $B$ 后 AP 仅 +0.0001，远低于 +0.2pp，三条路径均无增量；
+   LEVIR 略降），因此**未启动 P1/P2**。
+5. **下一步**（若继续）：D0 未通过，需先按 §5.5 定位对应错位、权重过小或 $B$ 被
+   门控削弱，再决定是否启动 P1 六臂（CG、E-Plain/Rep、H-Plain/Rep、H-O-Rep）×
+   两库 × 种子 2333/2334（8K、val-only、`--module none --decoder-variant reparam`）。
 
 ## 1. 代码改动清单
 
@@ -38,7 +39,7 @@
 | `tools/calibrate_midtar.py`（新增） | 复用 `calibrate_mcs.py` 的 train 加载；先做与新层一致的局部归一（`avg_pool2d(|x|,7,3)≥1e-3`），再取第二尺度（32 通道@32²）两组特征所有分组 8 维范数的 Q95，$\lambda=1/(\mathrm{Q95}+10^{-8})$，输出 `scales["2"]`、`lambda` 与统计 |
 | `tools/diagnose_midtar.py`（新增） | v7 `diagnose_cth_v7.py` 的 v8 版：按 batch 的梯度统计（`tar.stage2.pt/content/difference/gate/block` 分组、mean vs rms 分开）、可选 `--baseline` 的逐像素转变计数、错误分桶（边界 2px 带、内部、小目标、无变化图）；`--synthetic` 可无数据集冒烟 |
 | `tests/test_midpoint_tar.py`（新增） | 15 项：解析重建、交换对称、同图零差、局部增益稳定、运输等距与权重对称、闭式距离、三支梯度非零、折叠重载、整网部署一致、无参数/变体校验 |
-| `train_scripts/CASA-RepH/Run8_MidpointTAR/`（新增） | 复用 Run7 的调度/采集脚本并改为 Run8：`jobs_P1.json`（6 臂×2 库×2 种子=24 个 8K）、`jobs_P2.json`（6 臂×2 库×3 种子=36 个 40K）、`run_one.sh`（`--tar-variant` 与 `--mid-scale-file`）、`upload.py`；**尚未上传服务器、未运行** |
+| `train_scripts/CASA-RepH/Run8_MidpointTAR/`（新增） | 复用 Run7 的调度/采集脚本并改为 Run8：`jobs_P1.json`（6 臂×2 库×2 种子=24 个 8K）、`jobs_P2.json`（6 臂×2 库×3 种子=36 个 40K）、`run_one.sh`（`--tar-variant` 与 `--mid-scale-file`）、`upload.py`；已上传冻结 runtime `v8-midtar-d23fb23a10fa`，服务器侧完成两库校准、D0 与 S0 试跑（见 §6） |
 
 ## 2. 仿真设计（S1–S5）
 
@@ -125,18 +126,21 @@ Plain 行 = Rep 行 − 20（$\eta$ 16 + $\alpha$ 4）。
 
 ## 4. 未执行与风险提示
 
-1. **服务器训练未启动**（按要求）：`Run8_MidpointTAR/` 的 `upload.py`、`run_one.sh`、
-   `jobs_P1/P2.json` 未上传验证；`calibrate_midtar.py` 未在真实 train 特征上运行，
-   因此实际 $\lambda$ 未知（方案要求每库一个固定值）。
-2. **S0 未做**：`strict_fold_precision`（FP64 局部 1e-12、整网 FP32 概率差 ≤2e-4、
-   覆盖真实批次与完整 val、记录翻转位置）尚未在真实数据上验证；§7.2 要求的
-   `content/difference/gate/k/eta/alpha` 与编码器梯度实际分割损失检查也未做。
-3. **D0 未做**：真实错误区域的分桶、方向/强度探针、冻结特征上的 C/D 探针需数据与
-   Run7 checkpoint（可在服务器按 §7.1 执行）。
+1. **服务器训练未启动**：两库真实尺度已由 `calibrate_midtar.py` 校准（LEVIR
+   0.133779、SYSU 0.138383）；P1（24×8K）、P2（36×40K）未启动，因为 D0 未过放行
+   判据（见 §6）。
+2. **S0 已在试跑产物上验证**：LEVIR 真实批次 cg/H-Rep 试跑产物通过独立
+   `deploy_check_midtar.py` 全量 val 验收（最大概率差 ~1.8e−6 ≤2e−4；H-Rep 局部
+   FP64 折叠 3.33e−16 ≤1e−12）；§7.2 要求的完整梯度拆分与实际分割损失干预实验
+   仍需在 P1 启动前补跑。
+3. **D0 已执行但未通过**：在 Run7 `none` 冻结特征上，SYSU 加入 $B$ 后 AP 仅
+   +0.0001（置信区间跨 0，远低于 +0.2pp），LEVIR 略降，H/H-O/E 三条路径均无增量；
+   C/D 探针与语义解耦检验尚未做（需训练得到新层后）。
 4. **`switch_to_deploy()` 的 dtype 注意**：它新建的 `RepDW3/RepPW1x1` 为 float32；
    若要在 FP64 下严格比较折叠，请用「plain 层 + 折叠核 $k^\star$」或先 `.double()`
    再重建，避免把 dtype 差异误判为折叠误差（S3 即按此处理）。
-5. **状态**：工作树改动尚未提交；`models_RepH/README.md` 已加 v8 条目（见提交记录）。
+5. **状态**：本地修复已提交（`01509c9`、`acff67a`、`d6c5a57`）；`models_RepH/README.md`
+   已加 v8 条目（见提交记录）。
 
 ## 5. 上机前复核与训练建议（2026-12-16）
 
@@ -222,11 +226,11 @@ $$
 
 **第三步，P1 决定是否长训。** D0 支持方向信息、S0 通过后再发 24 个 8K 任务。SYSU 两种子上，H-Rep 相对 CG、H-Plain、E-Rep 的平均 F1 差均为正，目标错误桶改善，且 LEVIR 相对 CG 不低于 −0.3 个百分点，再进入 P2。H 与 H-O 持平时保留路径对照。P1、P2 均用 val 选模和报告，锁定方案后再独立评估 test，保存完整 `TEST RESULTS` 和逐图 TP/FP/FN。
 
-**当前边界。** 本次新增实测覆盖本地 CPU、合成输入和一步优化。尚未连接服务器，真实尺度、CUDA 显存与吞吐、完整 val 的部署一致性和精度收益仍待实测。当前结论支持上机预检，尚不足以认定 v8 优于 CG。
+**当前边界。** 本地实测覆盖本地 CPU、合成输入和一步优化；服务器侧已完成真实尺度校准、D0 与 S0 试跑（见 §6）。D0 未通过，S0 工程验收通过；真实精度收益仍待 P1/P2 实测，目前尚不足以认定 v8 优于 CG。
 
 ### 5.6 本轮修复与本地验证（2026-12-16）
 
-按 §5.3、§5.4 完成本地修复；未连接服务器，未改主线 `models/`，未启动 Run8 的 P1/P2。
+按 §5.3、§5.4 完成本地修复；本轮未改主线 `models/`，未启动 Run8 的 P1/P2。服务器侧执行记录见 §6。
 
 **代码与脚本**
 
@@ -243,4 +247,64 @@ $$
 - `python -m unittest train_scripts/CASA-RepH/Run8_MidpointTAR/test_run8_scripts.py`：7 项通过，覆盖任务清单校验、staging 清单与确定性哈希、完成判定（协议与部署阈值）、缺失任务非零退出、种子维度汇表与四类配对差、preflight（错误尺度、缺少显存记录被拒）、假 runner 端到端调度（续训失败后开新 attempt、`attempt01` 失败后重试成功）。
 - `bash -n run_one.sh`（Git Bash）：通过，文件无 CR 字节。
 
-**仍待服务器侧完成（按用户指示暂不执行）**：在真实数据上运行 `calibrate_midtar.py` 得到两库尺度；用真实 CG/H-Rep 权重和完整 val 跑 `deploy_check_midtar.py` 的 S0 验收；随后按 §5.5 判据决定是否运行 Run8 P1（24 个 8K 任务）与 P2。当前仍不能给出 v8 的真实 F1 结论。
+## 6. 服务器执行记录（2026-12-16）
+
+服务器工作目录 `/home/yqwang/outputs/CASA-CD/CASA-RepH/Run8`，仅使用 GPU1，
+数据 `/share_datasets/CD/<ds>`，预训练权重
+`/home/yqwang/projects/CASA-CD/pretrained_weight/mobilenet_v2-b0353104.pth`，
+解释器 `/home/yqwang/miniforge3/envs/lsrep/bin/python3`。
+
+- **冻结 runtime**：提交 `acff67a`（新增 `tools/probe_midpoint_d0.py`，修复
+  `deploy_check_midtar.py` 两处 dtype/索引问题）与 `d6c5a57`（`upload.py` 所有
+  生成清单与 `SHA256SUMS` 以 LF 写入；此前首次上传因 Windows CRLF 失败）。
+  `upload.py` 成功上传并冻结 `runtime/v8-midtar-d23fb23a10fa`（99 文件，
+  `runtime_manifest_sha256=6e971077e9cf088721bb1fc697b354eb88668f3329e933e38b1a628d7d0a3ba7`），
+  `runtime_current.json` 指向该目录。
+- **真实特征校准（`calibrate_midtar.py`，train 前 1024 对，路由到 GPU1）**：
+  LEVIR-CD-256 scale `0.13377898931503296`（Q95 `7.475015163421631`）；
+  SYSU-CD-256 scale `0.13838310539722443`（Q95 `7.226315498352051`）。
+  产物 `scales/<ds>.json`，日志 `logs/calibrate/<ds>.log`。
+- **D0（Run7 `none` / `tar_variant=reparam` 冻结特征，train 256 图×512 像素，
+  val 256 图×2048 像素，固定核 k=16/256、η=0、α=0）**：
+
+  | 数据集 | 探针 | AP | F1 | sameRecallFP/img |
+  |---|---|---|---|---|
+  | SYSU | logit | 0.8718 | 0.7861 | 72.61 |
+  | SYSU | logit+A_h | 0.8719 | 0.7864 | 72.23 |
+  | SYSU | logit+A_h+B_h | 0.8719 | 0.7857 | 72.89 |
+  | SYSU | logit+A_o+B_o | 0.8719 | — | 72.90 |
+  | SYSU | logit+A_e+B_e | 0.8718 | — | 72.96 |
+  | LEVIR | logit | 0.9613 | 0.8960 | 5.59 |
+  | LEVIR | logit+A_h | 0.9599 | 0.8959 | 5.75 |
+  | LEVIR | logit+A_h+B_h | 0.9592 | 0.8949 | 6.04 |
+
+  bootstrap（image-paired，50 次）：SYSU `logit+A_h → logit+A_h+B_h` AP 差
+  −0.00001（95% CI [−0.0008, 0.00067]），F1 差 −0.00066；LEVIR AP 差 −0.00074。
+  **结论：D0 放行判据（SYSU AP 提高 ≥0.2pp 且同召回 FP 下降）未通过**；H、H-O、
+  E 三条路径均无增量（Bflip 在 SYSU +0.0009 但 CI 宽），LEVIR 略降。探针权重范数
+  显示 B 组系数很小（logit 2.66/4.18，含 B 2.73/4.20）。报告
+  `analysis/d0/<ds>/report.json` 与逐图 CSV，日志 `logs/d0_<ds>.log`。
+- **S0 工程验收（GPU1，batch 32，完整 val）**：
+  - 基线 Run7 `none`（LEVIR 1024 图 / SYSU 4000 图）：原网 vs 折叠网、折叠网 vs
+    严格重载网；折叠网与重载网逐级完全一致（0），原网 vs 折叠网主图最大概率差
+    LEVIR 3.16e−6、SYSU 2.44e−6（≤2e−4），四级翻转 LEVIR 1 个、SYSU 19 个
+    （均在阈值边界），通过；`fp64_fold` 因无 midpoint 核跳过。
+  - 真实批次试跑产物（`trial/s0/LEVIR-CD-256/<arm>`，`--module none
+    --decoder-variant reparam --protocol rep_h_v8_midtar_v1 --batch-size 32
+    --seed 2333 --selection-split val --val-only --max-steps 2`，实际 222 steps =
+    1 epoch）：cg（F1 0.81795，日志 `[MODE] rep_h_v8_midtar_v1_cg`，参数
+    2.093461M）与 cg_mid_h_rep（F1 0.80700，`[MODE]
+    rep_h_v8_midtar_v1_cg_mid_h_rep`，参数 2.093321M）均保存
+    `arch.json/best_model.pth/last.pth/run_manifest.json`。
+  - 对上两产物跑全量 LEVIR S0：cg 四级最大概率差 1.85e−6，翻转 1 个（无 midpoint
+    核，fp64 跳过）；H-Rep 四级最大概率差 1.85e−6，翻转 2 个，**局部 FP64 折叠
+    max_abs_diff 3.33e−16（容差 1e−12，eta/alpha 已折叠移除），passed=true**；
+    `folded vs reloaded` 全 0；参数账本 cg 2,093,461→2,043,842（−49,619）、
+    H-Rep 2,093,321→2,043,682（−49,639）；报告
+    `analysis/s0_trial/LEVIR-CD-256/<arm>/deploy_check.json`。
+- **GPU 实测（`measure_gpu.py`，GPU1，batch 32，H-Rep）**：sec/step 0.0636
+  （实测 epoch 0.1045 s/step），峰值 allocated 8689 MiB / reserved 9106 MiB
+  （RTX 5090 32GB，torch 2.14.0+cu132），写入 `gpu_measurement.json`。
+- **当前决策**：D0 未过放行判据，**不启动 Run8 P1/P2**；S0 工程验收已通过，
+  双槽并发所需的显存测量已留档。后续若推进，需先定位 D0 对应错位/权重过小/B 被
+  门控削弱的问题，再重新评估。当前仍不能给出 v8 的真实 F1 结论。
