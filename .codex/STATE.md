@@ -1,3 +1,11 @@
+## 2026-12-17 16:35 · CurvedTriOp Run1 停训、models/ 回退 Run7 与服务器清理
+
+- 用户决定：停掉服务器上本项目进程（不动他人），`models/` 回退到 CASA-MinorGoal / Run7（`0752b0f`，46 文件），CurvedTriOp 该轮停训归档。
+- 停训：`kill -TERM 1877721`（pipeline）与 `kill -TERM 515627`（Run2 watcher 残留的 sleep 子进程）；pipeline 捕获中断后写入 `pipeline_status.json`：status=stopped、completed=`ALL/SYSU-CD-256`、stopped=`ALL/LEVIR-CD-256`、active={}、failed=[]（updated 2026-12-17 16:35:00）。watcher 主进程 2105513/2105511 已退出；服务器 yqwang 下无本项目 pipeline/train/watch 进程；GPU 上仅剩他人任务 bqwang 932165（31282 MiB）与 sywang 3061191（8144 MiB），未动他人进程。日志与权重保留。
+- 已完成 `ALL/SYSU-CD-256`：服务器 `ALL/SYSU-CD-256/result.json`：test F1 0.827691（best epoch 10，val 选模，`independent_test=true`），train/deploy 参数 2.244530/2.194399 M，部署折叠 maxdiff 4.17e−7、二值差 0；calibrated（threshold 0.32）test F1 0.829127；`ALL/LEVIR-CD-256` 停止于约 26.2k/40,182 步（未出 TEST）；其余 6 个任务未启动。
+- 代码：`git checkout 0752b0f -- models` 后工作树与提交 `0752b0f` 逐文件一致（`git diff 0752b0f -- models` 为空）；本地 `models/test_*.py` 全部直接运行通过；curved 文件已删除。
+- 文档：更新 `docs/HANDOVER.md`（2026-12-17 版）、`models_RepH/Simulation/CurvedRepV9/README.md`（接入/停训/回退状态）与 `models_RepH/README.md` v9 条目；随后只提交 models 回退与上述文档并 push。
+
 ## 2026-12-17 11:25 · CASA-CurvedTriOp / Run1 起跑（GPU1，8 任务；ALL-first 单并发 + 后续两槽）
 
 - 用户要求：按 `train_scripts/CASA-MinorGoal/Run7/` 写法在 `train_scripts/CASA-CurvedTriOp/Run1/` 起 2 库 × 4 臂（ALL：四尺度并行 CurvedTriOp + 共享 RepLocalBlock + manifold HRA；NO_CURVED：cg + HRA；NO_HRA：cg_curved_all 无 HRA；NO_BOTH：cg 无 HRA），仅 GPU1，连续跑完并维护 GPU 占用数据。
