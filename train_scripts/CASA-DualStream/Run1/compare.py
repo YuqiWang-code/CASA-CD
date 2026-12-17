@@ -1,0 +1,116 @@
+"""Rebuild the four-row ablation comparison from downloaded Run1 artifacts."""
+import argparse
+import json
+import math
+import re
+from pathlib import Path
+
+import config as C
+
+BLOCK = re.compile(r"=== TEST RESULTS ===(.*?)=== END TEST RESULTS ===", re.S)
+F1 = re.compile(r"F1=([0-9.]+)")
+EPOCH = re.compile(r"\[BEST-EPOCH\]\s*(\d+)")
+RECALL = re.compile(r"Recall=([0-9.]+)")
+PRECISION = re.compile(r"Precision=([0-9.]+)")
+
+
+def read_block(directory):
+    path = Path(directory) / "train_log.txt"
+    if not path.is_file():
+        return None
+    matches = BLOCK.findall(path.read_text(encoding="utf-8", errors="replace"))
+    if not matches:
+        return None
+    block = matches[-1]
+    f1 = F1.search(block)
+    if f1 is None:
+        return None
+    epoch = EPOCH.search(block)
+    recall = RECALL.search(block)
+    precision = PRECISION.search(block)
+    result_path = Path(directory) / "result.json"
+    result = json.loads(result_path.read_text()) if result_path.is_file() else {}
+    return dict(
+        f1=float(f1.group(1)) * 100,
+        best_epoch=int(epoch.group(1)) if epoch else result.get("best_epoch"),
+        recall=round(float(recall.group(1)) * 100, 2) if recall else None,
+        precision=round(float(precision.group(1)) * 100, 2) if precision else None,
+        deploy_params_m=result.get("deploy_params_m"),
+        trainable_params_m=result.get("total_params_m"),
+        elapsed_seconds=result.get("elapsed_seconds"),
+    )
+
+
+def delta(a, b):
+    if a is None or b is None:
+        return None
+    return round(a - b, 3)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", default=str(C.ROOT))
+    args = parser.parse_args()
+    root = Path(args.root)
+    root.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for arm, dataset in C.JOBS:
+        block = read_block(root / arm / dataset)
+        rows.append(dict(
+            arm=arm, dataset=dataset,
+            module=C.ARMS[arm]["module"], decoder=C.ARMS[arm]["decoder"],
+            f1=None if block is None else round(block["f1"], 3),
+            best_epoch=None if block is None else block["best_epoch"],
+            recall=None if block is None else block["recall"],
+            precision=None if block is None else block["precision"],
+            deploy_params_m=None if block is None else block["deploy_params_m"],
+            elapsed_seconds=None if block is None else block["elapsed_seconds"],
+        ))
+
+    by_key = {(row["arm"], row["dataset"]): row for row in rows}
+    pairs = {
+        "dualstream_at_dcr": ("FULL", "WO_DUALSTREAM"),
+        "dcr_at_dualstream": ("FULL", "WO_DCR"),
+        "dcr_at_encoder": ("WO_DUALSTREAM", "BASE"),
+        "dualstream_at_plain": ("WO_DCR", "BASE"),
+    }
+    comparisons = {}
+    for name, (left_arm, right_arm) in pairs.items():
+        comparisons[name] = {}
+        for dataset in C.DATASETS:
+            a = by_key[(left_arm, dataset)]["f1"]
+            b = by_key[(right_arm, dataset)]["f1"]
+            comparisons[name][dataset] = delta(a, b)
+
+    payload = dict(protocol=C.PROTOCOL, selection=C.SELECTION, seed=C.SEED,
+                   rows=rows, comparisons=comparisons)
+    (root / "comparison.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    lines = ["# CASA-DualStream Run1: 4-arm ablation", "",
+             f"protocol `{C.PROTOCOL}`, selection `{C.SELECTION}`, seed `{C.SEED}`, "
+             "test primary threshold 0.5", "",
+             "| arm | module | decoder | dataset | F1 (%) | R / P (%) | best epoch | deploy (M) |",
+             "|---|---|---|---|---:|---|---:|---:|"]
+    for row in rows:
+        lines.append("| {arm} | {module} | {dec} | {ds} | {f1} | {rp} | {ep} | {p} |".format(
+            arm=row["arm"], module=row["module"], dec=row["decoder"], ds=row["dataset"],
+            f1="—" if row["f1"] is None else f"{row['f1']:.2f}",
+            rp="—" if row["recall"] is None else f"{row['recall']:.2f} / {row['precision']:.2f}",
+            ep="—" if row["best_epoch"] is None else row["best_epoch"],
+            p="—" if row["deploy_params_m"] is None else f"{row['deploy_params_m']:.4f}",
+        ))
+    lines += ["", "## Paired deltas (pp, left − right)", "",
+              "| contrast | SYSU-CD-256 | LEVIR-CD-256 |", "|---|---:|---:|"]
+    for name, values in comparisons.items():
+        cells = ["—" if values.get(ds) is None else f"{values[ds]:+.3f}"
+                 for ds in C.DATASETS]
+        lines.append(f"| {name} | {cells[0]} | {cells[1]} |")
+    missing = [f"{row['arm']}/{row['dataset']}" for row in rows if row["f1"] is None]
+    if missing:
+        lines += ["", "Missing/incomplete jobs: " + ", ".join(missing) + "."]
+    (root / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
