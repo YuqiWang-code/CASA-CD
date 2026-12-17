@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from model.str_reparam import fold_conv_bn, switch_module_to_deploy
 from model.str_dcr import PlainLocalBlock, RepLocalBlock
+from model.layers.curved_tar import CurvedTARStage, GATE_INIT, ParallelCurvedTARStage
 from model.edge_supervision import EdgeHead
 
 
@@ -357,7 +358,7 @@ class ChangeGateTARStage(nn.Module):
     """
 
     def __init__(self, in_channels, dim, use_temporal_aux=True, use_dcr_aux=True,
-                 use_residual=True, deploy=False):
+                 use_residual=True, deploy=False, with_block=True):
         super().__init__()
         self.contrast = LocalContrast(7)
         self.content = nn.Conv2d(2 * in_channels, dim, 1, bias=False)
@@ -365,18 +366,26 @@ class ChangeGateTARStage(nn.Module):
         self.difference = nn.Conv2d(2 * in_channels, dim, 1, bias=False)
         self.bn_difference = nn.BatchNorm2d(dim)
         self.gate = nn.Conv2d(dim + in_channels, dim, 1)
-        self.block = RepLocalBlock(dim, use_aux=use_temporal_aux,
-                                   use_residual=use_residual, deploy=deploy)
+        self.block = (RepLocalBlock(dim, use_aux=use_temporal_aux,
+                                    use_residual=use_residual, deploy=deploy)
+                      if with_block else None)
 
-    def forward(self, P, Q):
+    def forward_pre(self, P, Q):
+        """Return ``(pre, delta)`` before the local refinement block."""
         content = F.silu(self.bn_content(self.content(torch.cat((P, Q), dim=1))))
         p, q = self.contrast(P), self.contrast(Q)
         positive = (p - q).relu()
         negative = (q - p).relu()
         delta = self.bn_difference(self.difference(torch.cat((positive, negative), dim=1)))
         gate = self.gate(torch.cat((delta, positive + negative), dim=1)).sigmoid()
-        fused = self.block(content * (1 + gate) + delta)
-        return fused, delta
+        return content * (1 + gate) + delta, delta
+
+    def forward(self, P, Q):
+        if self.block is None:
+            raise RuntimeError("ChangeGateTARStage was built with with_block=False; "
+                               "call forward_pre instead")
+        pre, delta = self.forward_pre(P, Q)
+        return self.block(pre), delta
 
 
 class MultiScaleTAR(nn.Module):
@@ -388,10 +397,20 @@ class MultiScaleTAR(nn.Module):
 
     def __init__(self, encoder_dims=(64, 64, 64, 64), dim=64,
                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True, deploy=False,
-                 variant="reparam", return_difference=False, edge_supervision=False):
+                 variant="reparam", return_difference=False, edge_supervision=False,
+                 curvature="learn", curv_attn="uniform", curv_h_mode="cyclic",
+                 curv_scale=0.25, curv_scales=None, curv_branches="TSH",
+                 curv_gate_init=GATE_INIT):
         super().__init__()
-        if variant not in ("reparam", "plain", "diff", "spp", "spp1", "cg"):
+        if variant not in ("reparam", "plain", "diff", "spp", "spp1", "cg",
+                           "cg_curved", "cg_curved_all"):
             raise ValueError(f"unknown TAR variant: {variant}")
+        if curv_scales is not None and len(curv_scales) != len(encoder_dims):
+            raise ValueError("curv_scales must provide one entry per encoder scale")
+        if curv_branches not in ("TSH", "TS", "TH", "SH", "T", "S", "H"):
+            raise ValueError("curv_branches must be a non-empty subset of TSH")
+        branch_flags = dict(use_T="T" in curv_branches, use_S="S" in curv_branches,
+                            use_H="H" in curv_branches)
         self.variant = variant
         self.return_difference = return_difference
         if variant == "reparam":
@@ -413,7 +432,7 @@ class MultiScaleTAR(nn.Module):
             self.stage2 = DifferenceTARStage(encoder_dims[1], dim, deploy)
             self.stage3 = DifferenceTARStage(encoder_dims[2], dim, deploy)
             self.stage4 = DifferenceTARStage(encoder_dims[3], dim, deploy)
-        elif variant == "cg":
+        elif variant in ("cg", "cg_curved", "cg_curved_all"):
             self.stage1 = ChangeGateTARStage(encoder_dims[0], dim, use_temporal_aux,
                                              use_dcr_aux, use_residual, deploy)
             self.stage2 = ChangeGateTARStage(encoder_dims[1], dim, use_temporal_aux,
@@ -422,6 +441,38 @@ class MultiScaleTAR(nn.Module):
                                              use_dcr_aux, use_residual, deploy)
             self.stage4 = ChangeGateTARStage(encoder_dims[3], dim, use_temporal_aux,
                                              use_dcr_aux, use_residual, deploy)
+            if variant == "cg_curved":
+                # Keep the other stages, decoder and context initialisation
+                # stream identical to the cg baseline; only stage 2 changes.
+                with torch.random.fork_rng():
+                    self.stage2 = CurvedTARStage(
+                        in_channels=encoder_dims[1], dim=dim, groups=4,
+                        s0=(curv_scales[1] if curv_scales is not None else curv_scale),
+                        curvature=curvature, attn=curv_attn,
+                        h_mode=curv_h_mode, **branch_flags,
+                        use_aux=use_temporal_aux,
+                        use_residual=use_residual, deploy=deploy)
+            elif variant == "cg_curved_all":
+                # Keep the ChangeGate init stream identical to the cg baseline
+                # and attach one curved front-end per scale, all sharing the
+                # ChangeGate stage's RepLocalBlock.  The curved branches are
+                # constructed under fork_rng so the decoder/context/head init
+                # stream is unchanged; gates start at logit -4.0 (sigmoid~0.018).
+                with torch.random.fork_rng():
+                    parallel = [
+                        ParallelCurvedTARStage(
+                            getattr(self, f"stage{index}"), in_channels=channels,
+                            dim=dim,
+                            s0=(curv_scales[index - 1]
+                                if curv_scales is not None else curv_scale),
+                            curvature=curvature,
+                            attn=curv_attn, h_mode=curv_h_mode, **branch_flags,
+                            gate_init=curv_gate_init,
+                            use_aux=use_temporal_aux, use_residual=use_residual,
+                            deploy=deploy)
+                        for index, channels in enumerate(encoder_dims, start=1)
+                    ]
+                self.stage1, self.stage2, self.stage3, self.stage4 = parallel
         else:
             # "spp" is the multi-scale pooling; "spp1" keeps the same branch
             # structure but with the 1x1 kernel only, so the gain of widening the
@@ -439,12 +490,22 @@ class MultiScaleTAR(nn.Module):
         # created last so that turning it on does not shift any other initialisation
         self.edge_head = EdgeHead(dim) if edge_supervision else None
 
-    def forward(self, pre_feats, post_feats):
-        if self.variant == "cg":
-            t1, d1 = self.stage1(pre_feats[0], post_feats[0])
-            t2, d2 = self.stage2(pre_feats[1], post_feats[1])
-            t3, d3 = self.stage3(pre_feats[2], post_feats[2])
-            t4, d4 = self.stage4(pre_feats[3], post_feats[3])
+    def forward(self, pre_feats, post_feats, return_parts=False):
+        if self.variant in ("cg", "cg_curved", "cg_curved_all"):
+            if return_parts:
+                if self.variant != "cg_curved_all":
+                    raise ValueError("return_parts requires --tar-variant cg_curved_all")
+                t1, d1, p1 = self.stage1(pre_feats[0], post_feats[0], return_parts=True)
+                t2, d2, p2 = self.stage2(pre_feats[1], post_feats[1], return_parts=True)
+                t3, d3, p3 = self.stage3(pre_feats[2], post_feats[2], return_parts=True)
+                t4, d4, p4 = self.stage4(pre_feats[3], post_feats[3], return_parts=True)
+                parts = [p1, p2, p3, p4]
+            else:
+                t1, d1 = self.stage1(pre_feats[0], post_feats[0])
+                t2, d2 = self.stage2(pre_feats[1], post_feats[1])
+                t3, d3 = self.stage3(pre_feats[2], post_feats[2])
+                t4, d4 = self.stage4(pre_feats[3], post_feats[3])
+                parts = None
             # coarse-to-fine evidence propagation: a change seen at 8x8 seeds the
             # finer scales, so a small object inherits its parent's evidence.
             d3 = d3 + F.interpolate(d4, size=d3.shape[-2:], mode="bilinear", align_corners=False)
@@ -453,10 +514,18 @@ class MultiScaleTAR(nn.Module):
             fused = [t1, t2, t3, t4]
             if self.edge_head is not None and self.training:
                 edges = [self.edge_head(x) for x in (d1, d2, d3, d4)]
+                if return_parts:
+                    return fused, [d1, d2, d3, d4], edges, parts
                 return fused, [d1, d2, d3, d4], edges
             if self.return_difference:
+                if return_parts:
+                    return fused, [d1, d2, d3, d4], None, parts
                 return fused, [d1, d2, d3, d4]
+            if return_parts:
+                return fused, None, None, parts
             return fused
+        if return_parts:
+            raise ValueError("return_parts is only supported for --tar-variant cg_curved_all")
         if self.variant in ("spp", "spp1"):
             t1, d1 = self.stage1(pre_feats[0], post_feats[0])
             t2, d2 = self.stage2(pre_feats[1], post_feats[1])

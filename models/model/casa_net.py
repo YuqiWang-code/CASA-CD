@@ -11,6 +11,7 @@ from model.layers.euclidean_context import EuclideanContext
 from model.layers.hyperbolic_context import HyperbolicContext, MatchedEuclideanContext
 from model.layers.manifold_context import ManifoldContext
 from model.layers.difference_context import DifferenceContext
+from model.layers.curved_tar import GATE_INIT, HypPlaneHead, HypProtoHead
 
 
 class CASANet(nn.Module):
@@ -19,24 +20,38 @@ class CASANet(nn.Module):
                  tar_variant="reparam", decoder_variant="reparam", support="cell",
                  kv_hierarchy="flat", freeze_tau=False, edge_supervision=False,
                  edge_detach="retrieval", aggregate_mode="lorentz",
-                 prototype_pooling="euclidean"):
+                 prototype_pooling="euclidean", head="euc", curvature="learn",
+                 curv_attn="uniform", curv_h_mode="cyclic", curv_scale=0.25,
+                 curv_scales=None, curv_branches="TSH", curv_gate_init=GATE_INIT):
         super().__init__()
+        if head not in ("euc", "plane", "proto"):
+            raise ValueError(f"unknown head kind: {head}")
+        if head != "euc" and tar_variant != "cg_curved_all":
+            raise ValueError("auxiliary curved heads (head='plane'/'proto') require "
+                             "tar_variant='cg_curved_all'")
         context_type = {"none": AuxiliaryContext, "hyperbolic": HyperbolicContext,
                         "manifold": ManifoldContext,
                         "qkv": EuclideanContext, "matched": MatchedEuclideanContext,
                         "difference": DifferenceContext}[module]
-        if module in ("difference", "manifold") and tar_variant not in ("spp", "spp1", "diff", "cg"):
+        if module in ("difference", "manifold") and tar_variant not in (
+                "spp", "spp1", "diff", "cg", "cg_curved", "cg_curved_all"):
             raise ValueError("the difference context needs a temporal difference stream "
                              "(--tar-variant spp, spp1 or diff)")
         self.module = module
         self.tar_variant = tar_variant
         self.decoder_variant = decoder_variant
+        self.head_kind = head
         self.encoder = mobilenet_v2(pretrained_path)
         self.tar = MultiScaleTAR((24, 32, 96, 320), dim=64,
                                  use_temporal_aux=True, use_dcr_aux=True, use_residual=True,
                                  variant=tar_variant,
                                  return_difference=module in ("difference", "manifold"),
-                                 edge_supervision=edge_supervision and tar_variant == "cg")
+                                 edge_supervision=edge_supervision and tar_variant in (
+                                     "cg", "cg_curved", "cg_curved_all"),
+                                 curvature=curvature, curv_attn=curv_attn,
+                                 curv_h_mode=curv_h_mode, curv_scale=curv_scale,
+                                 curv_scales=curv_scales, curv_branches=curv_branches,
+                                 curv_gate_init=curv_gate_init)
         self.decoder = build_decoder(dim=64, use_aux=True, use_residual=True,
                                      variant=decoder_variant)
         self.head = nn.Conv2d(64, 1, 1)
@@ -63,18 +78,35 @@ class CASANet(nn.Module):
                                             nn.SiLU(), nn.Conv2d(64, 1, 1))
                 nn.init.zeros_(self.detail[-1].weight)
                 nn.init.zeros_(self.detail[-1].bias)
+        # Training-only auxiliary heads on the curved stage parts; created after
+        # the fork_rng block so the shared module init stream is unchanged.
+        self.curved_heads = None
+        if head != "euc":
+            channels = (24, 32, 96, 320)
+            head_type = HypPlaneHead if head == "plane" else HypProtoHead
+            self.curved_heads = nn.ModuleList(
+                head_type(groups=c // 8, d=8, hidden=64, in_dim=3 * c)
+                for c in channels)
 
     def _decode(self, a, b, return_aux=False):
         features_a, features_b = self.encoder(a), self.encoder(b)
-        # the TAR may hand back (fused, difference, edges) when an edge head is on
-        result = self.tar(features_a[1:], features_b[1:])
-        difference, tar_edges = None, None
-        if len(result) == 3:
-            tar, difference, tar_edges = result
-        elif len(result) == 2:
-            tar, difference = result
+        # The TAR may hand back (fused, difference, edges) when an edge head is
+        # on; with the optional curved auxiliary heads it returns a 4-tuple
+        # ending in the per-scale (L, u) parts.
+        use_curved_heads = (self.curved_heads is not None and return_aux
+                            and self.training)
+        difference, tar_edges, curved_parts = None, None, None
+        if use_curved_heads:
+            result = self.tar(features_a[1:], features_b[1:], return_parts=True)
+            tar, difference, tar_edges, curved_parts = result
         else:
-            tar = result
+            result = self.tar(features_a[1:], features_b[1:])
+            if len(result) == 3:
+                tar, difference, tar_edges = result
+            elif len(result) == 2:
+                tar, difference = result
+            else:
+                tar = result
         if self.module in ("difference", "manifold"):
             enhanced, auxiliary = self.context(tar, difference,
                                                return_aux=return_aux and self.training)
@@ -86,6 +118,18 @@ class CASANet(nn.Module):
             auxiliary = dict(auxiliary or {})
             merged = list(auxiliary.get("edge_logits") or ())
             auxiliary["edge_logits"] = tuple(list(tar_edges) + merged)
+        if curved_parts is not None:
+            auxiliary = dict(auxiliary or {})
+            curved_logits = []
+            for index, (head, part) in enumerate(
+                    zip(self.curved_heads, curved_parts), start=1):
+                op = getattr(self.tar, f"stage{index}").curved.op
+                logits = head(part, op)
+                curved_logits.append(
+                    logits.reshape(part["L"].shape[0], 1,
+                                   part["L"].shape[-2], part["L"].shape[-1]))
+            auxiliary["curved_head_logits"] = tuple(curved_logits)
+            auxiliary["curved_head_kind"] = self.head_kind
         detail = self.detail(torch.cat((features_a[0], features_b[0]), 1)) if self.detail is not None else None
         return self.decoder.forward_pyramid(enhanced), auxiliary, detail
 
@@ -120,6 +164,8 @@ class CASANet(nn.Module):
         # the edge heads are training-only supervision taps; they never take part
         # in the forward pass of the deployed model, so drop them from the budget
         self.tar.edge_head = None
+        # Auxiliary curved heads are training-only supervision taps as well.
+        self.curved_heads = None
         if hasattr(self.context, "edge_head"):
             self.context.edge_head = None
         return self

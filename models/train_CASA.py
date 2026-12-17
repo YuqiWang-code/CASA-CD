@@ -17,10 +17,21 @@ from dataset.dataset import Dataset
 from dataset import casa_transforms as transforms
 from model.casa_net import CASANet
 from model.edge_supervision import edge_loss, sobel_edge_map
+from model.layers.curved_tar import (
+    GATE_INIT,
+    MAX_SCALE,
+    MIN_SCALE,
+    CurvedTARStage,
+    ParallelCurvedTARStage,
+)
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import THRESHOLDS, ThresholdCounts
 
 PROTOCOL = "casa_pyramid_40k_testselect_heads_detail_v12r3"
+V9_PROTOCOL = "rep_h_v9_curved_tri_v1"
+V9_ALL_PROTOCOL = "rep_h_v9_curved_parallel_all_v1"
+V9_ALL_AUX_PROTOCOL = "rep_h_v9_curved_parallel_all_auxhead_v1"
+CURVED_VARIANTS = ("cg_curved", "cg_curved_all")
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 MEAN = [0.485, 0.456, 0.406] * 2
@@ -33,6 +44,38 @@ DATA_PROTOCOL = dict(
     horizontal_flip_probability=0.5, vertical_flip_probability=0.5,
     quarter_turns=[0, 1, 2, 3], temporal_exchange_probability=0.5,
     independent_photometric_augmentation=False, evaluation_augmentation=False)
+
+
+def protocol_for(tar_variant, head="euc"):
+    if tar_variant == "cg_curved_all":
+        return V9_ALL_AUX_PROTOCOL if head != "euc" else V9_ALL_PROTOCOL
+    if tar_variant == "cg_curved":
+        return V9_PROTOCOL
+    return PROTOCOL
+
+
+def load_curv_calibration(path):
+    """Load per-stage per-group initial curvature scales from calibrate_curved.py."""
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    scales = payload.get("scales")
+    expected = (3, 4, 12, 40)
+    if not isinstance(scales, dict):
+        raise ValueError(f"curvature calibration {path}: missing scales mapping")
+    out = []
+    for index, groups in enumerate(expected, start=1):
+        values = scales.get(f"stage{index}")
+        if not isinstance(values, list) or len(values) != groups:
+            raise ValueError(
+                f"curvature calibration {path}: scales[stage{index}] must have {groups} entries")
+        values = [float(x) for x in values]
+        if any(not (x > 0.0 and x == x) for x in values):
+            raise ValueError(f"curvature calibration {path}: non-positive scale in stage{index}")
+        if any(not (MIN_SCALE <= x <= MAX_SCALE) for x in values):
+            raise ValueError(
+                f"curvature calibration {path}: scale outside "
+                f"[{MIN_SCALE}, {MAX_SCALE}] in stage{index}")
+        out.append(values)
+    return out
 
 
 def loss_function(outputs, target, interior_positive_weight=1.0):
@@ -49,6 +92,19 @@ def loss_function(outputs, target, interior_positive_weight=1.0):
 def guide_loss(logits, target):
     return sum(F.binary_cross_entropy_with_logits(z, F.adaptive_avg_pool2d(target, z.shape[-2:]))
                for z in logits)
+
+
+def curved_head_loss(logits, target):
+    """Deep supervision over the four auxiliary curved-stage heads."""
+    losses = []
+    for z in logits:
+        t = F.adaptive_avg_pool2d(target, z.shape[-2:])
+        bce = F.binary_cross_entropy_with_logits(z, t)
+        out = z.sigmoid()
+        intersection = (out * t).sum()
+        dice = (2 * intersection + 1e-5) / (out.sum() + t.sum() + 1e-5)
+        losses.append(bce + 1 - dice)
+    return torch.stack(losses).mean()
 
 
 def guide_terms(auxiliary, target):
@@ -104,7 +160,7 @@ def edge_terms(auxiliary, target, dilate=1, scales="all"):
 
 def training_losses(outputs, aux, target, guide_weight=None, retrieval_weight=None,
                     interior_positive_weight=1.0, edge_weight=0.0, edge_dilate=1,
-                    edge_scales="all"):
+                    edge_scales="all", head_weight=0.0):
     main = loss_function(outputs, target, interior_positive_weight)
     if "detail_logits" in aux:
         detail = aux["detail_logits"]
@@ -122,7 +178,14 @@ def training_losses(outputs, aux, target, guide_weight=None, retrieval_weight=No
     total = main + scale * auxiliary
     if edges is not None:
         total = total + edge_weight * edges
-    return total, main, auxiliary + (0.0 if edges is None else edge_weight * float(edges.detach()))
+    curved = aux.get("curved_head_logits") if head_weight > 0 else None
+    curved_loss = curved_head_loss(curved, target) if curved is not None else None
+    if curved_loss is not None:
+        total = total + head_weight * curved_loss
+    auxiliary_total = (auxiliary
+                       + (0.0 if edges is None else edge_weight * float(edges.detach()))
+                       + (0.0 if curved_loss is None else head_weight * float(curved_loss.detach())))
+    return total, main, auxiliary_total
 
 
 class SpatialMetrics:
@@ -255,9 +318,16 @@ def context_decay_names(model):
             if name.startswith("context.") and isinstance(layer, (torch.nn.Conv2d, torch.nn.Linear))}
 
 
+def curvature_no_decay_names(model):
+    exempt = {"log_s", "raw_gate_fuse", "raw_beta", "attn_bias"}
+    return {name for name, _ in model.named_parameters()
+            if name.rsplit(".", 1)[-1] in exempt}
+
+
 def make_optimizer(model, encoder_lr_mult=1.0):
-    encoder, body_decay, context_decay, no_decay = [], [], [], []
+    encoder, body_decay, context_decay, no_decay, curvature_no_decay = [], [], [], [], []
     decay_names = context_decay_names(model)
+    curvature_names = curvature_no_decay_names(model)
     for name, parameter in model.named_parameters():
         if name.startswith("encoder."):
             encoder.append(parameter)
@@ -265,6 +335,8 @@ def make_optimizer(model, encoder_lr_mult=1.0):
             context_decay.append(parameter)
         elif name.startswith("context."):
             no_decay.append(parameter)
+        elif name in curvature_names:
+            curvature_no_decay.append(parameter)
         else:
             body_decay.append(parameter)
     groups = [dict(params=encoder, weight_decay=1e-4, lr_scale=encoder_lr_mult,
@@ -275,7 +347,41 @@ def make_optimizer(model, encoder_lr_mult=1.0):
                    group_name="context_decay", decoupled_weight_decay=True),
               dict(params=no_decay, weight_decay=0.0, lr_scale=1.0,
                    group_name="context_no_decay", decoupled_weight_decay=False)]
+    if curvature_no_decay:
+        groups.append(dict(params=curvature_no_decay, weight_decay=0.0, lr_scale=1.0,
+                           group_name="curvature_no_decay", decoupled_weight_decay=False))
     return torch.optim.Adam(groups, lr=5e-4, betas=(0.9, 0.99), eps=1e-8)
+
+
+def curved_parameter_state(model):
+    """Current per-group curvature s_g and parallel gates for curved stages."""
+    if getattr(model, "tar_variant", None) not in CURVED_VARIANTS:
+        return {}
+    state = {}
+    for index in range(1, 5):
+        stage = getattr(model.tar, f"stage{index}")
+        if isinstance(stage, ParallelCurvedTARStage):
+            curved = stage.curved
+        elif isinstance(stage, CurvedTARStage):
+            curved = stage
+        else:
+            continue
+        entry = dict(scales=[float(x) for x in curved.op.get_scale().detach().cpu().reshape(-1)])
+        if isinstance(stage, ParallelCurvedTARStage):
+            entry["gates"] = {key: float(value) for key, value in stage.gate_values().items()}
+        state[f"stage{index}"] = entry
+    return state
+
+
+def curved_feature_diagnostics(model, pre_feats, post_feats):
+    """Add branch RMS diagnostics on one real probe batch."""
+    state = curved_parameter_state(model)
+    for index in range(1, 5):
+        stage = getattr(model.tar, f"stage{index}")
+        if isinstance(stage, (CurvedTARStage, ParallelCurvedTARStage)):
+            state[f"stage{index}"]["branch_rms"] = stage.branch_statistics(
+                pre_feats[index - 1], post_feats[index - 1])
+    return state
 
 
 def update_learning_rate(optimizer, scheduled_base_lr):
@@ -295,10 +401,11 @@ def save_checkpoint(value, path):
     temporary.replace(path)
 
 
-def restore_training_state(checkpoint, model, optimizer, actual_steps, train_batches):
+def restore_training_state(checkpoint, model, optimizer, actual_steps, train_batches,
+                           protocol=PROTOCOL):
     manifest = checkpoint["manifest"]
     epoch, step = checkpoint["epoch"], checkpoint["step"]
-    if (manifest["protocol"] != PROTOCOL or manifest["module"] != model.module or
+    if (manifest["protocol"] != protocol or manifest["module"] != model.module or
             manifest["actual_steps"] != actual_steps or step != epoch * train_batches or
             manifest["encoder_lr_mult"] != optimizer.param_groups[0]["lr_scale"] or
             not 0 <= step <= actual_steps):
@@ -393,8 +500,30 @@ def main():
     parser.add_argument("--guide-weight", type=float)
     parser.add_argument("--retrieval-weight", type=float)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--tar-variant", choices=("reparam", "plain", "diff", "spp", "spp1", "cg"),
+    parser.add_argument("--tar-variant", choices=("reparam", "plain", "diff", "spp", "spp1", "cg",
+                                                 "cg_curved", "cg_curved_all"),
                         default="reparam")
+    parser.add_argument("--curvature", choices=("learn", "fixed"), default="learn",
+                        help="cg_curved/cg_curved_all: learn or fix the per-group curvature scale s_g")
+    parser.add_argument("--curv-attn", choices=("uniform", "hyp", "euc"), default="uniform",
+                        help="curved variants S branch attention: uniform mean, hyperbolic distance or Euclidean control")
+    parser.add_argument("--curv-h-mode", choices=("cyclic", "reverse", "commutator", "both"), default="cyclic",
+                        help="curved variants H branch: ordered cyclic holonomy or control")
+    parser.add_argument("--curv-scale", type=float, default=0.25,
+                        help="curved variants: initial per-group curvature scale s_0")
+    parser.add_argument("--curv-calibration", type=Path, default=None,
+                        help="JSON from calibrate_curved.py with per-stage/group initial scales")
+    parser.add_argument("--curv-branches", default="TSH",
+                        help="curved variants enabled operator branches, subset of TSH "
+                             "(default TSH; e.g. SH disables T for ablation)")
+    parser.add_argument("--curv-gate-init", type=float, default=GATE_INIT,
+                        help="cg_curved_all per-scale fusion gate logit init (default -4.0)")
+    parser.add_argument("--head", choices=("euc", "plane", "proto"), default="euc",
+                        help="euc: shared decoder head; plane/proto: add auxiliary "
+                             "curved-stage heads (requires --tar-variant cg_curved_all)")
+    parser.add_argument("--head-weight", type=float, default=0.1,
+                        help="auxiliary curved-head deep-supervision weight (only used "
+                             "when --head != euc)")
     parser.add_argument("--decoder-variant", choices=("reparam", "plain", "none"), default="reparam")
     parser.add_argument("--selection-split", choices=("test", "val"), default="test")
     parser.add_argument("--edge-weight", type=float, default=0.0,
@@ -410,12 +539,36 @@ def main():
     parser.add_argument("--prototype-pooling", choices=("euclidean", "lorentz"), default="euclidean",
                         help="where the class prototypes are averaged: tangent space or on the manifold")
     args = parser.parse_args()
+    protocol = protocol_for(args.tar_variant, args.head)
+    curv_scales = None
+    if args.curv_calibration is not None:
+        if args.tar_variant not in CURVED_VARIANTS:
+            parser.error("--curv-calibration requires --tar-variant cg_curved or cg_curved_all")
+        try:
+            curv_scales = load_curv_calibration(args.curv_calibration)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    if args.curv_scale <= 0:
+        parser.error("curvature scale must be positive")
+    if args.curv_branches not in ("TSH", "TS", "TH", "SH", "T", "S", "H"):
+        parser.error("--curv-branches must be a non-empty subset of TSH")
+    if not math.isfinite(args.curv_gate_init):
+        parser.error("--curv-gate-init must be finite")
+    if args.head_weight < 0:
+        parser.error("head weight must be nonnegative")
+    if args.head != "euc":
+        if args.tar_variant != "cg_curved_all":
+            parser.error("--head plane/proto requires --tar-variant cg_curved_all")
+        if args.head_weight <= 0:
+            parser.error("--head-weight must be positive when --head != euc")
     if args.interior_positive_weight < 1:
         parser.error("interior positive weight must be at least 1")
     if args.edge_weight < 0:
         parser.error("edge weight must be non-negative")
-    if args.edge_weight > 0 and args.tar_variant not in ("cg",) and args.module not in ("manifold", "difference"):
-        parser.error("edge supervision needs an edge head: use --tar-variant cg or --module manifold")
+    if args.edge_weight > 0 and args.tar_variant not in (
+            "cg", "cg_curved", "cg_curved_all") and args.module not in ("manifold", "difference"):
+        parser.error("edge supervision needs an edge head: use --tar-variant cg/cg_curved/cg_curved_all "
+                     "or --module manifold")
     weights = auxiliary_weights(args.module, args.guide_weight, args.retrieval_weight)
     if weights["guide"] <= 0 or weights["geometric_retrieval"] < 0:
         parser.error("guide weight must be positive and retrieval weight nonnegative")
@@ -423,7 +576,8 @@ def main():
         parser.error("retrieval supervision requires the matched H/E or difference context")
     if args.context_heads != 1 and args.module not in ("hyperbolic", "matched", "difference", "manifold"):
         parser.error("multihead ablation requires the matched H/E or difference context")
-    if args.module in ("difference", "manifold") and args.tar_variant not in ("spp", "spp1", "diff", "cg"):
+    if args.module in ("difference", "manifold") and args.tar_variant not in (
+            "spp", "spp1", "diff", "cg", "cg_curved", "cg_curved_all"):
         parser.error("the difference context needs --tar-variant spp")
     torch.set_num_threads(4)
     random.seed(args.seed)
@@ -457,12 +611,44 @@ def main():
                     kv_hierarchy=args.kv_hierarchy, freeze_tau=args.freeze_tau,
                     edge_supervision=args.edge_weight > 0,
                     edge_detach=args.edge_detach,
-        prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate).to(device)
+                    prototype_pooling=args.prototype_pooling, aggregate_mode=args.aggregate,
+                    head=args.head,
+                    curvature=args.curvature, curv_attn=args.curv_attn,
+                    curv_h_mode=args.curv_h_mode, curv_scale=args.curv_scale,
+                    curv_scales=curv_scales, curv_branches=args.curv_branches,
+                    curv_gate_init=args.curv_gate_init).to(device)
+    calibrated = args.curv_calibration is not None
+    if args.tar_variant in CURVED_VARIANTS and not calibrated:
+        print("[CURV-WARNING] no --curv-calibration; using default curvature scale(s). "
+              "Calibrate per-stage/per-group on train with calibrate_curved.py first.",
+              flush=True)
     optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     identity = source_files()
-    manifest = dict(protocol=PROTOCOL, module=args.module, seed=args.seed,
+    manifest = dict(protocol=protocol, module=args.module, seed=args.seed,
                     tar_variant=args.tar_variant, decoder_variant=args.decoder_variant,
+                    curvature=args.curvature if args.tar_variant in CURVED_VARIANTS else "not_used",
+                    curv_attn=args.curv_attn if args.tar_variant in CURVED_VARIANTS else "not_used",
+                    curv_h_mode=args.curv_h_mode if args.tar_variant in CURVED_VARIANTS else "not_used",
+                    curv_scale=args.curv_scale if args.tar_variant in CURVED_VARIANTS else None,
+                    curv_calibration=(str(args.curv_calibration)
+                                      if args.curv_calibration is not None else None),
+                    curv_calibration_status=("calibrated" if calibrated
+                                             else ("default_uncalibrated"
+                                                   if args.tar_variant in CURVED_VARIANTS
+                                                   else "not_used")),
+                    curv_scales=curv_scales,
+                    curv_branches=(args.curv_branches
+                                   if args.tar_variant in CURVED_VARIANTS else "not_used"),
+                    curv_gate_init=(args.curv_gate_init
+                                    if args.tar_variant == "cg_curved_all" else None),
+                    curv_gate=(f"sigmoid_{args.curv_gate_init}_scalar_per_scale_for_fused_pre_and_delta"
+                               if args.tar_variant == "cg_curved_all" else "not_used"),
+                    curvature_initial=curved_parameter_state(model),
+                    head=args.head,
+                    head_weight=args.head_weight if args.head != "euc" else 0.0,
+                    curved_head_scope=("auxiliary_on_curved_stage_parts"
+                                       if args.head != "euc" else "not_used"),
                     context_seed=args.context_seed,
                     loader_randomness="independent seeded sampler/worker generators",
                     train_loader_seed=args.seed, evaluation_loader_seed=args.seed+1,
@@ -475,6 +661,8 @@ def main():
                     context_other_weight_decay=0.0,
                     context_projection_decay_parameters=[n for n, _ in model.named_parameters()
                                                          if n in context_decay_names(model)],
+                    curvature_no_decay_parameters=[n for n, _ in model.named_parameters()
+                                                   if n in curvature_no_decay_names(model)],
                     optimizer_groups=[dict(name=g["group_name"], lr_scale=g["lr_scale"],
                                            weight_decay=g["weight_decay"], lr=g["lr"],
                                            decoupled_weight_decay=g["decoupled_weight_decay"])
@@ -498,7 +686,11 @@ def main():
                                           detach=args.edge_detach,
                                           objective="sobel_edge_map_bce_plus_dice",
                                           source=("tar_cg_change_evidence" if args.tar_variant == "cg"
-                                                  else "retrieval_writback")),
+                                                  else ("tar_curved_parallel_change_evidence"
+                                                        if args.tar_variant == "cg_curved_all"
+                                                        else ("tar_curved_change_evidence"
+                                                              if args.tar_variant == "cg_curved"
+                                                              else "retrieval_writback")))),
                     guide_objective=GUIDE_OBJECTIVE if args.module in ("hyperbolic", "matched", "difference", "manifold") else "raw_area_bce",
                     guide_effective_coefficients=guide_effective_coefficients(args.module, weights["guide"]),
                     query_key_head_dim=model.context.qk.out_channels // model.context.heads if args.module != "none" else 0,
@@ -554,14 +746,18 @@ def main():
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         for name in ("seed", "context_seed", "compression_reassignment", "auxiliary_weights", "guide_objective",
                      "interior_positive_weight", "context_heads", "detail_head", "detail_target",
-                     "tar_variant", "decoder_variant",
+                     "tar_variant", "decoder_variant", "curvature", "curv_attn",
+                     "curv_h_mode", "curv_scale", "curv_scales", "curv_calibration",
+                     "curv_calibration_status", "curv_branches", "curv_gate_init",
+                     "curv_gate", "head", "head_weight",
                      "selection_split", "dataset", "batch_size", "validation_threshold_grid",
                      "support", "kv_hierarchy", "freeze_tau", "edge_supervision", "prototype_pooling"):
             stored = checkpoint["manifest"].get(name, manifest[name])
             if stored != manifest[name]:
                 raise RuntimeError(f"checkpoint training configuration differs: {name}")
         start_epoch, step, restored_rng = restore_training_state(
-            checkpoint, model, optimizer, actual_steps, len(train_loader))
+            checkpoint, model, optimizer, actual_steps, len(train_loader),
+            protocol=protocol)
         best_f1, best_epoch = checkpoint["best_f1"], checkpoint["best_epoch"]
         best_weights = checkpoint["best_state_dict"]
         manifest = dict(checkpoint["manifest"])
@@ -584,20 +780,33 @@ def main():
                                                               str_dim=64, context_heads=args.context_heads,
                                                               tar_variant=args.tar_variant,
                                                               decoder_variant=args.decoder_variant,
+                                                              curvature=manifest["curvature"],
+                                                              curv_attn=manifest["curv_attn"],
+                                                              curv_h_mode=manifest["curv_h_mode"],
+                                                              curv_scale=manifest["curv_scale"],
+                                                              curv_scales=manifest["curv_scales"],
+                                                              curv_calibration=manifest["curv_calibration"],
+                                                              curv_calibration_status=manifest["curv_calibration_status"],
+                                                              curv_branches=manifest["curv_branches"],
+                                                              curv_gate_init=manifest["curv_gate_init"],
+                                                              curv_gate=manifest["curv_gate"],
+                                                              head=manifest["head"],
+                                                              head_weight=manifest["head_weight"],
+                                                              curved_head_scope=manifest["curved_head_scope"],
                                                               selection_split=args.selection_split,
                                                               detail_head=args.detail_head,
                                                               support=args.support,
                                                               kv_hierarchy=args.kv_hierarchy,
                                                               freeze_tau=args.freeze_tau,
                                                               kv_tokens=manifest["kv_tokens"]), indent=2), encoding="utf-8")
-    evaluation_manifest = dict(protocol=PROTOCOL, deploy_verification=DEPLOY_POLICY,
+    evaluation_manifest = dict(protocol=protocol, deploy_verification=DEPLOY_POLICY,
                                tolerance=2e-4, source_files=identity, continuation=continuation,
                                selection_split=args.selection_split,
                                independent_test=args.selection_split == "val", calibration_split="val",
                                test_backend="training settings restored after fold verification")
     (args.output_dir / "evaluation_manifest.json").write_text(
         json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
-    print(f"[PROTOCOL-VERSION] {PROTOCOL}", flush=True)
+    print(f"[PROTOCOL-VERSION] {protocol}", flush=True)
     print(f"[GUIDE-OBJECTIVE] {manifest['guide_objective']}", flush=True)
     print(f"[CONFIG] {json.dumps(manifest)}", flush=True)
     print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
@@ -620,7 +829,8 @@ def main():
             loss, main_loss, auxiliary_loss = training_losses(
                 outputs, auxiliary, target, weights["guide"], weights["geometric_retrieval"],
                 args.interior_positive_weight, args.edge_weight, args.edge_dilate,
-                args.edge_scales)
+                args.edge_scales,
+                args.head_weight if args.head != "euc" else 0.0)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}")
             if step % len(train_loader) == 0:
@@ -655,6 +865,9 @@ def main():
         print(f"Epoch {epoch}/{epochs} | Loss={eval_loss:.6f} | Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | Kappa={score['Kappa']:.6f} | t={time.time()-tick:.1f}s", flush=True)
         if model.context.geometry != "none":
             print(f"[MODULE-DIAG] {json.dumps(model.diagnostics())}", flush=True)
+        curved_state = curved_parameter_state(model)
+        if curved_state:
+            print(f"[CURVED-DIAG] {json.dumps(curved_state)}", flush=True)
         print(f"[SPATIAL-DIAG] {json.dumps(dict(epoch=epoch, split=args.selection_split, **spatial))}", flush=True)
         improved = score["F1"] >= best_f1
         if improved:
@@ -676,11 +889,28 @@ def main():
     (args.output_dir / "auxiliary_validation.json").write_text(json.dumps(dict(
         best_epoch=best_epoch, last_epoch=epochs-1, best=best_auxiliary, last=last_auxiliary,
         auxiliary_weights=weights,
+        head=args.head,
+        head_weight=args.head_weight if args.head != "euc" else 0.0,
+        curved_head_scope=manifest["curved_head_scope"],
         edge_supervision=manifest["edge_supervision"],
         guide_objective=manifest["guide_objective"],
         guide_effective_coefficients=manifest["guide_effective_coefficients"]), indent=2), encoding="utf-8")
     image, _ = next(iter(val_loader))
     image = image[:1].to(device).float()
+    curved_probe = None
+    if args.tar_variant in CURVED_VARIANTS:
+        model.eval()
+        with torch.no_grad():
+            pre_feats = model.encoder(image[:, :3])[1:]
+            post_feats = model.encoder(image[:, 3:])[1:]
+            curved_probe = curved_feature_diagnostics(model, pre_feats, post_feats)
+        (args.output_dir / "curved_diagnostics.json").write_text(
+            json.dumps(curved_probe, indent=2), encoding="utf-8")
+        manifest["curved_parameters_final"] = curved_parameter_state(model)
+        manifest["curved_probe"] = curved_probe
+        (args.output_dir / "run_manifest.json").write_text(
+            json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"[CURVED-PROBE] {json.dumps(curved_probe)}", flush=True)
     deploy, deployment = verify_deployment(model, image)
     difference, disagreement = deployment["max_diff"], deployment["binary_disagreement"]
     (args.output_dir / "deploy_check.json").write_text(json.dumps(deployment, indent=2), encoding="utf-8")
@@ -706,15 +936,21 @@ def main():
                  batch_size=args.batch_size, threshold=.5, images=len(table),
                  list_entries=len(list_lines), list_path=str(list_path),
                  list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
-                 protocol=PROTOCOL, seed=args.seed, selection_split=args.selection_split)
+                 protocol=protocol, seed=args.seed, selection_split=args.selection_split)
         print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
               f"(list {len(list_lines)} entries)", flush=True)
     (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
         selection_split=args.selection_split, calibration_split="val", best_epoch=best_epoch,
         validation=calibration, test_calibrated=secondary.curve()[0]), indent=2), encoding="utf-8")
     deploy_params = sum(p.numel() for p in deploy.parameters()) / 1e6
-    result = dict(protocol=PROTOCOL, module=args.module, metrics=score, best_epoch=best_epoch,
+    result = dict(protocol=protocol, module=args.module, metrics=score, best_epoch=best_epoch,
                   selection_split=args.selection_split,
+                  head=args.head,
+                  head_weight=args.head_weight if args.head != "euc" else 0.0,
+                  curved_head_scope=manifest["curved_head_scope"],
+                  curved_parameters=curved_parameter_state(model),
+                  curved_probe=curved_probe,
+                  curvature_initial=manifest.get("curvature_initial", {}),
                   independent_test=args.selection_split == "val", best_selection_f1=best_f1,
                   last_val_f1=last_val_score['F1'], calibration_split="val",
                   test_threshold=.5, test_calibrated=secondary.curve()[0],
