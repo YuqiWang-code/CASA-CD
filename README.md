@@ -1,6 +1,6 @@
 # CASA-CD
 
-普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-MinorGoal / Run7**（协议 `casa_minor_run7_manifold_pooling_v1`：`--tar-variant cg` + `--module manifold`，Lorentz 原型池化 + 去掉 TAR 的 `β` 缩放），`models/` 于 2026-12-02 用 `git checkout a3e839d -- models` 恢复为该轮的 46 文件代码树。
+普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run1**（协议 `casa_dualstream_run1_v1`：共享投影的严格对称/反对称差分分解、仅 Δ 跨尺度传播、448 原型双流双曲上下文、每尺度 `Conv1x1([M';Δ'])` + DCR；`--module dualstream --decoder dcr`）。`models/` 已清理为只保留 DualStream 的干净代码树（提交 `8269647`），上一轮 CASA-MinorGoal / Run7 保留在 git 历史 `9387821`/`a3e839d` 中。
 
 CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)，其 `train_scripts/`、`tools/` 目录仅作归档，不能对当前 `models/` 直接运行（模型需从 `392f2db` 取回）。
 
@@ -16,8 +16,8 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 | 内容 | 位置 |
 |---|---|
-| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py` |
-| 各轮实验矩阵与调度 | [train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
+| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前为 DualStream 干净版本，见 [models/README.md](models/README.md) 与 [Run1 设计](docs/temporary/CASA-DualStream_Run1_models改造设计.md)） |
+| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（当前）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
 | 服务器与环境 | [.codex/STATE.md](.codex/STATE.md)、[.codex/SERVER.md](.codex/SERVER.md)、`.codex/status.py` |
 | 指标、曲线、冻结源码 | `outputs/<tag>/<Run>/`，[指标表](docs/experiment_metrics.xlsx)、[TXT 快照](docs/temporary/) |
 | 下载 / 汇表 / 导出工具 | [tools/](tools/) |
@@ -25,7 +25,24 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 代码仓库 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器 RSML-3。工作约定见 [AGENTS.md](AGENTS.md)。
 
-## 当前主线：CASA-MinorGoal / Run7
+## 当前主线：CASA-DualStream / Run1（进行中）
+
+- 设计：[CASA-DualStream_Run1_models改造设计.md](docs/temporary/CASA-DualStream_Run1_models改造设计.md)（实现结果见 §13）；模型说明：[models/README.md](models/README.md)。
+- 模型：`DualStream` = 对称/反对称分解 `T,Δ` → Δ 跨尺度传播 → 双流双库（448 原型，欧氏值 + 双曲几何 logits）→ 每尺度 `Conv1x1([M';Δ'])` → DCR；消融 `--module {dualstream,encoder}`、`--decoder {dcr,plain}`。
+- 四臂 × 两数据集（SYSU-CD-256、LEVIR-CD-256，seed 2334，val 选模）共 8 个任务，协议 `casa_dualstream_run1_v1`，脚本在 [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)，结果目录 `outputs/CASA-DualStream/Run1/<ARM>/<DATASET>/`。
+
+| 臂 | `--module` | `--decoder` | trainable / deploy |
+|---|---|---|---:|
+| FULL | dualstream | dcr | 2,004,731 / 1,967,152 |
+| WO_DUALSTREAM | encoder | dcr | 1,953,740 / 1,916,161 |
+| WO_DCR | dualstream | plain | 1,923,184 / 1,923,184 |
+| BASE | encoder | plain | 1,872,193 / 1,872,193 |
+
+- 状态（2026-12-17）：本地与服务器预检通过（双测试、四臂 smoke、fold maxdiff ≤ 2.98e-7、binary=0），runtime 已按 SHA-256 快照到服务器并核验 readiness；pipeline 已在服务器 GPU1 启动排队，当前等待其他用户释放显存后再跑 8 个任务。结果待跑完后更新本表与 TXT/Excel 快照。
+
+## 上一轮基线：CASA-MinorGoal / Run7（历史）
+
+> 以下为 2026-12-02 的上一轮基线结果，对应代码保留在 git 历史 `9387821`；当前 `models/` 已切换为 DualStream 干净树。
 
 把类条件池化从"先在切空间求均值、再 lift"改为"先 lift 到 Lorentz、再求 Klein 加权重心"（K 与 V 都走这条路），并删掉 TAR 中 `β·D_s` 的可学习缩放。两处都是零参数增量（流形池化是纯几何操作，删 β 让每个 `cg` 臂少 4 个参数）。
 

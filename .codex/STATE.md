@@ -1,3 +1,13 @@
+## 2026-12-17 19:48 · CASA-DualStream / Run1 干净实现、预检通过并启动服务器 GPU1 队列
+
+- 用户要求：把 `models/` 清理成只保留 CASA-DualStream 的干净简洁版本（删除旧 Run7/STRAC 代码与无用开关），补测试并在本地/服务器预检，之后在服务器 GPU1 启动 4 臂 × 2 数据集（SYSU-CD-256、LEVIR-CD-256）共 8 个任务，更新根 README 并推送 GitHub。
+- 代码与提交：`8269647`（`Clean models to CASA-DualStream Run1 with training scripts`）；`models/` 现仅保留 DualStream 模型、训练/测试与数据脚本。协议 `casa_dualstream_run1_v1`，`--module {dualstream,encoder}`、`--decoder {dcr,plain}`、`--selection-split` 默认 `val`。四臂 train/deploy 参数（M）：FULL 2.004731/1.967152、WO_DUALSTREAM 1.953740/1.916161、WO_DCR 1.923184/1.923184、BASE 1.872193/1.872193。
+- 文档：新增 `docs/temporary/CASA-DualStream_Run1_models改造设计.md`（§13 记录最终实现与四臂）；重写 `models/README.md`、`models/SOURCES.md`；根 `README.md` 已增加当前主线与四臂表，原 Run7 小节改为上一轮历史基线。
+- 本地预检：`models/test_CASA.py`、`models/test_data_pipeline.py` 均 PASS；四臂 deploy fold maxdiff ≤2.98e−7、binary=0；训练器 synthetic 1-step 冒烟通过并生成 `TEST RESULTS`/`per_image_cm.npz`/`deploy_check.json`。
+- 服务器：runtime 已由 `bootstrap.py` 打包到 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run1/runtime`（28 文件 SHA-256 清单，base commit `8269647`）；远端 `prepare.py --fold-device cpu` 通过（validate、双测试、四臂 smoke、fold maxdiff ≤2.38e−7、binary=0，写入 readiness）。
+- 启动：pipeline PID `2108766`（脚本目录 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run1/runtime/train_scripts/CASA-DualStream/Run1`，日志 `.../pipeline.log`，状态 `.../pipeline_status.json`，协议 `casa_dualstream_run1_v1`，8 个任务：SYSU 四臂后 LEVIR 四臂，GPU1）。启动时 GPU1 被他人任务占用（约 25.2 GiB/32.6 GiB，剩余显存不足以容纳最小 10000 MiB 预留）；pipeline 处于 running 排队状态，待显存释放后自动开跑；active={}、completed=[]、failed=[]。未动任何他人进程。
+- 待办：监控 `pipeline_status.json`；跑完后在 `outputs/CASA-DualStream/Run1/` 下执行 `collect_results.py`/`compare.py` 并按约定更新根 README、指标表与 TXT 快照；本地临时预检目录与纳入提交前的无关工作区改动需保持不动。
+
 ## 2026-12-17 16:35 · CurvedTriOp Run1 停训、models/ 回退 Run7 与服务器清理
 
 - 用户决定：停掉服务器上本项目进程（不动他人），`models/` 回退到 CASA-MinorGoal / Run7（`0752b0f`，46 文件），CurvedTriOp 该轮停训归档。
