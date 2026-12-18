@@ -41,7 +41,7 @@ python models/test_CASA.py
 python models/test_data_pipeline.py
 ```
 
-训练、验证与结果收纳脚本统一位于 `train_scripts/CASA-DualStream/Run1/`；本轮结果快照生成后放入 `docs/temporary/models_and_metrics_CASA-DualStream_Run1/`。旧 Run7 对照口径见 git 历史与 `docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/`。
+训练、验证与结果收纳脚本统一位于 `train_scripts/CASA-DualStream/Run1/`；本轮已完成 8/8 任务，指标与代码快照在 `docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt`，结果与结论见根 `README.md`。旧 Run7 对照口径见 git 历史与 `docs/temporary/models_and_metrics_CASA-MinorGoal_Run7/`。
 
 ## 参数速查（训练 / 部署，M）
 

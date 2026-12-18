@@ -1,6 +1,6 @@
 # CASA-CD
 
-普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run1**（协议 `casa_dualstream_run1_v1`：共享投影的严格对称/反对称差分分解、仅 Δ 跨尺度传播、448 原型双流双曲上下文、每尺度 `Conv1x1([M';Δ'])` + DCR；`--module dualstream --decoder dcr`）。`models/` 已清理为只保留 DualStream 的干净代码树（提交 `8269647`），上一轮 CASA-MinorGoal / Run7 保留在 git 历史 `9387821`/`a3e839d` 中。
+普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run1**（协议 `casa_dualstream_run1_v1`：共享投影的严格对称/反对称差分分解、仅 Δ 跨尺度传播、448 原型双流双曲上下文、每尺度 `Conv1x1([M';Δ'])` + DCR；`--module dualstream --decoder dcr`）。`models/` 已清理为只保留 DualStream 的干净代码树（提交 `8269647`），上一轮 CASA-MinorGoal / Run7 保留在 git 历史 `9387821`/`a3e839d` 中。Run1 的 8/8 任务已完成：**DCR 是主要增益来源；DualStream 未显示与 DCR 叠加的独立收益**（详见下文）。
 
 CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)，其 `train_scripts/`、`tools/` 目录仅作归档，不能对当前 `models/` 直接运行（模型需从 `392f2db` 取回）。
 
@@ -25,11 +25,11 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 代码仓库 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器 RSML-3。工作约定见 [AGENTS.md](AGENTS.md)。
 
-## 当前主线：CASA-DualStream / Run1（进行中）
+## 当前主线：CASA-DualStream / Run1（已完成，2026-12-18）
 
 - 设计：[CASA-DualStream_Run1_models改造设计.md](docs/temporary/CASA-DualStream_Run1_models改造设计.md)（实现结果见 §13）；模型说明：[models/README.md](models/README.md)。
 - 模型：`DualStream` = 对称/反对称分解 `T,Δ` → Δ 跨尺度传播 → 双流双库（448 原型，欧氏值 + 双曲几何 logits）→ 每尺度 `Conv1x1([M';Δ'])` → DCR；消融 `--module {dualstream,encoder}`、`--decoder {dcr,plain}`。
-- 四臂 × 两数据集（SYSU-CD-256、LEVIR-CD-256，seed 2334，val 选模）共 8 个任务，协议 `casa_dualstream_run1_v1`，脚本在 [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)，结果目录 `outputs/CASA-DualStream/Run1/<ARM>/<DATASET>/`。
+- 四臂 × 两数据集（SYSU-CD-256、LEVIR-CD-256，seed 2334，val 选模，`independent_test=true`，主阈值 0.5）共 8 个任务全部完成，协议 `casa_dualstream_run1_v1`，脚本在 [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)，结果目录 `outputs/CASA-DualStream/Run1/<ARM>/<DATASET>/`。
 
 | 臂 | `--module` | `--decoder` | trainable / deploy |
 |---|---|---|---:|
@@ -38,7 +38,33 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 | WO_DCR | dualstream | plain | 1,923,184 / 1,923,184 |
 | BASE | encoder | plain | 1,872,193 / 1,872,193 |
 
-- 状态（2026-12-17）：本地与服务器预检通过（双测试、四臂 smoke、fold maxdiff ≤ 2.98e-7、binary=0），runtime 已按 SHA-256 快照到服务器并核验 readiness；pipeline 已在服务器 GPU1 启动排队，当前等待其他用户释放显存后再跑 8 个任务。结果待跑完后更新本表与 TXT/Excel 快照。
+### Run1 结果（test，val 选模）
+
+| 臂 | 数据集 | F1 (%) | R / P (%) | OA (%) | IoU (%) | Kappa (%) | val 校准 F1 @τ | best epoch |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| FULL | SYSU-CD-256 | 80.17 | 78.30 / 82.15 | 90.87 | 66.91 | 74.25 | 80.33 @0.295 | 32 |
+| WO_DUALSTREAM | SYSU-CD-256 | **82.16** | 80.09 / 84.34 | 91.80 | 69.72 | 76.84 | 82.52 @0.300 | 7 |
+| WO_DCR | SYSU-CD-256 | 75.83 | 73.31 / 78.54 | 88.98 | 61.07 | 68.71 | 76.05 @0.325 | 33 |
+| BASE | SYSU-CD-256 | 73.01 | 68.15 / 78.61 | 88.12 | 57.49 | 65.44 | 74.10 @0.245 | 17 |
+| FULL | LEVIR-CD-256 | **90.59** | 89.83 / 91.36 | 99.05 | 82.80 | 90.09 | 90.59 @0.545 | 166 |
+| WO_DUALSTREAM | LEVIR-CD-256 | 90.52 | 89.49 / 91.58 | 99.05 | 82.69 | 90.02 | 90.52 @0.480 | 148 |
+| WO_DCR | LEVIR-CD-256 | 89.40 | 88.26 / 90.57 | 98.93 | 80.83 | 88.84 | 89.40 @0.500 | 162 |
+| BASE | LEVIR-CD-256 | 88.25 | 86.49 / 90.09 | 98.83 | 78.97 | 87.63 | 88.26 @0.480 | 152 |
+
+配对差值（左 − 右，pp；同轮同 seed，仅点估计）：
+
+| 对比 | SYSU-CD-256 | LEVIR-CD-256 |
+|---|---:|---:|
+| DCR at encoder（WO_DUALSTREAM − BASE） | +9.154 | +2.274 |
+| DCR at DualStream（FULL − WO_DCR） | +4.342 | +1.189 |
+| DualStream at plain（WO_DCR − BASE） | +2.825 | +1.149 |
+| DualStream at DCR（FULL − WO_DUALSTREAM） | −1.987 | +0.064 |
+
+- **DCR 是主要增益来源**：在 encoder 上加入 DCR 两库分别 +9.15 / +2.27 pp，在 DualStream 上加入 DCR +4.34 / +1.19 pp，方向两库一致；部署仅增加 43,968 参数（训练 +81,547）。
+- **DualStream 在当前结果中不能证明有效/可叠加**：plain decoder 下比 BASE +2.83 / +1.15 pp，但已有 DCR 时比 WO_DUALSTREAM −1.99 / +0.06 pp；SYSU 上 FULL 为 80.17，低于不带 DualStream 的 82.16，LEVIR 上两者基本持平（90.59 vs 90.52）。收益依赖 decoder，未通过“独立有效且可叠加”的判定。
+- **尚未达到研究目标且低于上一轮参考**：本轮最好点仍低于目标（SYSU ≥ 84、LEVIR ≥ 92）；与 Run7（`TAR_HRA` 83.02 / 90.71，不同代码/协议，仅跨轮参考）相比，SYSU 与 LEVIR 均未提升。结论只针对本轮单 seed（seed 2334）与 val 选模口径，无多 seed 误差条或显著性检验；每任务 val 选最优 epoch 后 test 复测，test 不参与选模。
+- **部署折叠**：8 任务 `strict_fp32_fold_v1` 最大输出差 ≤ 1.04e-6（容差 2e-4），二值预测差为 0。val 校准阈值只带来小幅 F1 变化，不改变上述排序结论。
+- **产物**：指标表 [docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)、本轮 TXT 快照 [models_and_metrics_CASA-DualStream_Run1.txt](docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt)、[comparison.md](outputs/CASA-DualStream/Run1/comparison.md)；训练/比较/汇表脚本见 [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)。服务器当前无本项目训练的残留进程，GPU1 已空闲。
 
 ## 上一轮基线：CASA-MinorGoal / Run7（历史）
 

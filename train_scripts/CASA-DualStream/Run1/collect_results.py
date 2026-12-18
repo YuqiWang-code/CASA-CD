@@ -30,7 +30,10 @@ def main():
     if not args.skip_excel:
         run([sys.executable, "tools/extract_metrics_to_excel.py"])
     if not args.skip_snapshot:
-        run([sys.executable, "tools/models_to_txt.py", "--tag", TAG, "--run", RUN])
+        snapshot = REPO / "docs" / "temporary" / TAG / RUN / f"models_and_metrics_{TAG}_{RUN}.txt"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        run([sys.executable, "tools/models_to_txt.py", "--tag", TAG, "--run", RUN,
+             "--out", str(snapshot)])
     print(f"[COLLECTED] {local_root}")
 
 

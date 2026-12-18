@@ -1,7 +1,7 @@
 # CASA-DualStream / Run1：`models/` 双流解耦与双曲原型检索改造设计
 
 - **日期**：2026-12-17
-- **状态**：已实现并通过本地预检（2026-12-17）；实现结果与下文早期草案的差异以 §13 和实际代码为准
+- **状态**：已实现、通过本地预检并完成服务器 Run1 实验（2026-12-18，8/8）；实现结果与下文早期草案的差异以 §13 和实际代码为准
 - **代码基线**：实施前 HEAD `9387821`（`Rollback models to CASA-MinorGoal Run7 and archive CurvedTriOp Run1`）；随后按本设计将 `models/` 清理重写为干净简洁的 DualStream 版本（协议 `casa_dualstream_run1_v1`），旧 Run7/STRAC 代码保留在 git 历史
 - **版本名称**：**CASA-DualStream / Run1**
 - **代码/协议短名**：`DualStream-v1` / `casa_dualstream_run1_v1`
@@ -13,7 +13,7 @@
 > - 训练脚本：`train_scripts/CASA-DualStream/Run1/`
 > - 训练、验证、调度与结果收纳脚本统一在 `train_scripts/CASA-DualStream/Run1/`（不再单设 tools 目录）
 > - 运行产物：`outputs/CASA-DualStream/Run1/`
-> - 指标与设计快照：`docs/temporary/models_and_metrics_CASA-DualStream_Run1/`
+> - 指标与设计快照：`docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt`
 
 > 工作区提醒：当前仓库工作树已有大量与本设计无关的未提交修改/未跟踪文件（历史文档移动、`others/` 删除、`README_MoE.md`、仿真 `.mat` 等）。实现与提交时**只纳入本设计涉及的文件**，不要清理或带入无关改动。
 
@@ -343,7 +343,7 @@ CASANet(
 | `models/SOURCES.md`、`models/HYPERBOLIC_DESIGN.md` | **后续更新** | 说明对称/反对称分解、双流双曲检索与几何正则来源/差异 |
 | `train_scripts/CASA-DualStream/Run1/*` | **后续新增** | 训练脚本/prepare/pipeline；实现前先生成 `--help` 与预检，不先启动训练 |
 | `tools/CASA-DualStream/Run1/*` | **后续新增** | 日志整理、指标表、诊断/源快照工具 |
-| `docs/temporary/models_and_metrics_CASA-DualStream_Run1/` | **后续新增** | 指标快照与实验记录（跑完后） |
+| `docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt` | **已完成** | 指标与代码 TXT 快照（2026-12-18） |
 
 ---
 
@@ -481,7 +481,7 @@ CASANet(
 4. **S3 网络与训练器接线**：修改 `casa_net.py` 与 `train_CASA.py`（含 CLI/manifest/协议校验）；跑旧路径回归测试与 `--help`/构造 smoke；实现 `switch_to_deploy` 和 `deploy_check.json`。
 5. **S4 预检与短 smoke**：`profile_CASA.py` 测 train/deploy 参数、显存、吞吐；单数据集 1–2 epoch smoke，确认 `dual_geom`、guide loss、无 NaN；不合入训练启动。
 6. **S5 文档与配置准备**：更新 `models/README.md` 等；创建 `train_scripts/CASA-DualStream/Run1/` 与 `tools/CASA-DualStream/Run1/`；供用户确认正式训练队列。
-7. **S6 Run1 实验**：按 §6 矩阵在授权 GPU 上执行，保存日志与指标快照，更新根 `README.md`、`docs/experiment_metrics.xlsx`（按项目约定）及 `docs/temporary/models_and_metrics_CASA-DualStream_Run1/`。
+7. **S6 Run1 实验**：按 §6 矩阵在授权 GPU 上执行，保存日志与指标快照，更新根 `README.md`、`docs/experiment_metrics.xlsx`（按项目约定）及 `docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt`。
 
 ---
 
@@ -532,3 +532,4 @@ CASANet(
 - 实际 CLI 仅保留干净开关：`--module {dualstream,encoder}`、`--decoder {dcr,plain}`、`--dual-guide-input {abs,raw}`、`--selection-split {test,val}`（默认 `val`）、`--detail-head` 等；不再有 `--tar-variant` / `--support` / `--prototype-pooling` / `--aggregate` / edge 等旧开关。
 - 预检结果：`python models/test_CASA.py` 与 `python models/test_data_pipeline.py` 全部通过；四臂部署折叠 maxdiff 最大 3.58e-7（≤2e-4），binary disagreement=0；本地 synthetic 1-step 训练端到端通过并写出 `result.json` / `deploy_check.json` / `per_image_cm.npz`。
 - 训练脚本与工具：全部位于 `train_scripts/CASA-DualStream/Run1/`（`config.py`, `environment.sh`, `environment_probe.py`, `bootstrap.py`, `validate.py`, `prepare.py`, `run_one.py`, `pipeline.py`, `compare.py`, `collect_results.py`, `README.md`）；结果目录约定 `outputs/CASA-DualStream/Run1/<ARM>/<DATASET>/`。
+- **Run1 结果（2026-12-18，seed 2334，val 选模，test 阈值 0.5）**：8/8 完成。test F1：SYSU `FULL 80.17 / WO_DUALSTREAM 82.16 / WO_DCR 75.83 / BASE 73.01`；LEVIR `FULL 90.59 / WO_DUALSTREAM 90.52 / WO_DCR 89.40 / BASE 88.25`。配对差（SYSU / LEVIR，pp）：DCR at encoder +9.154 / +2.274，DCR at DualStream +4.342 / +1.189，DualStream at plain +2.825 / +1.149，DualStream at DCR −1.987 / +0.064。结论：DCR 是主要增益来源；DualStream 未显示与 DCR 叠加的独立有效贡献；尚未达到研究目标，低于 Run7 参考（仅跨轮参考）。部署折叠 maxdiff ≤ 1.04e-6、二值差 0。详见根 `README.md` 与 `docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt`。

@@ -1,3 +1,13 @@
+## 2026-12-18 22:15 · CASA-DualStream / Run1 8/8 完成、指标归档与结果说明
+
+- 服务器检查：远端 8 个任务目录均有完整 `result.json`/`train_log.txt`；`pipeline_status.json` 仍显示旧 scheduler PID（已死），实际 `pgrep` 无本项目训练或调度进程；GPU1 空闲，GPU0 仅他人任务占用。未动任何他人进程。
+- Run1 结果（seed 2334，val 选模，`independent_test=true`，test 阈值 0.5，8/8 完成）：
+  - SYSU-CD-256 F1/R/P：FULL 80.174 (78.30/82.15，best ep 32)；WO_DUALSTREAM 82.161 (80.09/84.34，ep 7)；WO_DCR 75.832 (73.31/78.54，ep 33)；BASE 73.007 (68.15/78.61，ep 17)。
+  - LEVIR-CD-256 F1/R/P：FULL 90.589 (89.83/91.36，ep 166)；WO_DUALSTREAM 90.525 (89.49/91.58，ep 148)；WO_DCR 89.400 (88.26/90.57，ep 162)；BASE 88.251 (86.49/90.09，ep 152)。
+  - 配对差（SYSU/LEVIR，pp）：DCR at encoder +9.154/+2.274；DCR at DualStream +4.342/+1.189；DualStream at plain +2.825/+1.149；DualStream at DCR −1.987/+0.064。结论：DCR 为主要增益来源；DualStream 未显示与 DCR 叠加的独立有效贡献；本轮未达研究目标，且低于 Run7 参考（跨轮仅参考）。8 任务部署折叠 maxdiff ≤1.04e−6、二值差 0，train/deploy 参数与 README 表一致。
+- 本地归档：`docs/experiment_metrics.xlsx` 已重建（548 行，含 8 行 CASA-DualStream）；`docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt` 已生成（14 个模型文件 + 548 行指标）；根 `README.md` 增补 Run1 结果/配对差/结论，`models/README.md` 与设计文档路径同步到实际快照，`collect_results.py` 快照输出改为上述路径；`outputs/CASA-DualStream/Run1/comparison.{md,json}` 已重建。
+- 提交范围：仅纳入 `README.md`、`models/README.md`、设计文档、TXT 快照、指标表、`train_scripts/CASA-DualStream/Run1/{README.md,collect_results.py}`、`.codex/STATE.md` 并推送 GitHub；不带无关脏改动。
+
 ## 2026-12-18 18:55 · CASA-DualStream / Run1 剩余 3 任务改为 GPU0/GPU1 并行起跑
 
 - 用户要求将其余 3 个待跑任务 `BASE/SYSU-CD-256`、`FULL/LEVIR-CD-256`、`BASE/LEVIR-CD-256` 立即全部上服务器启动，利用 GPU0/GPU1 当前显存余量。当时 GPU0 仅用 166 MiB、GPU1 由 `WO_DCR/SYSU-CD-256` 占用 12.2 GiB。

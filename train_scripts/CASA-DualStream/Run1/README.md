@@ -46,6 +46,9 @@ python pipeline.py            # use --resume after an interruption
 python train_scripts/CASA-DualStream/Run1/collect_results.py
 ```
 
+Run1 已完成 8/8（2026-12-18，seed 2334，val 选模）：结果表与结论见根 `README.md`；
+TXT 快照在 `docs/temporary/CASA-DualStream/Run1/models_and_metrics_CASA-DualStream_Run1.txt`。
+
 `pipeline.py` only starts a job when free memory minus 1024 MiB covers that arm's
 reservation; if GPU 1 is occupied by unrelated work it waits without touching
 other processes. Existing Run7/CurvedTriOp processes are not stopped or reused.
