@@ -1,3 +1,9 @@
+## 2026-12-18 12:18 · CASA-DualStream / Run1 夜间部分任务 OOM，已单槽 resume 剩余 6 任务
+
+- 2026-12-18 12:12 检查 `outputs/CASA-CD/CASA-DualStream/Run1/pipeline_status.json`：`completed` 为 `WO_DUALSTREAM/LEVIR-CD-256`（test F1 0.905249，val 选模，`independent_test=true`，best epoch 148）与 `WO_DCR/LEVIR-CD-256`（test F1 0.893999，best epoch 162）；其余 6 个任务失败，均为夜间 GPU1 被其他用户任务占用导致 `torch.OutOfMemoryError`（非代码/数据问题）。失败日志已保留为各任务目录下 `train_log.oom_20261218.txt`，旧 `pipeline.log` 复制为 `pipeline.oom_20261218.log`；未停止或改动任何他人进程。
+- 按用户“需要。继续”授权，使用 `pipeline.py --resume` 恢复未完成任务；启动时用环境变量 `DUAL_SLOTS=1` 将 GPU1 改为单槽串行，避免与他人任务并发争抢显存（未修改冻结 runtime 源码）。启动命令在 `runtime/train_scripts/CASA-DualStream/Run1` 下执行，pipeline PID `4012787`，启动时间 2026-12-18 12:16:59；当前 `status=running`，`slots_per_gpu=1`，`completed` 保留上述 2 任务，`active={"4012790": "FULL/SYSU-CD-256"}`，`failed=[]`，GPU1 已用约 13.3 GiB。失败任务无 `last.pth`，run_one 会按 `--resume` 逻辑重新写入其训练日志并继续排队。
+- 待办：监控 `pipeline_status.json`；剩余 6 任务跑完后执行 `collect_results.py`/`compare.py`，按约定更新根 `README.md`、指标表与 TXT 快照。
+
 ## 2026-12-17 19:48 · CASA-DualStream / Run1 干净实现、预检通过并启动服务器 GPU1 队列
 
 - 用户要求：把 `models/` 清理成只保留 CASA-DualStream 的干净简洁版本（删除旧 Run7/STRAC 代码与无用开关），补测试并在本地/服务器预检，之后在服务器 GPU1 启动 4 臂 × 2 数据集（SYSU-CD-256、LEVIR-CD-256）共 8 个任务，更新根 README 并推送 GitHub。
