@@ -1,9 +1,7 @@
-"""Top-down DCR decoder and parameter-free plain upsample decoder.
+"""Top-down DCR decoder (the only Run2 decoder).
 
 DCR fuses 64-channel features at 8/16/32/64 spatial resolution with foldable
-re-parameterized 1x1 pairwise fusion and local refinement blocks.  The plain
-decoder replaces all learned DCR layers with top-down bilinear upsampling plus
-same-scale residual addition, keeping the four-scale output contract.
+re-parameterized 1x1 pairwise fusion and local refinement blocks.
 """
 import torch
 import torch.nn as nn
@@ -70,28 +68,3 @@ class DCRDecoder(nn.Module):
         switch_module_to_deploy(self)
         return self
 
-
-class PlainDecoder(nn.Module):
-    """Ablation decoder: top-down bilinear upsampling with same-scale residuals."""
-
-    def forward(self, feats):
-        return self.forward_pyramid(feats)[0]
-
-    def forward_pyramid(self, feats):
-        t1, t2, t3, t4 = feats
-        d4 = t4
-        d3 = t3 + F.interpolate(d4, size=t3.shape[-2:], mode="bilinear", align_corners=False)
-        d2 = t2 + F.interpolate(d3, size=t2.shape[-2:], mode="bilinear", align_corners=False)
-        d1 = t1 + F.interpolate(d2, size=t1.shape[-2:], mode="bilinear", align_corners=False)
-        return [d1, d2, d3, d4]
-
-    def switch_to_deploy(self):
-        return self
-
-
-def build_decoder(decoder="dcr", dim=64, use_aux=True, use_residual=True, deploy=False):
-    if decoder == "dcr":
-        return DCRDecoder(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
-    if decoder == "plain":
-        return PlainDecoder()
-    raise ValueError(f"unknown decoder: {decoder}")

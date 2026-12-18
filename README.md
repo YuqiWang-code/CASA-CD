@@ -1,6 +1,6 @@
 # CASA-CD
 
-普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run1**（协议 `casa_dualstream_run1_v1`：共享投影的严格对称/反对称差分分解、仅 Δ 跨尺度传播、448 原型双流双曲上下文、每尺度 `Conv1x1([M';Δ'])` + DCR；`--module dualstream --decoder dcr`）。`models/` 已清理为只保留 DualStream 的干净代码树（提交 `8269647`），上一轮 CASA-MinorGoal / Run7 保留在 git 历史 `9387821`/`a3e839d` 中。Run1 的 8/8 任务已完成：**DCR 是主要增益来源；DualStream 未显示与 DCR 叠加的独立收益**（详见下文）。
+普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run2**（协议 `casa_dualstream_run2_v1`：S2/S3 分组 MCCD、S1/S4 均值差分、仅 D 跨尺度传播、完整空间查询与四尺度成对双曲锚点注意力、面积引导与中心化证据残余、每尺度 128→64 融合 + DCR；`--arm {ALL,WO_ATTN,WO_MCCD,BASE}`）。`models/` 已整理为只保留 Run2 的干净工作树；上一轮 CASA-DualStream / Run1（`casa_dualstream_run1_v1`，历史提交 `8269647`）的 8/8 任务已完成：**DCR 是主要增益来源；旧 DualStream 未显示与 DCR 叠加的独立收益**（历史归档见下文，当前代码不再加载）。Run2 实现与本地预检已完成，服务器 GPU1 预检与 8 组训练尚待执行，当前尚无 Run2 正式成绩。
 
 CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)，其 `train_scripts/`、`tools/` 目录仅作归档，不能对当前 `models/` 直接运行（模型需从 `392f2db` 取回）。
 
@@ -16,8 +16,8 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 | 内容 | 位置 |
 |---|---|
-| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前为 DualStream 干净版本，见 [models/README.md](models/README.md) 与 [Run1 设计](docs/temporary/CASA-DualStream_Run1_models改造设计.md)） |
-| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（当前）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
+| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前仅保留 Run2 工作树，见 [models/README.md](models/README.md)、[Run2 方案](docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md) 与 [Run2 附加导出表](docs/temporary/CASA-DualStream/Run2/Run2_附加导出表.md)） |
+| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)（当前）、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（上一轮归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
 | 服务器与环境 | [.codex/STATE.md](.codex/STATE.md)、[.codex/SERVER.md](.codex/SERVER.md)、`.codex/status.py` |
 | 指标、曲线、冻结源码 | `outputs/<tag>/<Run>/`，[指标表](docs/experiment_metrics.xlsx)、[TXT 快照](docs/temporary/) |
 | 下载 / 汇表 / 导出工具 | [tools/](tools/) |
@@ -25,7 +25,22 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 代码仓库 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器 RSML-3。工作约定见 [AGENTS.md](AGENTS.md)。
 
-## 当前主线：CASA-DualStream / Run1（已完成，2026-12-18）
+## 当前主线：CASA-DualStream / Run2（服务器预检通过，GPU1 训练中）
+
+- 设计与冻结特征证据见 [DualStream_Run2_四库分析与重构方案.md](docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md)（§7 为当前实现边界、实测参数与四臂）；附加导出表见 [Run2_附加导出表.md](docs/temporary/CASA-DualStream/Run2/Run2_附加导出表.md)，源码说明见 [models/README.md](models/README.md)。
+- 模型：MobileNetV2 四尺度特征 → S2/S3 MCCD（S1/S4 普通均值/差分；仅差异流自顶向下传播）→ 可选的成对双曲锚点注意力（完整空间查询、每尺度 8 组 `K/P+/P-`、固定温度 0.16、FP32 几何与中心化证据残余）→ 每尺度 `[M;D]` 128→64 融合 → DCR。旧双库检索、读回、`L_orth`/`L_sep`、plain/detail 分支不在当前树。
+- 四臂与本地实测参数：
+
+| 臂（`--arm`） | 分解 | 双曲注意力 | 训练 / 部署参数 |
+|---|---|---:|---:|
+| `ALL` | MCCD（S2/S3） | 开 | 1,991,181 / 1,953,537 |
+| `WO_ATTN` | MCCD（S2/S3） | 关 | 1,987,020 / 1,949,441 |
+| `WO_MCCD` | 普通均值/差分 | 开 | 1,991,181 / 1,953,537 |
+| `BASE` | 无（编码器 + `EncoderFusion`） | 关 | 1,953,740 / 1,916,161 |
+
+- 当前状态（2026-12-19 01:45）：`models/test_CASA.py`、`models/test_data_pipeline.py`、`validate.py` 与 `prepare.py --fold-device cpu` 本地通过；runtime 已从当前源码 staging（`base_commit=d83dbfb`），服务器 GPU1 预检通过：四臂 smoke 正常，部署折叠最大差 ALL/WO_ATTN/WO_MCCD 2.98e-7、BASE 5.96e-8，二值差均 0。8 任务 `pipeline.py` 已于 01:42 在物理 GPU1 启动，先并行运行 `ALL/LEVIR-CD-256` 与 `ALL/SYSU-CD-256`（各约 9.4 GiB，GPU1 合计约 18.9 GiB），其余臂按显存/槽位自动排队；尚无 Run2 正式指标，完成后在本节补结果表。实验脚本在 [train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)，仅授权物理 GPU1、先跑 `ALL`、能并行则并行否则串行。
+
+## 上一轮主线：CASA-DualStream / Run1（已完成，2026-12-18）
 
 - 设计：[CASA-DualStream_Run1_models改造设计.md](docs/temporary/CASA-DualStream_Run1_models改造设计.md)（实现结果见 §13）；模型说明：[models/README.md](models/README.md)。
 - 模型：`DualStream` = 对称/反对称分解 `T,Δ` → Δ 跨尺度传播 → 双流双库（448 原型，欧氏值 + 双曲几何 logits）→ 每尺度 `Conv1x1([M';Δ'])` → DCR；消融 `--module {dualstream,encoder}`、`--decoder {dcr,plain}`。

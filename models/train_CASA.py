@@ -1,7 +1,13 @@
-"""Clean training script for CASA-DualStream Run1.
+"""Training script for CASA-DualStream Run2.
 
-Four ablation arms are produced by independent trainer invocations:
-  dualstream + dcr   (full), encoder + dcr, dualstream + plain, encoder + plain.
+Four clean arms are selected with ``--arm``:
+  ALL     : MCCD decomposition + hyperbolic paired attention + fusion + DCR
+  WO_ATTN : MCCD decomposition + fusion + DCR (attention disabled)
+  WO_MCCD : plain decomposition + hyperbolic paired attention + fusion + DCR
+  BASE    : encoder concat fusion + DCR (no DualStream)
+
+Only DCR is retained.  The training-only guide area head (weight 0.10) is
+removed during deployment together with DCR branch folding.
 """
 import argparse
 import copy
@@ -19,11 +25,11 @@ from torch.nn import functional as F
 
 from dataset.dataset import Dataset
 from dataset import casa_transforms as transforms
-from model.casa_net import CASANet
+from model.casa_net import ARMS, CASANet
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import ThresholdCounts
 
-PROTOCOL = "casa_dualstream_run1_v1"
+PROTOCOL = "casa_dualstream_run2_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 BASE_LR = 5e-4
@@ -55,23 +61,13 @@ def guide_loss(logits, target):
         z, F.adaptive_avg_pool2d(target, z.shape[-2:])) for z in logits)
 
 
-def training_losses(outputs, auxiliary, target, weights, detail_target=None):
-    main = loss_function(outputs, target)
-    if "detail_logits" in auxiliary:
-        detail = auxiliary["detail_logits"]
-        detail_gt = (F.adaptive_avg_pool2d(target, detail.shape[-2:])
-                     if detail_target == "area" else
-                     F.interpolate(target, size=detail.shape[-2:], mode="nearest-exact"))
-        main = main + loss_function((detail,), detail_gt)
+def training_losses(outputs, auxiliary, target, weights):
+    primary = loss_function(outputs, target)
     auxiliary_loss = outputs[0].new_zeros(())
     if "guide_logits" in auxiliary:
         auxiliary_loss = auxiliary_loss + weights["guide"] * guide_loss(
             auxiliary["guide_logits"], target)
-    if "dual_geom" in auxiliary:
-        geom = auxiliary["dual_geom"]
-        auxiliary_loss = (auxiliary_loss + weights["orth"] * geom["orth"]
-                          + weights["sep"] * geom["sep"])
-    return main + auxiliary_loss, main, auxiliary_loss
+    return primary + auxiliary_loss, primary, auxiliary_loss
 
 
 def learning_rate(base, step, total):
@@ -81,28 +77,33 @@ def learning_rate(base, step, total):
     return rate
 
 
-def context_decay_names(model):
+def attention_decay_names(model):
+    """Conv/Linear weights under ``attention.*`` that receive weight decay."""
     return {f"{name}.weight" for name, layer in model.named_modules()
-            if name.startswith("context.") and isinstance(layer, (torch.nn.Conv2d, torch.nn.Linear))}
+            if name.startswith("attention.")
+            and isinstance(layer, (torch.nn.Conv2d, torch.nn.Linear))}
 
 
 def make_optimizer(model, encoder_lr_mult=1.0):
-    encoder, context_decay, context_no_decay, body = [], [], [], []
-    decay_names = context_decay_names(model)
+    encoder, body, attention_decay, attention_no_decay = [], [], [], []
+    decay_names = attention_decay_names(model)
     for name, parameter in model.named_parameters():
         if name.startswith("encoder."):
             encoder.append(parameter)
         elif name in decay_names:
-            context_decay.append(parameter)
-        elif name.startswith("context."):
-            context_no_decay.append(parameter)
+            attention_decay.append(parameter)
+        elif name.startswith("attention."):
+            attention_no_decay.append(parameter)
         else:
             body.append(parameter)
     groups = [
-        dict(params=encoder, weight_decay=1e-4, lr_scale=encoder_lr_mult, group_name="encoder"),
+        dict(params=encoder, weight_decay=1e-4, lr_scale=encoder_lr_mult,
+             group_name="encoder"),
         dict(params=body, weight_decay=1e-4, lr_scale=1.0, group_name="body"),
-        dict(params=context_decay, weight_decay=1e-4, lr_scale=1.0, group_name="context_decay"),
-        dict(params=context_no_decay, weight_decay=0.0, lr_scale=1.0, group_name="context_no_decay"),
+        dict(params=attention_decay, weight_decay=1e-4, lr_scale=1.0,
+             group_name="attention_decay"),
+        dict(params=attention_no_decay, weight_decay=0.0, lr_scale=1.0,
+             group_name="attention_no_decay"),
     ]
     return torch.optim.Adam(groups, lr=BASE_LR, betas=(0.9, 0.99), eps=1e-8)
 
@@ -226,24 +227,14 @@ def build_parser():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--pretrained", required=True)
-    parser.add_argument("--module", choices=("dualstream", "encoder"), required=True)
-    parser.add_argument("--decoder", choices=("dcr", "plain"), default="dcr")
+    parser.add_argument("--arm", choices=ARMS, required=True)
     parser.add_argument("--max-steps", type=int, default=40000)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=1)
     parser.add_argument("--encoder-lr-mult", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=2333)
-    parser.add_argument("--context-seed", type=int, default=2333)
-    parser.add_argument("--context-heads", type=int, default=1)
-    parser.add_argument("--dual-temp-init", type=float, default=0.5)
-    parser.add_argument("--dual-sep-margin", type=float, default=0.5)
-    parser.add_argument("--dual-sep-radius", type=float, default=1.0)
-    parser.add_argument("--dual-guide-input", choices=("abs", "raw"), default="abs")
-    parser.add_argument("--detail-head", action="store_true")
-    parser.add_argument("--detail-target", choices=("area", "nearest-exact"), default="area")
+    parser.add_argument("--attention-seed", type=int, default=2333)
     parser.add_argument("--guide-weight", type=float, default=0.1)
-    parser.add_argument("--orth-weight", type=float, default=0.02)
-    parser.add_argument("--sep-weight", type=float, default=0.02)
     parser.add_argument("--selection-split", choices=("test", "val"), default="val")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--resume", action="store_true")
@@ -252,10 +243,8 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
-    if args.guide_weight <= 0 or args.orth_weight < 0 or args.sep_weight < 0:
-        raise SystemExit("guide weight must be positive; orth/sep weights nonnegative")
-    if args.selection_split not in ("test", "val"):
-        raise SystemExit("bad selection split")
+    if args.guide_weight <= 0:
+        raise SystemExit("guide weight must be positive")
     torch.set_num_threads(4)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -281,33 +270,71 @@ def main():
     epochs = math.ceil(args.max_steps / len(train_loader))
     actual_steps = epochs * len(train_loader)
 
+    arm = args.arm
+    uses_mccd = arm in ("ALL", "WO_ATTN")
+    uses_attention = arm in ("ALL", "WO_MCCD")
+    uses_dualstream = arm != "BASE"
+
     model = CASANet(
-        args.pretrained, module=args.module, decoder=args.decoder,
-        dual_heads=args.context_heads, dual_temp_init=args.dual_temp_init,
-        dual_sep_margin=args.dual_sep_margin, dual_sep_radius=args.dual_sep_radius,
-        dual_guide_input=args.dual_guide_input, detail_head=args.detail_head,
-        detail_target=args.detail_target, context_seed=args.context_seed,
+        args.pretrained, arm=arm, attention_seed=args.attention_seed,
     ).to(device)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
-    active_weights = dict(
-        guide=args.guide_weight if args.module == "dualstream" else 0.0,
-        orth=args.orth_weight if args.module == "dualstream" else 0.0,
-        sep=args.sep_weight if args.module == "dualstream" else 0.0,
-    )
+    active_weights = dict(guide=args.guide_weight if uses_attention else 0.0)
     config = dict(
-        protocol=PROTOCOL, module=args.module, decoder=args.decoder,
-        seed=args.seed, context_seed=args.context_seed,
-        context_heads=args.context_heads, dual_qk_dim=32,
-        dual_temp_init=args.dual_temp_init, dual_sep_margin=args.dual_sep_margin,
-        dual_sep_radius=args.dual_sep_radius, dual_guide_input=args.dual_guide_input,
-        detail_head=args.detail_head,
-        detail_target=args.detail_target if args.detail_head else None,
+        protocol=PROTOCOL, arm=arm, seed=args.seed,
+        attention_seed=args.attention_seed,
         max_steps_requested=args.max_steps, batch_size=args.batch_size,
         encoder_lr_mult=args.encoder_lr_mult, selection_split=args.selection_split,
-        guide_weight=args.guide_weight, orth_weight=args.orth_weight,
-        sep_weight=args.sep_weight, dataset=str(args.dataset_root),
+        guide_weight=args.guide_weight, dataset=str(args.dataset_root),
         pretrained=args.pretrained,
+    )
+    module_config = dict(
+        arm=arm,
+        encoder="MobileNetV2; four scales 24/32/96/320 at 64/32/16/8",
+        dualstream=dict(
+            enabled=uses_dualstream,
+            mccd_enabled=uses_mccd,
+            decomposition_s1_s4=(
+                "M=mean(proj_m(pre),proj_m(post)); "
+                "D=proj_d(pre)-proj_d(post); RMSNorm"),
+            decomposition_s2_s3=(
+                "MCCD grouped 2x32: M=N_m([W_C C; W_R R]), "
+                "D_local=N_d([W_d d; W_p p]); RMSNorm"
+                if uses_mccd else
+                "plain mean/difference; RMSNorm (MCCD disabled)"),
+            coefficients=(
+                "m=(a+b)/2, d=a-b, p=|a|-|b|, "
+                "C=sgn(m)relu(|m|-|d|/2), R=m-C"),
+            difference_propagation=(
+                "D_s=D_s_local+Up_bilinear(D_{s+1}); M local only"),
+            decomposition_params=60928,
+            fusion="per-scale Conv2d(128,64,1,bias=False); params=32768",
+            attention=dict(
+                channels=64, dim=16, groups=8, scales=4, temperature=0.16,
+                share_projections_across_scales=True, projection_bias=False,
+                norms="8x RMSNorm(64) (M and D per scale)",
+                anchor_shape=[4, 8, 3, 16],
+                anchor_init="N(0, 1/16) (variance 1/16; std 0.25)",
+                query_scale=0.25,
+                distance="H(x,y)=x0*y0-dot(x_vec,y_vec), curvature -1",
+                logits="-(H(Q,K)-1)/0.16",
+                pair_contrast="(H^- - H^+)/(H^- + H^+)",
+                evidence_average="equal mean of four bilinear-upsampled scales",
+                centering=(
+                    "z=z0+e-ebar; w=softmax_space(-softplus(z0.detach())"
+                    "-softplus(-z0.detach())); ebar=sum(w*e)"),
+                guide_objective=GUIDE_OBJECTIVE,
+                guide_input="abs(norm_d(D))",
+                guide_removed_in_deploy=True,
+                trainable_params=4161,
+                deploy_params_without_guide=4096,
+            ) if uses_attention else None,
+        ),
+        base_fusion=(
+            dict(type="per-scale Conv2d(2c,64,1,bias=False)", params=60416)
+            if arm == "BASE" else None),
+        decoder=dict(name="DCR", only_decoder=True, deploy_foldable=True),
     )
     manifest = dict(
         config=config, actual_steps=actual_steps, epochs=epochs,
@@ -315,10 +342,12 @@ def main():
         lr=BASE_LR, encoder_lr=BASE_LR * args.encoder_lr_mult,
         encoder_lr_mult=args.encoder_lr_mult,
         optimizer="Adam(beta1=0.9,beta2=0.99,eps=1e-8)",
-        weight_decay=dict(encoder=1e-4, body=1e-4, context_projection=1e-4,
-                          context_non_projection=0.0),
+        weight_decay=dict(encoder=1e-4, body=1e-4,
+                          attention_projection=1e-4,
+                          attention_non_projection=0.0),
         optimizer_groups=[dict(name=g["group_name"], lr_scale=g["lr_scale"],
-                               weight_decay=g["weight_decay"], params=len(g["params"]))
+                               weight_decay=g["weight_decay"],
+                               params=len(g["params"]))
                           for g in optimizer.param_groups],
         selection=f"best {args.selection_split} F1 at threshold 0.5 each epoch, ties update",
         selection_split=args.selection_split,
@@ -326,37 +355,9 @@ def main():
         evaluation_starts_at_epoch=0, evaluation_split=args.selection_split,
         calibration_split="val", test_primary_threshold=0.5,
         preprocessing=DATA_PROTOCOL, label_threshold=128, deep_supervision=4,
-        detail_head=args.detail_head,
-        detail_supervision_weight=1.0 if args.detail_head else 0.0,
-        detail_target=args.detail_target if args.detail_head else None,
-        guide_objective=GUIDE_OBJECTIVE if args.module == "dualstream" else None,
+        guide_objective=GUIDE_OBJECTIVE if uses_attention else None,
         auxiliary_weights=active_weights,
-        module_config=dict(
-            dualstream=args.module == "dualstream",
-            dual_tar=dict(channels=64, feature_channels=[24, 32, 96, 320],
-                          decomposition="symmetric_mean + antisymmetric_difference",
-                          shared_projection_per_timestep=True,
-                          content_projection="mean(proj_m(pre), proj_m(post))",
-                          difference_projection="proj_d(pre) - proj_d(post)",
-                          delta_propagation="coarse_to_fine_bilinear_residual",
-                          content_propagation=False, normalization="RMSNorm"),
-            context=dict(channels=64, heads=args.context_heads, qk_dim=32,
-                         grid_sizes=[8, 4, 4, 4], prototypes_per_stream=224,
-                         prototypes_total=448, tokens_per_scale=[128, 32, 32, 32],
-                         guide_input=args.dual_guide_input, guide="abs(delta_hat)",
-                         class_weights="shared cell/class membership weights",
-                         keys="lift(proj_k(prototype))", queries="lift(proj_q(norm(feature)))",
-                         values="euclidean proj_v(prototype)", value_geometry="euclidean",
-                         geometry="lorentz",
-                         distance="geodesic_sq via acosh1p_sq of inner product",
-                         logits="-d^2/(2*tau^2) + log(support) + scale_bias",
-                         tau="softplus(raw_temperature) * exp(scale_log_temperature)",
-                         readout="residual + gamma * proj_o(gate * centered attention)",
-                         gamma_zero_init=True),
-            fusion=dict(type="per-scale Conv2d(128,64,1,bias=False)",
-                        params=4 * 128 * 64),
-            decoder=args.decoder,
-        ),
+        module_config=module_config,
         deploy_policy=DEPLOY_POLICY, deploy_tolerance=2e-4,
         source_files=source_files(), dataset=str(args.dataset_root),
         pretrained=args.pretrained,
@@ -386,21 +387,23 @@ def main():
             (parent / "run_manifest.json").write_text(
                 json.dumps(manifest, indent=2), encoding="utf-8")
             (parent / "arch.json").write_text(json.dumps(dict(
-                arch="CASA-DualStream", protocol=PROTOCOL, module=args.module,
-                decoder=args.decoder, dim=64, context_heads=args.context_heads,
-                context_seeds=args.context_seed, detail_head=args.detail_head,
-                selection_split=args.selection_split),
-                indent=2), encoding="utf-8")
+                arch="CASA-DualStream", protocol=PROTOCOL, arm=arm,
+                use_mccd=uses_mccd, use_attention=uses_attention,
+                use_dualstream=uses_dualstream, decoder="dcr", dim=64,
+                attention_seed=args.attention_seed,
+                selection_split=args.selection_split), indent=2),
+                encoding="utf-8")
 
     evaluation_manifest = dict(
         protocol=PROTOCOL, deploy_verification=DEPLOY_POLICY, tolerance=2e-4,
-        source_files=manifest["source_files"], selection_split=args.selection_split,
+        source_files=manifest["source_files"],
+        selection_split=args.selection_split,
         independent_test=args.selection_split == "val", calibration_split="val",
         test_backend="training settings restored after fold verification")
     (args.output_dir / "evaluation_manifest.json").write_text(
         json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
     print(f"[PROTOCOL-VERSION] {PROTOCOL}", flush=True)
-    print(f"[GUIDE-OBJECTIVE] {GUIDE_OBJECTIVE if args.module == 'dualstream' else 'none'}", flush=True)
+    print(f"[GUIDE-OBJECTIVE] {GUIDE_OBJECTIVE if uses_attention else 'none'}", flush=True)
     print(f"[CONFIG] {json.dumps(manifest)}", flush=True)
     print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
     print(f"[MAX-STEPS] requested={args.max_steps} actual={actual_steps} "
@@ -410,7 +413,7 @@ def main():
     for epoch in range(start_epoch, epochs):
         model.train()
         epoch_loss, main_sum, auxiliary_sum, tick = 0.0, 0.0, 0.0, time.time()
-        guide_sum, orth_sum, sep_sum = 0.0, 0.0, 0.0
+        guide_sum = 0.0
         for image, target in train_loader:
             image, target = image.to(device).float(), target.to(device).float()
             lr = learning_rate(BASE_LR, step, actual_steps)
@@ -420,8 +423,7 @@ def main():
             if not all(torch.isfinite(x).all() for x in outputs):
                 raise FloatingPointError(f"non-finite prediction at step {step}")
             loss, main_loss, auxiliary_loss = training_losses(
-                outputs, auxiliary, target, active_weights,
-                args.detail_target if args.detail_head else None)
+                outputs, auxiliary, target, active_weights)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}")
             loss.backward()
@@ -433,9 +435,6 @@ def main():
             auxiliary_sum += float(auxiliary_loss.detach())
             if "guide_logits" in auxiliary:
                 guide_sum += float(guide_loss(auxiliary["guide_logits"], target).detach())
-            if "dual_geom" in auxiliary:
-                orth_sum += float(auxiliary["dual_geom"]["orth"].detach())
-                sep_sum += float(auxiliary["dual_geom"]["sep"].detach())
             step += 1
             if step % 100 == 0:
                 print(f"[TRAIN] step={step}/{actual_steps} loss={float(loss.detach()):.5f} "
@@ -443,8 +442,7 @@ def main():
         batches = len(train_loader)
         print(f"[TRAIN-EPOCH] epoch={epoch} loss={epoch_loss / batches:.6f} "
               f"main={main_sum / batches:.6f} auxiliary={auxiliary_sum / batches:.6f} "
-              f"guide={guide_sum / batches:.6f} orth={orth_sum / batches:.6f} "
-              f"sep={sep_sum / batches:.6f} lr={lr:.8f} "
+              f"guide={guide_sum / batches:.6f} lr={lr:.8f} "
               f"encoder_lr={lr * args.encoder_lr_mult:.8f}", flush=True)
         eval_loss, score, _ = evaluate(model, select_loader, device)
         print(f"Epoch {epoch}/{epochs} | Loss={eval_loss:.6f} | "
@@ -494,7 +492,8 @@ def main():
         split="test", batch_size=args.batch_size, threshold=0.5,
         images=len(table), list_entries=len(list_lines), list_path=str(list_path),
         list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
-        protocol=PROTOCOL, seed=args.seed, selection_split=args.selection_split)
+        protocol=PROTOCOL, seed=args.seed, arm=arm,
+        selection_split=args.selection_split)
     print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
           f"(list {len(list_lines)} entries)", flush=True)
     (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
@@ -503,7 +502,9 @@ def main():
         test_calibrated=secondary.curve()[0]), indent=2), encoding="utf-8")
     deploy_params = sum(p.numel() for p in deploy.parameters()) / 1e6
     result = dict(
-        protocol=PROTOCOL, module=args.module, decoder=args.decoder,
+        protocol=PROTOCOL, arm=arm, mccd=uses_mccd, attention=uses_attention,
+        dualstream=uses_dualstream, decoder="dcr",
+        module="dualstream" if uses_dualstream else "encoder",
         metrics=score, best_epoch=best_epoch, selection_split=args.selection_split,
         independent_test=args.selection_split == "val", best_selection_f1=best_f1,
         last_val_f1=last_val_score["F1"], calibration_split="val",
@@ -517,7 +518,7 @@ def main():
         json.dumps(result, indent=2), encoding="utf-8")
     peak_memory = torch.cuda.max_memory_allocated() / 1024 ** 2 if device.type == "cuda" else 0.0
     print("=== TEST RESULTS ===", flush=True)
-    print(f"[MODE] casa_dualstream_{args.module}_{args.decoder}", flush=True)
+    print(f"[MODE] casa_dualstream_run2_{arm}", flush=True)
     print(f"[TOTAL-PARAMS] {deploy_params:.6f} M", flush=True)
     print(f"[TRAINABLE-PARAMS] {params:.6f} M", flush=True)
     print(f"Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | "

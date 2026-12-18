@@ -1,1 +1,1 @@
-"""Change-aware compressed attention and direct Lorentz geometry."""
+"""Hyperbolic paired-prototype attention for DualStream-Run2."""

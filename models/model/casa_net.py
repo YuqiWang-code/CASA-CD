@@ -1,12 +1,24 @@
-"""MobileNetV2 encoder -> DualStream -> decoder (DCR or plain) network."""
+"""MobileNetV2 encoder -> DualStream-Run2 -> DCR network.
+
+Four clean ablation arms are supported:
+  ALL      : MCCD decomposition + hyperbolic paired attention + fusion + DCR
+  WO_ATTN  : MCCD decomposition + fusion + DCR (no attention)
+  WO_MCCD  : plain decomposition + hyperbolic paired attention + fusion + DCR
+  BASE     : per-scale encoder concat fusion + DCR
+
+Only DCR is retained as the decoder.  There is no plain decoder, detail head,
+dual-bank retrieval or geometry regularizer in this tree.
+"""
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from model.dual_tar import MultiScaleDualTAR
-from model.layers.dual_stream_context import DualStreamContext, DualStreamFusion
+from model.layers.hyperbolic_attention import HyperbolicPairedAttention
 from model.mobilenet_v2 import mobilenet_v2
-from model.str_dcr import build_decoder
+from model.str_dcr import DCRDecoder
+
+ARMS = ("ALL", "WO_ATTN", "WO_MCCD", "BASE")
 
 
 class EncoderFusion(nn.Module):
@@ -15,109 +27,121 @@ class EncoderFusion(nn.Module):
     def __init__(self, in_channels=(24, 32, 96, 320), dim=64):
         super().__init__()
         self.projections = nn.ModuleList(
-            [nn.Conv2d(2 * c, dim, 1, bias=False) for c in in_channels])
+            [nn.Conv2d(2 * channels, dim, 1, bias=False) for channels in in_channels])
 
     def forward(self, pre_feats, post_feats):
-        return [proj(torch.cat((pre, post), dim=1))
-                for proj, pre, post in zip(self.projections, pre_feats, post_feats)]
+        return [projection(torch.cat((pre, post), dim=1))
+                for projection, pre, post in zip(self.projections, pre_feats, post_feats)]
+
+
+class DualStreamFusion(nn.Module):
+    """Per-scale concat fusion: [M; D] (128) -> 64."""
+
+    def __init__(self, channels=128, dim=64, scales=4):
+        super().__init__()
+        self.fuse = nn.ModuleList(
+            [nn.Conv2d(channels, dim, 1, bias=False) for _ in range(scales)])
+
+    def forward(self, m_list, d_list):
+        if len(m_list) != len(self.fuse) or len(d_list) != len(self.fuse):
+            raise ValueError("DualStreamFusion expects four feature scales")
+        return [layer(torch.cat((m, d), dim=1))
+                for layer, m, d in zip(self.fuse, m_list, d_list)]
 
 
 class CASANet(nn.Module):
-    def __init__(self, pretrained_path=None, module="dualstream", decoder="dcr",
-                 dual_heads=1, dual_temp_init=0.5, dual_sep_margin=0.5,
-                 dual_sep_radius=1.0, dual_guide_input="abs", detail_head=False,
-                 detail_target="area", context_seed=2333, collect_diag=True):
+    def __init__(self, pretrained_path=None, arm="ALL", attention_seed=2333,
+                 collect_diag=False):
         super().__init__()
-        if module not in ("dualstream", "encoder"):
-            raise ValueError(f"unknown module: {module}")
-        if decoder not in ("dcr", "plain"):
-            raise ValueError(f"unknown decoder: {decoder}")
-        self.module = module
-        self.decoder_name = decoder
+        if arm not in ARMS:
+            raise ValueError(f"unknown arm: {arm}")
+        self.arm = arm
+        self.use_mccd = arm in ("ALL", "WO_ATTN")
+        self.use_attention = arm in ("WO_MCCD", "ALL")
+        self.use_dualstream = arm != "BASE"
         self.encoder = mobilenet_v2(pretrained_path)
 
-        if module == "dualstream":
-            self.dual_tar = MultiScaleDualTAR((24, 32, 96, 320), dim=64)
-            with torch.random.fork_rng():
-                torch.manual_seed(context_seed)
-                self.context = DualStreamContext(
-                    channels=64, heads=dual_heads, qk_dim=32,
-                    temp_init=dual_temp_init, guide_input=dual_guide_input,
-                    sep_margin=dual_sep_margin, sep_radius=dual_sep_radius,
-                    collect_diag=collect_diag,
-                )
-            self.fuse = DualStreamFusion(dim=64, scales=4)
+        self.dual_tar = None
+        self.attention = None
+        if self.use_dualstream:
+            self.dual_tar = MultiScaleDualTAR(
+                (24, 32, 96, 320), dim=64, use_mccd=self.use_mccd)
+            if self.use_attention:
+                devices = (list(range(torch.cuda.device_count()))
+                           if torch.cuda.is_available() else [])
+                with torch.random.fork_rng(devices=devices):
+                    torch.manual_seed(attention_seed)
+                    self.attention = HyperbolicPairedAttention(
+                        channels=64, dim=16, groups=8, scales=4,
+                        temperature=0.16, collect_diag=collect_diag)
+            self.fuse = DualStreamFusion(channels=128, dim=64, scales=4)
         else:
             self.encoder_fusion = EncoderFusion((24, 32, 96, 320), dim=64)
 
-        self.decoder = build_decoder(decoder=decoder, dim=64, use_aux=True,
-                                     use_residual=True)
+        self.decoder = DCRDecoder(dim=64)
         self.head = nn.Conv2d(64, 1, 1)
 
-        self.detail = None
-        self.detail_target = detail_target
-        if detail_head:
-            self.detail = nn.Sequential(
-                nn.Conv2d(32, 64, 1, bias=False),
-                nn.Conv2d(64, 64, 3, padding=1, padding_mode="replicate",
-                          groups=64, bias=False),
-                nn.SiLU(),
-                nn.Conv2d(64, 1, 1),
-            )
-            nn.init.zeros_(self.detail[-1].weight)
-            nn.init.zeros_(self.detail[-1].bias)
-
-    def _decode(self, a, b, return_aux=False):
+    def _decode_streams(self, a, b, return_aux):
         features_a, features_b = self.encoder(a), self.encoder(b)
-        if self.module == "dualstream":
-            m_list, d_list = self.dual_tar(features_a[1:], features_b[1:])
-            m_out, d_out, auxiliary = self.context(m_list, d_list,
-                                                   return_aux=return_aux)
-            enhanced = self.fuse(m_out, d_out)
-        else:
-            enhanced = self.encoder_fusion(features_a[1:], features_b[1:])
-            auxiliary = None
-        detail = (self.detail(torch.cat((features_a[0], features_b[0]), 1))
-                  if self.detail is not None else None)
-        return self.decoder.forward_pyramid(enhanced), auxiliary, detail
+        if not self.use_dualstream:
+            return (self.encoder_fusion(features_a[1:], features_b[1:]),
+                    None, {})
+        m_list, d_list = self.dual_tar(features_a[1:], features_b[1:])
+        evidence = None
+        auxiliary = {}
+        if self.attention is not None:
+            evidence, auxiliary = self.attention(
+                m_list, d_list, return_aux=return_aux)
+        enhanced = self.fuse(m_list, d_list)
+        return enhanced, evidence, auxiliary
 
     @staticmethod
     def _resize(logits, size):
         return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
 
-    def _primary(self, coarse, detail, size):
-        primary = self._resize(coarse, size)
-        return primary if detail is None else primary + self._resize(detail, size)
+    @staticmethod
+    def _center_evidence(z0, evidence_list, size):
+        """Spatially weighted evidence centering in float32.
+
+        w_i = p_i(1-p_i) / sum_j p_j(1-p_j), z = z0 + e - sum_i w_i e_i.
+        The weights only use detached z0; evidence retains gradients and the
+        direct z0 + e path propagates to the backbone normally.
+        """
+        maps = [CASANet._resize(evidence, size) for evidence in evidence_list]
+        average = torch.stack(maps, dim=0).mean(dim=0).float()
+        base = z0.float()
+        log_weight = -F.softplus(base.detach()) - F.softplus(-base.detach())
+        weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(base)
+        centered = (weights * average).sum(dim=(1, 2, 3), keepdim=True)
+        return base + average - centered
 
     def forward(self, a, b, return_aux=False):
         """Return four probabilities, or raw logits and optional auxiliary data."""
-        pyramid, auxiliary, detail = self._decode(a, b, return_aux=return_aux)
+        enhanced, evidence, auxiliary = self._decode_streams(a, b, return_aux)
+        pyramid = self.decoder.forward_pyramid(enhanced)
         coarse = self.head(pyramid[0])
-        primary = self._primary(coarse, detail, a.shape[-2:])
-        if return_aux:
-            auxiliary = dict(auxiliary or {})
-            if detail is not None:
-                auxiliary["detail_logits"] = (
-                    self._resize(coarse, detail.shape[-2:]) + detail)
-                auxiliary["detail_target"] = self.detail_target
+        primary = self._resize(coarse, a.shape[-2:])
+        if evidence is not None:
+            primary = self._center_evidence(primary, evidence, a.shape[-2:])
         logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
                              for feature in pyramid[1:]))
         if return_aux:
-            return logits, auxiliary
+            return logits, dict(auxiliary)
         return tuple(logit.sigmoid() for logit in logits)
 
     def predict(self, a, b):
         """Return final change probability at input resolution."""
-        pyramid, _, detail = self._decode(a, b)
-        return self._primary(self.head(pyramid[0]), detail, a.shape[-2:]).sigmoid()
+        return self.forward(a, b)[0]
 
     def switch_to_deploy(self):
-        if hasattr(self, "dual_tar"):
+        if self.dual_tar is not None:
             self.dual_tar.switch_to_deploy()
+        if self.attention is not None:
+            self.attention.switch_to_deploy()
         self.decoder.switch_to_deploy()
         return self
 
     def diagnostics(self):
-        if hasattr(self, "context"):
-            return self.context.diagnostics()
+        if self.attention is not None:
+            return self.attention.diagnostics()
         return {}
