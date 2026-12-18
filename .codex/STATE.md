@@ -1,3 +1,10 @@
+## 2026-12-18 18:55 · CASA-DualStream / Run1 剩余 3 任务改为 GPU0/GPU1 并行起跑
+
+- 用户要求将其余 3 个待跑任务 `BASE/SYSU-CD-256`、`FULL/LEVIR-CD-256`、`BASE/LEVIR-CD-256` 立即全部上服务器启动，利用 GPU0/GPU1 当前显存余量。当时 GPU0 仅用 166 MiB、GPU1 由 `WO_DCR/SYSU-CD-256` 占用 12.2 GiB。
+- 为避免原单槽 scheduler 在 `WO_DCR/SYSU` 结束后重复拉起这些任务，仅对 scheduler `pipeline.py`（PID `4012787`）发送 `SIGKILL`，未向活动训练进程发送信号；活动子进程 `WO_DCR/SYSU-CD-256`（PID `2849126`）保持运行。原状态备份为 `pipeline_status.before_parallel_20261218.json`，旧 `placement.json` 备份为各目录下 `placement.oom_20261218.json`；未修改任何源码或冻结 runtime。
+- 使用 runtime `run_one.py` 并行启动：`FULL/LEVIR-CD-256`（GPU0，PID `3658438`，实测 13334 MiB）、`BASE/SYSU-CD-256`（GPU0，PID `3658440`，7516 MiB）、`BASE/LEVIR-CD-256`（GPU1，PID `3658441`，7516 MiB）；加上仍在 GPU1 的 `WO_DCR/SYSU-CD-256`（PID `2849126`，12206 MiB）。启动后 GPU0 使用 21029/32607 MiB（free 11074，util 95%），GPU1 使用 19751/32607 MiB（free 12361，util 71%）；3 个新任务日志均出现训练 step 输出。
+- `pipeline_status.json` 已更新为 `running`、active 为上述 4 个 PID 对应任务、completed 仍为 4 个已完成任务、`failed=[]`，无剩余 pending 任务；旧 scheduler 已停止，无自动队列。待办：监控这 4 个 PID/输出，完成后 `collect_results.py`/`compare.py` 并更新根 README、指标表与 TXT 快照。
+
 ## 2026-12-18 12:18 · CASA-DualStream / Run1 夜间部分任务 OOM，已单槽 resume 剩余 6 任务
 
 - 2026-12-18 12:12 检查 `outputs/CASA-CD/CASA-DualStream/Run1/pipeline_status.json`：`completed` 为 `WO_DUALSTREAM/LEVIR-CD-256`（test F1 0.905249，val 选模，`independent_test=true`，best epoch 148）与 `WO_DCR/LEVIR-CD-256`（test F1 0.893999，best epoch 162）；其余 6 个任务失败，均为夜间 GPU1 被其他用户任务占用导致 `torch.OutOfMemoryError`（非代码/数据问题）。失败日志已保留为各任务目录下 `train_log.oom_20261218.txt`，旧 `pipeline.log` 复制为 `pipeline.oom_20261218.log`；未停止或改动任何他人进程。
