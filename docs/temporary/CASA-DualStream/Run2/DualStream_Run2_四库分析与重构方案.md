@@ -492,7 +492,7 @@ LEVIR 旁路在等召回表中比固定阈值少 4 个 FP，两者之间的极�
 | `WO_MCCD` | 普通分解 + 注意力 + DualStreamFusion + DCR | 1,991,181 | 1,953,537 |
 | `BASE` | 编码器 + `EncoderFusion` + DCR | 1,953,740 | 1,916,161 |
 
-Run1 FULL 的旧预算 2,004,731/1,967,152 和旧 §7.1 的 3,653 参数上下文/75.30 M MAC 不再代表当前树；新结构中注意力权重只作用于 16 维几何与锚点，不做大表检索，实际 MAC、延迟和峰值显存需由服务器预检/训练记录，不在本节重复旧数字。
+Run1 FULL 的旧预算 2,004,731/1,967,152 和旧 §7.1 的 3,653 参数上下文/75.30 M MAC 不再代表当前树；新结构中注意力权重只作用于 16 维几何与锚点，不做大表检索。部署折叠图（`switch_to_deploy()` 后）在服务器 GPU1 上用 `fvcore 0.1.5.post20221221` 的 `flop_count` 实测（FP32、batch=1、两期各 1×3×256×256，1 MAC 记 1 FLOP，仅计支持算子；元素级与双曲几何等 unsupported 操作不计入，不支持类数 ALL 19 / WO_ATTN 11 / WO_MCCD 18 / BASE 4）：`ALL 0.9535`、`WO_ATTN 0.9392`、`WO_MCCD 0.9609`、`BASE 0.8781` GFLOPs。延迟与峰值显存仍需由独立推理/训练记录给出，不用 GFLOPs 代理延迟。
 
 ### 7.2　等宽四臂消融与实验顺序
 
@@ -511,14 +511,14 @@ Run1 FULL 的旧预算 2,004,731/1,967,152 和旧 §7.1 的 3,653 参数上下�
 
 - **本地/服务器结构验证。** `models/test_CASA.py` 检查分解对调换后的对称/反对称、RMSNorm、MCCD 公式、Lorentz 距离与手动注意力、锚点初始化、时相交换与 `D` 取反、四臂构造/参数计数、全参梯度、优化器分组和部署折叠；`validate.py` 额外检查 CLI 无旧开关、旧文件已删、参数矩阵、四臂折叠最大差与二值差、MCCD/注意力 no-op 守卫（开关改变输出）及 encoder/head/decoder/分解/注意力权重梯度非零。部署折叠遵循 `strict_fp32_fold_v1`：原始与折叠模型输出最大绝对差 ≤$2\times10^{-4}$，二值阈值差为 0；本地 CPU 预检仅作冒烟，服务器 `prepare.py --fold-device cuda` 的 `readiness.json` 才作提交训练的依据。
 - **消融判定。** 在相同数据/训练预算/seed/选模规则下报告四臂完整 test 指标（含主阈值 0.5）和逐图 TP/FP/FN；`ALL−WO_ATTN` 衡量注意力在 MCCD 上的增量，`ALL−WO_MCCD` 衡量 MCCD 分组在注意力下的增量，`BASE−WO_MCCD` 区分编码器直连与普通分解+注意力的差异。不能仅凭单种子差异宣称结构收益；四臂结果须连同训练/部署参数、折叠误差、预检与最终 `evaluation_manifest.json` 一并归档。
-- **后续归档。** 结果只从各任务 `result.json`/`evaluation_manifest.json` 与完整 `TEST RESULTS` 汇入 `outputs/CASA-DualStream/Run2/`、根 `README.md`、`docs/experiment_metrics.xlsx` 和 `docs/temporary/CASA-DualStream/Run2/` TXT 快照。截至 2026-12-19 01:45，服务器 GPU1 预检已通过（四臂折叠最大差 ≤2.98e-7、二值差均为 0）并已启动 8 任务 pipeline（先并行 `ALL` 两库，其余按槽位续跑）；正式训练尚未完成，因而没有 Run2 端到端测试指标；任何来自 §2–6 的先验分析数字都不当作本模型的正式成绩。
+- **后续归档（已完成，2026-12-19）。** 8 个 Run2 任务已全部完成（8/8，pipeline 01:42:38 启动、12:25:52 结束；仅用物理 GPU1；实际 optimizer step：LEVIR 40,182、SYSU 40,125）。结果只从各任务 `result.json`/`evaluation_manifest.json` 与完整 `TEST RESULTS` 汇入 `outputs/CASA-DualStream/Run2/`、[根 README](../../../../README.md)、[docs/experiment_metrics.xlsx](../../../experiment_metrics.xlsx) 和 [Run2 TXT 快照](models_and_metrics_CASA-DualStream_Run2.txt)。正式 test（seed 2334，val 选模，`independent_test=true`，主阈值 0.5）六指标、参数与部署 GFLOPs 见根 README 的 Run2 结果节；正式任务部署折叠最大绝对差 ≤1.10e-6（≤2e-4），二值差均 0。结论：SYSU 上 `ALL` 最优（F1 81.55%，比 BASE 高 1.824 pp，比 WO_ATTN/WO_MCCD 高 0.713/1.199 pp）；LEVIR 四臂 F1 90.26–90.62%，差异不足以区分结构（单 seed 点估计，无多 seed 方差/显著性检验）。跨轮 Run1 `WO_DUALSTREAM`（82.16/90.52）与 Run2 `BASE`（79.72/90.26）名义结构/参数量相同但结果不同，原因不能由单轮确定，因此不用跨轮基线差声称绝对提升；任何来自 §2–6 的冻结特征分析数字都不当作本模型的正式成绩。
 
 ## 8　证据边界与复现入口
 
 - 第 2–6 节是冻结 Run1 特征与验证子集上的分析，不是 Run2 端到端结果。当前唯一工作树的模型说明见 [models/README.md](../../../../models/README.md)，服务器 staging、预检、四臂调度与收集脚本见 [train_scripts/CASA-DualStream/Run2/README.md](../../../../train_scripts/CASA-DualStream/Run2/README.md)；第 7 节给出当前代码接口、实测参数和四臂定义。
 - 四库结论适用于 RSML-3 当前的默认切片。高色差背景是可复现的代理分组。二值标签无法确定哪些差异由阴影、季节、配准或漏标造成。
 - 第 2.3 节比较不同维度的原始特征。第 2.4 节固定宽度，投影未经端到端学习。前者改变图像抽样，后者改变投影初值。每组的 24 次比较都共享部分数据，不能当作独立训练或显著性检验。
-- 第 4 节使用全量验证集的 Run1 权重。第 6 节是 LEVIR、SYSU 的固定子集与冻结模型干预，未把新 MCCD 和新读回联合训练。WHU、CDD 没有对应的已训练读回结论。最终精度、部署折叠、推理耗时与训练末期机制均待实测。
+- 第 4 节使用全量验证集的 Run1 权重。第 6 节是 LEVIR、SYSU 的固定子集与冻结模型干预，未把新 MCCD 和新读回联合训练。WHU、CDD 没有对应的已训练读回结论。Run2 端到端 8 任务已训练并归档（§7.3 与根 README），部署折叠已实测；推理延迟与峰值显存仍待独立测量，冻结特征分析结论不替代端到端成绩。
 
 **数据与图像。** 见[服务器说明](../../../RSML-3_服务器环境与变化检测数据统一说明.md)、[数据分析脚本](../../../../tools/CASA-DualStream/Run2/data.py)和[四库统计汇总](../../../../outputs/CASA-DualStream/Run2/analysis/data/summary.json)。
 

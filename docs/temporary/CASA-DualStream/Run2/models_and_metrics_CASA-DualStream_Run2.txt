@@ -1,0 +1,2982 @@
+# CASA-CD models snapshot + metrics
+# tag=CASA-DualStream  run=Run2  models_dir=models
+# CODE 为生成时的本地 models 快照；METRICS 来自 outputs/ 的正式 TEST 区块。
+# FLOPs(G) 口径（2026-12-19 补测）：switch_to_deploy() 部署折叠图，FP32，batch=1，输入两期 1x3x256x256；服务器 fvcore 0.1.5.post20221221 flop_count，1 MAC=1 FLOP，仅计支持算子（元素级/双曲几何等 unsupported 不计）。Run2 ALL/WO_ATTN/WO_MCCD/BASE = 0.9535/0.9392/0.9609/0.8781。
+# 训练时源码以对应轮次保存的 source_code.tar.gz 或历史代码归档为准。
+
+================================================================================
+## MODELS CODE (14 files)
+================================================================================
+
+================================================================================
+# FILE: models/operating_point.py
+================================================================================
+"""Exact pixel counts at a fixed validation threshold grid."""
+import numpy as np
+
+
+THRESHOLDS = np.linspace(.10, .70, 121, dtype=np.float32)
+DEFAULT_INDEX = int(np.searchsorted(THRESHOLDS, .5))
+
+
+class ThresholdCounts:
+    def __init__(self, thresholds=THRESHOLDS):
+        self.thresholds = np.asarray(thresholds, dtype=np.float32)
+        self.histogram = np.zeros((2, len(self.thresholds) + 1), dtype=np.int64)
+
+    def update(self, probabilities, targets):
+        bins = np.searchsorted(self.thresholds, probabilities, side='left')
+        joint = bins.ravel() + self.histogram.shape[1] * targets.ravel().astype(np.int64)
+        self.histogram += np.bincount(joint, minlength=self.histogram.size).reshape(self.histogram.shape)
+
+    def curve(self):
+        fp, tp = np.cumsum(self.histogram[:, :0:-1], axis=1)[:, ::-1]
+        fn = self.histogram[1].sum() - tp
+        tn = self.histogram[0].sum() - fp
+        return [dict(threshold=round(float(threshold), 3), tp=int(t), fp=int(f), fn=int(n), tn=int(k),
+                     F1=float(2*t / max(2*t+f+n, 1)), recall=float(t / max(t+n, 1)),
+                     precision=float(t / max(t+f, 1)))
+                for threshold, t, f, n, k in zip(self.thresholds, tp, fp, fn, tn)]
+
+    def summary(self):
+        curve = self.curve()
+        best = max(curve, key=lambda point: (point['F1'], -abs(point['threshold'] - .5)))
+        return dict(default=curve[DEFAULT_INDEX], best=best, curve=curve)
+
+================================================================================
+# FILE: models/test_CASA.py
+================================================================================
+"""Unit tests for CASA-DualStream Run2.
+
+Run from the repository root with:
+
+    python models/test_CASA.py
+"""
+import copy
+import math
+import sys
+from pathlib import Path
+
+import torch
+from torch.nn import functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from model import str_dcr
+from model.casa_net import ARMS, CASANet
+from model.dual_tar import (
+    MCCDDecompositionStage,
+    MultiScaleDualTAR,
+    PlainDualDecompositionStage,
+    RMSNorm,
+    mccd_terms,
+)
+from model.layers.hyperbolic_attention import (
+    HyperbolicPairedAttention,
+    lorentz_distance,
+    lorentz_lift,
+)
+from model.metric_tool import ConfuseMatrixMeter
+from operating_point import ThresholdCounts
+from train_CASA import (
+    BASE_LR,
+    attention_decay_names,
+    guide_loss,
+    learning_rate,
+    make_optimizer,
+    training_losses,
+    update_learning_rate,
+    verify_deployment,
+)
+
+
+def test_rms_norm_and_mccd_formula():
+    torch.manual_seed(0)
+    norm = RMSNorm(4)
+    with torch.no_grad():
+        norm.weight.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]))
+    x = torch.randn(2, 4, 3, 3)
+    expected = (x * torch.rsqrt(x.pow(2).mean(dim=1, keepdim=True) + norm.eps)
+                * norm.weight.view(1, -1, 1, 1))
+    assert torch.allclose(norm(x), expected, atol=1e-6)
+    assert torch.allclose(norm(-x), -norm(x), atol=1e-6)
+
+    a = torch.tensor([[[[2.0, -1.0], [0.5, 3.0]],
+                       [[1.0, 0.0], [2.0, -2.0]]]])
+    b = torch.tensor([[[[0.0, 1.0], [-0.5, 1.0]],
+                       [[2.0, 0.0], [-1.0, 2.0]]]])
+    m, d, p, c, r = mccd_terms(a, b)
+    assert torch.allclose(m, 0.5 * (a + b))
+    assert torch.allclose(d, a - b)
+    assert torch.allclose(p, a.abs() - b.abs())
+    assert torch.allclose(c, torch.sign(m) * F.relu(m.abs() - 0.5 * d.abs()))
+    assert torch.allclose(r, m - c)
+    assert torch.allclose(c + r, m)
+    swap_m, swap_d, swap_p, swap_c, swap_r = mccd_terms(b, a)
+    assert torch.allclose(swap_m, m)
+    assert torch.allclose(swap_d, -d)
+    assert torch.allclose(swap_p, -p)
+    assert torch.allclose(swap_c, c)
+    assert torch.allclose(swap_r, r)
+
+    stage = MCCDDecompositionStage(in_channels=2, dim=8)
+    content = torch.cat((stage.proj_c(c), stage.proj_r(r)), dim=1)
+    difference = torch.cat((stage.proj_d(d), stage.proj_p(p)), dim=1)
+    expected_m, expected_d = stage.norm_m(content), stage.norm_d(difference)
+    actual_m, actual_d = stage(a, b)
+    assert torch.allclose(actual_m, expected_m, atol=1e-6)
+    assert torch.allclose(actual_d, expected_d, atol=1e-6)
+    control_m, control_d = stage.plain_control(a, b)
+    assert not torch.allclose(actual_m, control_m)
+    assert not torch.allclose(actual_d, control_d)
+
+
+def test_dual_tar_modes():
+    torch.manual_seed(1)
+    channels, sizes = (24, 32, 96, 320), (64, 32, 16, 8)
+    pre = [torch.randn(2, c, s, s) for c, s in zip(channels, sizes)]
+    post = [torch.randn(2, c, s, s) for c, s in zip(channels, sizes)]
+    for use_mccd in (True, False):
+        module = MultiScaleDualTAR((24, 32, 96, 320), dim=64, use_mccd=use_mccd)
+        assert sum(p.numel() for p in module.parameters()) == 60_928
+        assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in module.modules())
+        for index, stage in enumerate(module.stages):
+            want_mccd = use_mccd and index in (1, 2)
+            assert isinstance(stage, MCCDDecompositionStage) == want_mccd
+            if not want_mccd:
+                assert isinstance(stage, PlainDualDecompositionStage)
+
+        m_a, d_a = module(pre, post)
+        m_b, d_b = module(post, pre)
+        assert len(m_a) == len(d_a) == 4
+        assert all(m.shape == (2, 64, s, s) for m, s in zip(m_a, sizes))
+        assert all(torch.allclose(x, y, atol=1e-5, rtol=1e-5)
+                   for x, y in zip(m_a, m_b))
+        assert all(torch.allclose(x, -y, atol=1e-5, rtol=1e-5)
+                   for x, y in zip(d_a, d_b))
+
+        module.zero_grad(set_to_none=True)
+        loss = sum(x.pow(2).mean() + y.pow(2).mean() for x, y in zip(*(m_a, d_a)))
+        loss.backward()
+        for stage in module.stages:
+            if isinstance(stage, MCCDDecompositionStage):
+                layers = (stage.proj_c, stage.proj_r, stage.proj_d, stage.proj_p,
+                          stage.norm_m, stage.norm_d)
+            else:
+                layers = (stage.proj_m, stage.proj_d, stage.norm_m, stage.norm_d)
+            for layer in layers:
+                grad = layer.weight.grad
+                assert grad is not None and torch.isfinite(grad).all()
+                assert grad.abs().sum() > 0
+
+
+def _attention_manual(attention, m_list, d_list, index):
+    m_hat = attention.norm_m[index](m_list[index])
+    d_hat = attention.norm_d[index](d_list[index])
+    u = attention.proj_m(m_hat.float()) / 4.0
+    v = attention.proj_d(d_hat.float()).abs() / 4.0
+    batch, _, height, width = u.shape
+    q = lorentz_lift(u.flatten(2).transpose(1, 2))
+    x = lorentz_lift(v.flatten(2).transpose(1, 2))
+    anchors = lorentz_lift(attention.anchors[index].float())
+
+    keys = anchors[:, 0]
+    positive = anchors[:, 1]
+    negative = anchors[:, 2]
+
+    def distance(a, b):
+        return (a[..., :1] * b[:, 0].view(1, 1, -1)
+                - torch.einsum("bnd,gd->bng", a[..., 1:], b[:, 1:]))
+
+    logits = -(distance(q, keys) - 1.0) / attention.temperature
+    alpha = torch.softmax(logits, dim=-1)
+    plus = distance(x, positive)
+    minus = distance(x, negative)
+    contrast = (minus - plus) / (minus + plus)
+    evidence = (alpha * contrast).sum(dim=-1).view(batch, 1, height, width)
+    return evidence, attention.guide(d_hat.abs())
+
+
+def test_hyperbolic_attention_geometry_and_function():
+    torch.manual_seed(2)
+    point = torch.randn(2, 5, 3)
+    lifted = lorentz_lift(point)
+    assert lifted.shape == (2, 5, 4)
+    assert torch.allclose(
+        lifted[..., 0], torch.sqrt(1.0 + point.pow(2).sum(dim=-1)))
+    assert torch.allclose(lorentz_distance(lifted, lifted), torch.ones(2, 5), atol=1e-5)
+    other = lorentz_lift(torch.randn(2, 5, 3))
+    assert torch.allclose(lorentz_distance(lifted, other),
+                          lorentz_distance(other, lifted), atol=1e-5)
+    assert (lorentz_distance(lifted, other) >= 1.0).all()
+
+    torch.manual_seed(3)
+    attention = HyperbolicPairedAttention(collect_diag=True)
+    assert sum(p.numel() for p in attention.parameters()) == 4_161
+    assert attention.anchors.shape == (4, 8, 3, 16)
+    assert 0.20 < float(attention.anchors.detach().std()) < 0.30
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in attention.modules())
+
+    small = HyperbolicPairedAttention(
+        channels=4, dim=2, groups=2, scales=4, collect_diag=True)
+    m = [torch.randn(2, 4, 2, 2) for _ in range(4)]
+    d = [torch.randn(2, 4, 2, 2) for _ in range(4)]
+    evidence, auxiliary = small(m, d, return_aux=True)
+    assert len(evidence) == 4 and len(auxiliary["guide_logits"]) == 4
+    assert all(e.shape == (2, 1, 2, 2) for e in evidence)
+    assert all(g.shape == (2, 1, 2, 2) for g in auxiliary["guide_logits"])
+    assert all(torch.isfinite(e).all() and (e.abs() <= 1.0 + 1e-5).all()
+               for e in evidence)
+    for index in range(4):
+        expected_e, expected_g = _attention_manual(small, m, d, index)
+        assert torch.allclose(evidence[index], expected_e, atol=1e-6)
+        assert torch.allclose(auxiliary["guide_logits"][index], expected_g, atol=1e-6)
+
+    swapped, _ = small(m, [-item for item in d], return_aux=True)
+    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(evidence, swapped))
+    diag = small.diagnostics()
+    assert set(diag) == {"attention_entropy", "evidence_abs_mean", "anchors"}
+    assert diag["anchors"] == small.anchors.numel()
+    assert len(diag["attention_entropy"]) == 4
+    assert all(math.isfinite(v) for v in diag["attention_entropy"])
+
+    # Full-size gradient check: all attention parameters must receive gradient.
+    torch.manual_seed(4)
+    full = HyperbolicPairedAttention(collect_diag=False).train()
+    sizes = (64, 32, 16, 8)
+    m = [torch.randn(1, 64, s, s) for s in sizes]
+    d = [torch.randn(1, 64, s, s) for s in sizes]
+    target = torch.randint(0, 2, (1, 1, 64, 64)).float()
+    evidence, auxiliary = full(m, d, return_aux=True)
+    loss = sum(e.pow(2).mean() for e in evidence)
+    loss = loss + sum(F.binary_cross_entropy_with_logits(
+        z, F.adaptive_avg_pool2d(target, z.shape[-2:]))
+        for z in auxiliary["guide_logits"])
+    loss.backward()
+    for name, parameter in full.named_parameters():
+        grad = parameter.grad
+        assert grad is not None and torch.isfinite(grad).all(), name
+        assert grad.abs().sum() > 0, name
+
+    # The guide is training-only and removing it must not change evidence.
+    full.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        reference, _ = full(m, d, return_aux=True)
+        deploy = copy.deepcopy(full).eval().switch_to_deploy()
+        assert sum(p.numel() for p in deploy.parameters()) == 4_096
+        assert deploy.guide is None
+        deployed, auxiliary_deploy = deploy(m, d, return_aux=True)
+        assert "guide_logits" not in auxiliary_deploy
+        assert all(torch.equal(a, b) for a, b in zip(reference, deployed))
+        assert deploy.switch_to_deploy() is deploy
+        assert sum(p.numel() for p in deploy.parameters()) == 4_096
+
+
+def test_centering_formula_and_legacy_removed():
+    torch.manual_seed(6)
+    z0 = torch.randn(2, 1, 4, 4, requires_grad=True)
+    e = torch.randn(2, 1, 4, 4, requires_grad=True)
+    output = CASANet._center_evidence(z0, [e], (4, 4))
+    log_weight = -F.softplus(z0.detach()) - F.softplus(-z0.detach())
+    weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(z0)
+    centered = (weights * e).sum(dim=(1, 2, 3), keepdim=True)
+    assert torch.allclose(output, z0 + e - centered, atol=1e-6)
+    upstream = torch.randn_like(output)
+    (output * upstream).sum().backward()
+    assert torch.allclose(z0.grad, upstream, atol=1e-5)
+    expected_e_grad = upstream - upstream.sum(
+        dim=(1, 2, 3), keepdim=True) * weights
+    assert torch.allclose(e.grad, expected_e_grad, atol=1e-5)
+
+    evidence = [torch.randn(2, 1, 4, 4) for _ in range(4)]
+    average = torch.stack([F.interpolate(item, size=(4, 4), mode="bilinear",
+                                         align_corners=False)
+                           for item in evidence], dim=0).mean(dim=0)
+    output = CASANet._center_evidence(z0.detach(), evidence, (4, 4))
+    log_weight = -F.softplus(z0.detach()) - F.softplus(-z0.detach())
+    weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(z0.detach())
+    expected = z0.detach() + average - (weights * average).sum(
+        dim=(1, 2, 3), keepdim=True)
+    assert torch.allclose(output, expected, atol=1e-6)
+
+    assert not hasattr(str_dcr, "PlainDecoder")
+    assert not hasattr(str_dcr, "build_decoder")
+    old_context = Path(__file__).resolve().parent / "model" / "layers" / "dual_stream_context.py"
+    assert not old_context.exists()
+
+
+def test_model_arms_deploy_guards_and_gradients():
+    torch.set_num_threads(4)
+    expected = {
+        "ALL": (1_991_181, 1_953_537),
+        "WO_ATTN": (1_987_020, 1_949_441),
+        "WO_MCCD": (1_991_181, 1_953_537),
+        "BASE": (1_953_740, 1_916_161),
+    }
+    a = torch.randn(1, 3, 128, 128)
+    b = torch.randn(1, 3, 128, 128)
+    target = torch.randint(0, 2, (1, 1, 128, 128)).float()
+
+    for arm in ARMS:
+        torch.manual_seed(3)
+        model = CASANet(None, arm=arm).eval()
+        assert sum(p.numel() for p in model.parameters()) == expected[arm][0]
+        assert model.arm == arm
+        assert (model.attention is not None) == (arm in ("ALL", "WO_MCCD"))
+        assert (model.dual_tar is not None) == (arm != "BASE")
+        if model.dual_tar is not None:
+            assert not any(isinstance(m, torch.nn.BatchNorm2d)
+                           for m in model.dual_tar.modules())
+        if model.attention is not None:
+            assert not any(isinstance(m, torch.nn.BatchNorm2d)
+                           for m in model.attention.modules())
+            assert sum(p.numel() for p in model.attention.parameters()) == 4_161
+        if arm == "BASE":
+            assert sum(p.numel() for p in model.encoder_fusion.parameters()) == 60_416
+        else:
+            assert sum(p.numel() for p in model.fuse.parameters()) == 32_768
+
+        with torch.no_grad():
+            logits, auxiliary = model(a, b, return_aux=True)
+            outputs = model(a, b)
+            prediction = model.predict(a, b)
+        assert len(logits) == 4 and len(outputs) == 4
+        assert all(x.shape == target.shape for x in logits)
+        assert all(torch.isfinite(x).all() for x in outputs)
+        assert all(torch.equal(z.sigmoid(), p) for z, p in zip(logits, outputs))
+        assert torch.allclose(prediction, outputs[0], atol=1e-6)
+        if model.attention is not None:
+            assert len(auxiliary["guide_logits"]) == 4
+            assert all(g.shape[1] == 1 for g in auxiliary["guide_logits"])
+        else:
+            assert auxiliary == {}
+
+        # No-op guards: with identical weights, the added branch must change logits.
+        with torch.no_grad():
+            if model.attention is not None:
+                control = copy.deepcopy(model)
+                control.attention = None
+                changed = control(a, b, return_aux=True)[0][0]
+                assert float((logits[0] - changed).abs().max()) > 1e-4, arm
+                del control
+            if model.dual_tar is not None and arm in ("ALL", "WO_ATTN"):
+                control = copy.deepcopy(model)
+                for stage in control.dual_tar.stages:
+                    if isinstance(stage, MCCDDecompositionStage):
+                        stage.forward = stage.plain_control
+                changed = control(a, b, return_aux=True)[0][0]
+                assert float((logits[0] - changed).abs().max()) > 1e-4, arm
+                del control
+
+        deploy, report = verify_deployment(model, torch.cat((a, b), 1))
+        assert report["max_diff"] <= 2e-4 and report["binary_disagreement"] == 0
+        assert sum(p.numel() for p in deploy.parameters()) == expected[arm][1]
+        if deploy.attention is not None:
+            assert deploy.attention.guide is None
+        assert not any(hasattr(m, "dw3") or hasattr(m, "pw1") or hasattr(m, "fuse_c")
+                       for m in deploy.decoder.modules())
+        with torch.no_grad():
+            folded = deploy(a, b)
+        assert all(torch.isfinite(x).all() for x in folded)
+        del deploy, model
+
+    # Every replaced branch must receive nonzero finite gradients in a real step.
+    for arm in ARMS:
+        torch.manual_seed(4)
+        model = CASANet(None, arm=arm).train()
+        optimizer = make_optimizer(model, encoder_lr_mult=0.5)
+        active = {"guide": 0.1 if arm in ("ALL", "WO_MCCD") else 0.0}
+        for _ in range(2):
+            optimizer.zero_grad(set_to_none=True)
+            logits, auxiliary = model(a, b, return_aux=True)
+            loss, main, auxiliary_loss = training_losses(
+                logits, auxiliary, target, active)
+            assert torch.isfinite(loss), arm
+            loss.backward()
+            assert all(torch.isfinite(p.grad).all() for p in model.parameters()
+                       if p.grad is not None), arm
+            optimizer.step()
+        grads = {name: p.grad for name, p in model.named_parameters()}
+        required = ["head.weight",
+                    "decoder.fuse3.fuse_c.weight",
+                    "decoder.block3.dw.dw3.weight",
+                    "decoder.block3.pw.pw_main.weight",
+                    "decoder.refine.pw.pw_main.weight"]
+        if arm == "BASE":
+            required += ["encoder_fusion.projections.0.weight",
+                         "encoder_fusion.projections.3.weight"]
+        else:
+            required += ["fuse.fuse.0.weight", "fuse.fuse.3.weight"]
+            if arm in ("ALL", "WO_ATTN"):
+                required += [
+                    "dual_tar.stages.0.proj_m.weight",
+                    "dual_tar.stages.1.proj_c.weight",
+                    "dual_tar.stages.1.proj_r.weight",
+                    "dual_tar.stages.1.proj_d.weight",
+                    "dual_tar.stages.1.proj_p.weight",
+                    "dual_tar.stages.2.norm_m.weight",
+                    "dual_tar.stages.3.proj_d.weight",
+                ]
+            else:
+                required += [
+                    f"dual_tar.stages.{i}.proj_m.weight" for i in range(4)
+                ] + [f"dual_tar.stages.{i}.norm_d.weight" for i in range(4)]
+            if arm in ("ALL", "WO_MCCD"):
+                required += [
+                    "attention.proj_m.weight", "attention.proj_d.weight",
+                    "attention.anchors", "attention.guide.weight",
+                    "attention.guide.bias",
+                ]
+                required += [f"attention.norm_m.{i}.weight" for i in range(4)]
+                required += [f"attention.norm_d.{i}.weight" for i in range(4)]
+        for name in required:
+            grad = grads[name]
+            assert grad is not None and torch.isfinite(grad).all(), (arm, name)
+            assert grad.abs().sum() > 0, (arm, name)
+        assert any(name.startswith("encoder.") and grad is not None
+                   and grad.abs().sum() > 0 for name, grad in grads.items()), arm
+        del model, optimizer
+
+
+def test_optimizer_groups_and_loss():
+    torch.set_num_threads(4)
+    model = CASANet(None, arm="ALL").train()
+    optimizer = make_optimizer(model, encoder_lr_mult=0.5)
+    assert [g["group_name"] for g in optimizer.param_groups] == [
+        "encoder", "body", "attention_decay", "attention_no_decay"]
+    all_ids = [id(p) for g in optimizer.param_groups for p in g["params"]]
+    assert len(all_ids) == len(set(all_ids)) == len(list(model.parameters()))
+    decay = attention_decay_names(model)
+    assert decay == {"attention.proj_m.weight", "attention.proj_d.weight",
+                     "attention.guide.weight"}
+    for group in optimizer.param_groups:
+        assert group["weight_decay"] in (0.0, 1e-4)
+        if group["group_name"] == "encoder":
+            assert group["lr_scale"] == 0.5
+        else:
+            assert group["lr_scale"] == 1.0
+        if group["group_name"] == "attention_decay":
+            assert len(group["params"]) == 3
+        if group["group_name"] == "attention_no_decay":
+            assert all(group["weight_decay"] == 0.0 for _ in [0])
+    update_learning_rate(optimizer, 0.001)
+    for group in optimizer.param_groups:
+        assert group["lr"] == 0.001 * group["lr_scale"]
+
+    assert learning_rate(BASE_LR, 0, 1000) == BASE_LR * 0.9 * 1 / 200 + 0.1 * BASE_LR
+    assert learning_rate(BASE_LR, 200, 1000) == BASE_LR * (1 - 0.2) ** 0.9
+    assert learning_rate(BASE_LR, 1000, 1000) == 0.0
+
+    base = CASANet(None, arm="BASE").train()
+    base_opt = make_optimizer(base)
+    base_ids = [id(p) for g in base_opt.param_groups for p in g["params"]]
+    assert len(base_ids) == len(set(base_ids)) == len(list(base.parameters()))
+    assert all(len(g["params"]) == 0 for g in base_opt.param_groups
+               if g["group_name"].startswith("attention"))
+
+    a = torch.randn(1, 3, 128, 128)
+    b = torch.randn(1, 3, 128, 128)
+    target = torch.randint(0, 2, (1, 1, 128, 128)).float()
+    model.eval()
+    with torch.no_grad():
+        logits, auxiliary = model(a, b, return_aux=True)
+        total, main, auxiliary_loss = training_losses(
+            logits, auxiliary, target, {"guide": 0.1})
+    expected_auxiliary = 0.1 * guide_loss(auxiliary["guide_logits"], target)
+    assert torch.allclose(total, main + auxiliary_loss)
+    assert torch.allclose(auxiliary_loss, expected_auxiliary, atol=1e-6)
+
+    base.eval()
+    with torch.no_grad():
+        logits_base, auxiliary_base = base(a, b, return_aux=True)
+        assert auxiliary_base == {}
+        total_base, main_base, auxiliary_base_loss = training_losses(
+            logits_base, auxiliary_base, target, {"guide": 0.0})
+    assert float(auxiliary_base_loss) == 0.0
+    assert torch.allclose(total_base, main_base)
+
+
+def test_metrics_and_operating_point():
+    probs = torch.tensor([[[[0.1, 0.49], [0.5, 0.9]]]], dtype=torch.float32)
+    truth = torch.tensor([[[[0.0, 0.0], [1.0, 1.0]]]], dtype=torch.float32)
+    meter = ConfuseMatrixMeter(n_class=2)
+    meter.update_cm(pr=(probs >= 0.5).long().numpy(), gt=truth.numpy())
+    scores = meter.get_scores()
+    manual_f1 = 2 * 2.0 / (2 * 2.0 + 0.0 + 0.0)
+    assert abs(scores["F1"] - manual_f1) < 1e-6
+    assert abs(scores["OA"] - 1.0) < 1e-6
+
+    op = ThresholdCounts()
+    op.update(probs.numpy(), truth.numpy())
+    summary = op.summary()
+    default = summary["default"]
+    assert default["threshold"] == 0.5
+    assert (default["tp"], default["fp"], default["fn"]) == (1, 0, 1)
+    assert abs(default["F1"] - 2.0 / 3.0) < 1e-6
+    best = summary["best"]
+    assert best["F1"] >= default["F1"]
+    point = next(p for p in summary["curve"] if abs(p["threshold"] - 0.3) < 1e-6)
+    predicted = probs >= 0.3
+    gt = truth >= 0.5
+    tp = int((predicted & gt).sum())
+    fp = int((predicted & ~gt).sum())
+    fn = int((~predicted & gt).sum())
+    assert (point["tp"], point["fp"], point["fn"]) == (tp, fp, fn)
+    assert abs(point["recall"] - tp / max(tp + fn, 1)) < 1e-9
+
+
+def main():
+    test_rms_norm_and_mccd_formula()
+    test_dual_tar_modes()
+    test_hyperbolic_attention_geometry_and_function()
+    test_centering_formula_and_legacy_removed()
+    test_model_arms_deploy_guards_and_gradients()
+    test_optimizer_groups_and_loss()
+    test_metrics_and_operating_point()
+    print("CASA-DualStream Run2 model tests PASS")
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+# FILE: models/test_data_pipeline.py
+================================================================================
+"""Data pipeline tests for the clean CASA-DualStream tree.
+
+Run from the repository root with:
+
+    python models/test_data_pipeline.py
+"""
+import random
+import sys
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from dataset import casa_transforms as T
+from dataset.dataset import Dataset, read_list
+from train_CASA import MEAN, STD, make_loader
+
+
+def _raw_pair(height=32, width=40, seed=0):
+    rng = np.random.default_rng(seed)
+    image = rng.integers(0, 256, (height, width, 6), dtype=np.uint8)
+    label = rng.integers(0, 2, (height, width), dtype=np.uint8) * 255
+    label[0, 0] = 0
+    return image, label
+
+
+def _write_fixture(root, names):
+    for folder in ("A", "B", "label"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7)
+    for index, name in enumerate(names):
+        pre = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        post = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        mask = np.zeros((48, 64), dtype=np.uint8)
+        mask[8:20 + index, 10:30] = 255
+        cv2.imwrite(str(root / "A" / name), pre)
+        cv2.imwrite(str(root / "B" / name), post)
+        cv2.imwrite(str(root / "label" / name), mask)
+
+
+def test_transforms_are_synchronous():
+    image, label = _raw_pair()
+    scaled = T.Scale(64, 48)(image, label)
+    assert scaled[0].shape == (48, 64, 6) and scaled[1].shape == (48, 64)
+    assert set(np.unique(scaled[1])).issubset({0, 255})
+
+    normalized = T.Normalize(MEAN, STD)(image, label)
+    assert normalized[0].dtype == np.float32 and normalized[1].dtype == np.float32
+    assert set(np.unique(normalized[1])).issubset({0.0, 1.0})
+    assert normalized[0].shape == image.shape
+
+    tensor = T.ToTensor()(*normalized)
+    assert tensor[0].shape == (6, 32, 40) and tensor[0].dtype == torch.float32
+    assert tensor[1].shape == (1, 32, 40) and tensor[1].dtype == torch.long
+    assert torch.isfinite(tensor[0]).all()
+
+    original_random = random.random
+    try:
+        random.random = lambda: 0.0
+        exchanged = T.RandomExchange()(image, label)[0]
+        assert np.array_equal(exchanged[:, :, :3], image[:, :, 3:6])
+        assert np.array_equal(exchanged[:, :, 3:6], image[:, :, :3])
+        flipped = T.RandomFlip()(image, label)
+        assert np.array_equal(flipped[0], image[::-1, ::-1])
+        assert np.array_equal(flipped[1], label[::-1, ::-1])
+        random.seed(0)
+        rotated = T.RandomRotate90()(image, label)
+        k = random.Random(0).randrange(4)
+        assert np.array_equal(rotated[0], np.rot90(image, k))
+        assert np.array_equal(rotated[1], np.rot90(label, k))
+    finally:
+        random.random = original_random
+
+
+def test_raw_dataset_and_loader():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        names = ["a.png", "b.png", "c.png"]
+        _write_fixture(root, names)
+        (root / "list").mkdir()
+        (root / "list" / "val.txt").write_text(
+            "\n".join([names[0], "", names[1], names[2]]) + "\n", encoding="utf-8")
+
+        assert read_list(str(root / "list" / "val.txt")) == names
+        transform = T.Compose([
+            T.Scale(256, 256), T.Normalize(MEAN, STD), T.ToTensor()])
+        dataset = Dataset(str(root), str(root / "list" / "val.txt"), transform)
+        assert len(dataset) == 3
+        image, label = dataset[0]
+        assert image.shape == (6, 256, 256) and image.dtype == torch.float32
+        assert label.shape == (1, 256, 256) and label.dtype == torch.long
+        assert set(torch.unique(label).tolist()).issubset({0, 1})
+        assert torch.isfinite(image).all()
+
+        loader = make_loader(root, "val", batch_size=2, workers=0, seed=9)
+        images, labels = next(iter(loader))
+        assert images.shape == (2, 6, 256, 256) and labels.shape == (2, 1, 256, 256)
+        assert torch.isfinite(images).all()
+
+
+if __name__ == "__main__":
+    test_transforms_are_synchronous()
+    test_raw_dataset_and_loader()
+    print("CASA-DualStream data pipeline tests PASS")
+
+================================================================================
+# FILE: models/train_CASA.py
+================================================================================
+"""Training script for CASA-DualStream Run2.
+
+Four clean arms are selected with ``--arm``:
+  ALL     : MCCD decomposition + hyperbolic paired attention + fusion + DCR
+  WO_ATTN : MCCD decomposition + fusion + DCR (attention disabled)
+  WO_MCCD : plain decomposition + hyperbolic paired attention + fusion + DCR
+  BASE    : encoder concat fusion + DCR (no DualStream)
+
+Only DCR is retained.  The training-only guide area head (weight 0.10) is
+removed during deployment together with DCR branch folding.
+"""
+import argparse
+import copy
+import hashlib
+import json
+import math
+import random
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from dataset.dataset import Dataset
+from dataset import casa_transforms as transforms
+from model.casa_net import ARMS, CASANet
+from model.metric_tool import ConfuseMatrixMeter
+from operating_point import ThresholdCounts
+
+PROTOCOL = "casa_dualstream_run2_v1"
+GUIDE_OBJECTIVE = "raw_area_bce"
+DEPLOY_POLICY = "strict_fp32_fold_v1"
+BASE_LR = 5e-4
+MEAN = [0.485, 0.456, 0.406] * 2
+STD = [0.229, 0.224, 0.225] * 2
+DATA_PROTOCOL = dict(
+    color_order="RGB", input_size=[256, 256], image_interpolation="bilinear",
+    mask_interpolation="nearest", normalization_mean=MEAN[:3],
+    normalization_std=STD[:3], label_threshold=128,
+    train_crop_probability=0.5, train_crop_max_margin=8,
+    horizontal_flip_probability=0.5, vertical_flip_probability=0.5,
+    quarter_turns=[0, 1, 2, 3], temporal_exchange_probability=0.5,
+    independent_photometric_augmentation=False, evaluation_augmentation=False)
+
+
+def loss_function(outputs, target):
+    """Deep supervision over four scales: BCE + (1 - Dice) per scale."""
+    loss = target.new_zeros(())
+    for logits in outputs:
+        output = logits.sigmoid()
+        intersection = (output * target).sum()
+        dice = (2 * intersection + 1e-5) / (output.sum() + target.sum() + 1e-5)
+        loss = loss + F.binary_cross_entropy_with_logits(logits, target) + 1 - dice
+    return loss
+
+
+def guide_loss(logits, target):
+    return sum(F.binary_cross_entropy_with_logits(
+        z, F.adaptive_avg_pool2d(target, z.shape[-2:])) for z in logits)
+
+
+def training_losses(outputs, auxiliary, target, weights):
+    primary = loss_function(outputs, target)
+    auxiliary_loss = outputs[0].new_zeros(())
+    if "guide_logits" in auxiliary:
+        auxiliary_loss = auxiliary_loss + weights["guide"] * guide_loss(
+            auxiliary["guide_logits"], target)
+    return primary + auxiliary_loss, primary, auxiliary_loss
+
+
+def learning_rate(base, step, total):
+    rate = base * (1 - step / total) ** 0.9
+    if step < 200:
+        rate = base * 0.9 * (step + 1) / 200 + 0.1 * base
+    return rate
+
+
+def attention_decay_names(model):
+    """Conv/Linear weights under ``attention.*`` that receive weight decay."""
+    return {f"{name}.weight" for name, layer in model.named_modules()
+            if name.startswith("attention.")
+            and isinstance(layer, (torch.nn.Conv2d, torch.nn.Linear))}
+
+
+def make_optimizer(model, encoder_lr_mult=1.0):
+    encoder, body, attention_decay, attention_no_decay = [], [], [], []
+    decay_names = attention_decay_names(model)
+    for name, parameter in model.named_parameters():
+        if name.startswith("encoder."):
+            encoder.append(parameter)
+        elif name in decay_names:
+            attention_decay.append(parameter)
+        elif name.startswith("attention."):
+            attention_no_decay.append(parameter)
+        else:
+            body.append(parameter)
+    groups = [
+        dict(params=encoder, weight_decay=1e-4, lr_scale=encoder_lr_mult,
+             group_name="encoder"),
+        dict(params=body, weight_decay=1e-4, lr_scale=1.0, group_name="body"),
+        dict(params=attention_decay, weight_decay=1e-4, lr_scale=1.0,
+             group_name="attention_decay"),
+        dict(params=attention_no_decay, weight_decay=0.0, lr_scale=1.0,
+             group_name="attention_no_decay"),
+    ]
+    return torch.optim.Adam(groups, lr=BASE_LR, betas=(0.9, 0.99), eps=1e-8)
+
+
+def update_learning_rate(optimizer, scheduled_base_lr):
+    for group in optimizer.param_groups:
+        group["lr"] = scheduled_base_lr * group["lr_scale"]
+
+
+def rng_state():
+    return dict(python=random.getstate(), numpy=np.random.get_state(),
+                torch=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+
+
+def restore_rng_state(state):
+    if not state:
+        return False
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if state["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+    return True
+
+
+def save_checkpoint(value, path):
+    temporary = path.with_suffix(".tmp")
+    torch.save(value, temporary)
+    temporary.replace(path)
+
+
+@contextmanager
+def strict_fold_precision():
+    benchmark = torch.backends.cudnn.benchmark
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
+        torch.set_float32_matmul_precision(precision)
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+        torch.backends.cudnn.benchmark = benchmark
+
+
+@torch.no_grad()
+def verify_deployment(model, image):
+    model.eval()
+    deploy = copy.deepcopy(model).switch_to_deploy().eval()
+    with strict_fold_precision():
+        original = model(image[:, :3], image[:, 3:])
+        folded = deploy(image[:, :3], image[:, 3:])
+        if not all(torch.isfinite(x).all() for x in (*original, *folded)):
+            raise FloatingPointError("non-finite deployment verification output")
+        differences = [float((a - b).abs().max()) for a, b in zip(original, folded)]
+        disagreement = int(((original[0] > 0.5) != (folded[0] > 0.5)).sum())
+    report = dict(policy=DEPLOY_POLICY, tolerance=2e-4, max_diff=differences[0],
+                  per_scale_max_diff=differences, binary_disagreement=disagreement)
+    print(f"[DEPLOY-VERIFICATION] {json.dumps(report)}", flush=True)
+    if max(differences) > 2e-4:
+        raise RuntimeError(f"deploy folding mismatch: {max(differences)}")
+    return deploy, report
+
+
+def source_files():
+    root = Path(__file__).resolve().parent.parent
+    return sorted(p.relative_to(root).as_posix() for p in (root / "models").rglob("*.py"))
+
+
+def make_loader(root, split, batch_size=32, workers=1, seed=2333):
+    operations = [transforms.Scale(256, 256)]
+    if split == "train":
+        operations += [transforms.RandomCropResize(8), transforms.RandomFlip(),
+                       transforms.RandomRotate90(), transforms.RandomExchange()]
+    operations += [transforms.Normalize(MEAN, STD), transforms.ToTensor()]
+    data = Dataset(file_root=str(root), list_path=str(root / "list" / f"{split}.txt"),
+                   transform=transforms.Compose(operations))
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    return torch.utils.data.DataLoader(
+        data, batch_size=batch_size, shuffle=split == "train",
+        num_workers=workers, pin_memory=False, drop_last=split == "train",
+        generator=generator)
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, operating_point=None, per_image=False):
+    model.eval()
+    meter = ConfuseMatrixMeter(n_class=2)
+    losses, rows = [], []
+    for image, target in loader:
+        image, target = image.to(device).float(), target.to(device).float()
+        logits, _ = model(image[:, :3], image[:, 3:], return_aux=True)
+        if not all(torch.isfinite(x).all() for x in logits):
+            raise FloatingPointError("non-finite evaluation prediction")
+        losses.append(float(loss_function(logits, target)))
+        prediction = logits[0] > 0
+        meter.update_cm(pr=prediction.long().cpu().numpy(), gt=target.cpu().numpy())
+        if operating_point is not None:
+            operating_point.update(logits[0].sigmoid().cpu().numpy(), target.cpu().numpy())
+        if per_image:
+            predicted = prediction.cpu().numpy().astype(bool)
+            truth = target.cpu().numpy().astype(bool)
+            for offset in range(predicted.shape[0]):
+                hit, real = predicted[offset, 0], truth[offset, 0]
+                rows.append((len(rows), int((hit & real).sum()),
+                             int((hit & ~real).sum()), int((~hit & real).sum())))
+    loss = sum(losses) / max(len(losses), 1)
+    return loss, meter.get_scores(), rows
+
+
+def build_parser():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset-root", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--checkpoint-dir", type=Path, required=True)
+    parser.add_argument("--pretrained", required=True)
+    parser.add_argument("--arm", choices=ARMS, required=True)
+    parser.add_argument("--max-steps", type=int, default=40000)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=1)
+    parser.add_argument("--encoder-lr-mult", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=2333)
+    parser.add_argument("--attention-seed", type=int, default=2333)
+    parser.add_argument("--guide-weight", type=float, default=0.1)
+    parser.add_argument("--selection-split", choices=("test", "val"), default="val")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--resume", action="store_true")
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    if args.guide_weight <= 0:
+        raise SystemExit("guide weight must be positive")
+    torch.set_num_threads(4)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cuda.matmul.allow_tf32 = False
+    device = torch.device(args.device)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = args.checkpoint_dir / "last.pth"
+    if checkpoint_path.exists() and not args.resume:
+        raise RuntimeError("training directory already contains a checkpoint")
+
+    train_loader = make_loader(args.dataset_root, "train", args.batch_size,
+                               args.num_workers, args.seed)
+    val_loader = make_loader(args.dataset_root, "val", args.batch_size,
+                             args.num_workers, args.seed + 1)
+    test_loader = make_loader(args.dataset_root, "test", args.batch_size,
+                              args.num_workers, args.seed + 2)
+    select_loader = test_loader if args.selection_split == "test" else val_loader
+    epochs = math.ceil(args.max_steps / len(train_loader))
+    actual_steps = epochs * len(train_loader)
+
+    arm = args.arm
+    uses_mccd = arm in ("ALL", "WO_ATTN")
+    uses_attention = arm in ("ALL", "WO_MCCD")
+    uses_dualstream = arm != "BASE"
+
+    model = CASANet(
+        args.pretrained, arm=arm, attention_seed=args.attention_seed,
+    ).to(device)
+    params = sum(p.numel() for p in model.parameters()) / 1e6
+    optimizer = make_optimizer(model, encoder_lr_mult=args.encoder_lr_mult)
+    active_weights = dict(guide=args.guide_weight if uses_attention else 0.0)
+    config = dict(
+        protocol=PROTOCOL, arm=arm, seed=args.seed,
+        attention_seed=args.attention_seed,
+        max_steps_requested=args.max_steps, batch_size=args.batch_size,
+        encoder_lr_mult=args.encoder_lr_mult, selection_split=args.selection_split,
+        guide_weight=args.guide_weight, dataset=str(args.dataset_root),
+        pretrained=args.pretrained,
+    )
+    module_config = dict(
+        arm=arm,
+        encoder="MobileNetV2; four scales 24/32/96/320 at 64/32/16/8",
+        dualstream=dict(
+            enabled=uses_dualstream,
+            mccd_enabled=uses_mccd,
+            decomposition_s1_s4=(
+                "M=mean(proj_m(pre),proj_m(post)); "
+                "D=proj_d(pre)-proj_d(post); RMSNorm"),
+            decomposition_s2_s3=(
+                "MCCD grouped 2x32: M=N_m([W_C C; W_R R]), "
+                "D_local=N_d([W_d d; W_p p]); RMSNorm"
+                if uses_mccd else
+                "plain mean/difference; RMSNorm (MCCD disabled)"),
+            coefficients=(
+                "m=(a+b)/2, d=a-b, p=|a|-|b|, "
+                "C=sgn(m)relu(|m|-|d|/2), R=m-C"),
+            difference_propagation=(
+                "D_s=D_s_local+Up_bilinear(D_{s+1}); M local only"),
+            decomposition_params=60928,
+            fusion="per-scale Conv2d(128,64,1,bias=False); params=32768",
+            attention=dict(
+                channels=64, dim=16, groups=8, scales=4, temperature=0.16,
+                share_projections_across_scales=True, projection_bias=False,
+                norms="8x RMSNorm(64) (M and D per scale)",
+                anchor_shape=[4, 8, 3, 16],
+                anchor_init="N(0, 1/16) (variance 1/16; std 0.25)",
+                query_scale=0.25,
+                distance="H(x,y)=x0*y0-dot(x_vec,y_vec), curvature -1",
+                logits="-(H(Q,K)-1)/0.16",
+                pair_contrast="(H^- - H^+)/(H^- + H^+)",
+                evidence_average="equal mean of four bilinear-upsampled scales",
+                centering=(
+                    "z=z0+e-ebar; w=softmax_space(-softplus(z0.detach())"
+                    "-softplus(-z0.detach())); ebar=sum(w*e)"),
+                guide_objective=GUIDE_OBJECTIVE,
+                guide_input="abs(norm_d(D))",
+                guide_removed_in_deploy=True,
+                trainable_params=4161,
+                deploy_params_without_guide=4096,
+            ) if uses_attention else None,
+        ),
+        base_fusion=(
+            dict(type="per-scale Conv2d(2c,64,1,bias=False)", params=60416)
+            if arm == "BASE" else None),
+        decoder=dict(name="DCR", only_decoder=True, deploy_foldable=True),
+    )
+    manifest = dict(
+        config=config, actual_steps=actual_steps, epochs=epochs,
+        train_batches=len(train_loader), batch_size=args.batch_size,
+        lr=BASE_LR, encoder_lr=BASE_LR * args.encoder_lr_mult,
+        encoder_lr_mult=args.encoder_lr_mult,
+        optimizer="Adam(beta1=0.9,beta2=0.99,eps=1e-8)",
+        weight_decay=dict(encoder=1e-4, body=1e-4,
+                          attention_projection=1e-4,
+                          attention_non_projection=0.0),
+        optimizer_groups=[dict(name=g["group_name"], lr_scale=g["lr_scale"],
+                               weight_decay=g["weight_decay"],
+                               params=len(g["params"]))
+                          for g in optimizer.param_groups],
+        selection=f"best {args.selection_split} F1 at threshold 0.5 each epoch, ties update",
+        selection_split=args.selection_split,
+        independent_test=args.selection_split == "val",
+        evaluation_starts_at_epoch=0, evaluation_split=args.selection_split,
+        calibration_split="val", test_primary_threshold=0.5,
+        preprocessing=DATA_PROTOCOL, label_threshold=128, deep_supervision=4,
+        guide_objective=GUIDE_OBJECTIVE if uses_attention else None,
+        auxiliary_weights=active_weights,
+        module_config=module_config,
+        deploy_policy=DEPLOY_POLICY, deploy_tolerance=2e-4,
+        source_files=source_files(), dataset=str(args.dataset_root),
+        pretrained=args.pretrained,
+    )
+
+    start_epoch, step, best_f1, best_epoch, best_weights = 0, 0, -1.0, -1, None
+    if args.resume:
+        if not checkpoint_path.exists():
+            raise RuntimeError("--resume requested without last.pth")
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if checkpoint["manifest"].get("config") != config:
+            raise RuntimeError("checkpoint training configuration differs")
+        manifest = checkpoint["manifest"]
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        restore_rng_state(checkpoint.get("rng_state"))
+        if checkpoint.get("loader_rng_state") is not None:
+            train_loader.generator.set_state(checkpoint["loader_rng_state"])
+        start_epoch = checkpoint["epoch"]
+        step = checkpoint["step"]
+        best_f1 = checkpoint["best_f1"]
+        best_epoch = checkpoint["best_epoch"]
+        best_weights = checkpoint["best_weights"]
+        print(f"[RESUME] epoch={start_epoch} step={step} best_f1={best_f1:.6f}", flush=True)
+    else:
+        for parent in (args.output_dir, args.checkpoint_dir):
+            (parent / "run_manifest.json").write_text(
+                json.dumps(manifest, indent=2), encoding="utf-8")
+            (parent / "arch.json").write_text(json.dumps(dict(
+                arch="CASA-DualStream", protocol=PROTOCOL, arm=arm,
+                use_mccd=uses_mccd, use_attention=uses_attention,
+                use_dualstream=uses_dualstream, decoder="dcr", dim=64,
+                attention_seed=args.attention_seed,
+                selection_split=args.selection_split), indent=2),
+                encoding="utf-8")
+
+    evaluation_manifest = dict(
+        protocol=PROTOCOL, deploy_verification=DEPLOY_POLICY, tolerance=2e-4,
+        source_files=manifest["source_files"],
+        selection_split=args.selection_split,
+        independent_test=args.selection_split == "val", calibration_split="val",
+        test_backend="training settings restored after fold verification")
+    (args.output_dir / "evaluation_manifest.json").write_text(
+        json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
+    print(f"[PROTOCOL-VERSION] {PROTOCOL}", flush=True)
+    print(f"[GUIDE-OBJECTIVE] {GUIDE_OBJECTIVE if uses_attention else 'none'}", flush=True)
+    print(f"[CONFIG] {json.dumps(manifest)}", flush=True)
+    print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
+    print(f"[MAX-STEPS] requested={args.max_steps} actual={actual_steps} "
+          f"epochs={epochs} train_batches={len(train_loader)}", flush=True)
+    started = time.time()
+    torch.cuda.reset_peak_memory_stats() if device.type == "cuda" else None
+    for epoch in range(start_epoch, epochs):
+        model.train()
+        epoch_loss, main_sum, auxiliary_sum, tick = 0.0, 0.0, 0.0, time.time()
+        guide_sum = 0.0
+        for image, target in train_loader:
+            image, target = image.to(device).float(), target.to(device).float()
+            lr = learning_rate(BASE_LR, step, actual_steps)
+            update_learning_rate(optimizer, lr)
+            optimizer.zero_grad(set_to_none=True)
+            outputs, auxiliary = model(image[:, :3], image[:, 3:], return_aux=True)
+            if not all(torch.isfinite(x).all() for x in outputs):
+                raise FloatingPointError(f"non-finite prediction at step {step}")
+            loss, main_loss, auxiliary_loss = training_losses(
+                outputs, auxiliary, target, active_weights)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"non-finite loss at step {step}")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"),
+                                            error_if_nonfinite=True, foreach=True)
+            optimizer.step()
+            epoch_loss += float(loss.detach())
+            main_sum += float(main_loss.detach())
+            auxiliary_sum += float(auxiliary_loss.detach())
+            if "guide_logits" in auxiliary:
+                guide_sum += float(guide_loss(auxiliary["guide_logits"], target).detach())
+            step += 1
+            if step % 100 == 0:
+                print(f"[TRAIN] step={step}/{actual_steps} loss={float(loss.detach()):.5f} "
+                      f"lr={lr:.8f} encoder_lr={lr * args.encoder_lr_mult:.8f}", flush=True)
+        batches = len(train_loader)
+        print(f"[TRAIN-EPOCH] epoch={epoch} loss={epoch_loss / batches:.6f} "
+              f"main={main_sum / batches:.6f} auxiliary={auxiliary_sum / batches:.6f} "
+              f"guide={guide_sum / batches:.6f} lr={lr:.8f} "
+              f"encoder_lr={lr * args.encoder_lr_mult:.8f}", flush=True)
+        eval_loss, score, _ = evaluate(model, select_loader, device)
+        print(f"Epoch {epoch}/{epochs} | Loss={eval_loss:.6f} | "
+              f"Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | "
+              f"OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | "
+              f"Kappa={score['Kappa']:.6f} | t={time.time() - tick:.1f}s", flush=True)
+        improved = score["F1"] >= best_f1
+        if improved:
+            best_f1, best_epoch = float(score["F1"]), epoch
+            best_weights = {name: tensor.detach().to("cpu", copy=True)
+                            for name, tensor in model.state_dict().items()}
+        save_checkpoint(dict(
+            epoch=epoch + 1, step=step, model=model.state_dict(),
+            optimizer=optimizer.state_dict(), best_f1=best_f1,
+            best_epoch=best_epoch, best_weights=best_weights, manifest=manifest,
+            rng_state=rng_state(),
+            loader_rng_state=train_loader.generator.get_state(),
+        ), checkpoint_path)
+        if improved:
+            save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
+
+    if best_weights is None:
+        best_weights = {name: tensor.detach().to("cpu", copy=True)
+                        for name, tensor in model.state_dict().items()}
+        best_epoch = epochs - 1
+    model.load_state_dict(best_weights)
+    _, last_val_score, _ = evaluate(model, val_loader, device)
+    image, _ = next(iter(val_loader))
+    image = image[:1].to(device).float()
+    deploy, deployment = verify_deployment(model, image)
+    difference, disagreement = deployment["max_diff"], deployment["binary_disagreement"]
+    (args.output_dir / "deploy_check.json").write_text(
+        json.dumps(deployment, indent=2), encoding="utf-8")
+    operating_point = ThresholdCounts()
+    evaluate(deploy, val_loader, device, operating_point=operating_point)
+    calibration = operating_point.summary()
+    threshold = calibration["best"]["threshold"]
+    secondary = ThresholdCounts([threshold])
+    test_loss, score, per_image_rows = evaluate(
+        deploy, test_loader, device, operating_point=secondary, per_image=True)
+    table = np.asarray(per_image_rows, dtype=np.int64)
+    list_path = Path(args.dataset_root) / "list" / "test.txt"
+    list_lines = list_path.read_text(encoding="utf-8").splitlines() if list_path.is_file() else []
+    np.savez(
+        args.output_dir / "per_image_cm.npz", index=table[:, 0], tp=table[:, 1],
+        fp=table[:, 2], fn=table[:, 3], dataset=str(Path(args.dataset_root).name),
+        split="test", batch_size=args.batch_size, threshold=0.5,
+        images=len(table), list_entries=len(list_lines), list_path=str(list_path),
+        list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
+        protocol=PROTOCOL, seed=args.seed, arm=arm,
+        selection_split=args.selection_split)
+    print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
+          f"(list {len(list_lines)} entries)", flush=True)
+    (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
+        selection_split=args.selection_split, calibration_split="val",
+        best_epoch=best_epoch, validation=calibration,
+        test_calibrated=secondary.curve()[0]), indent=2), encoding="utf-8")
+    deploy_params = sum(p.numel() for p in deploy.parameters()) / 1e6
+    result = dict(
+        protocol=PROTOCOL, arm=arm, mccd=uses_mccd, attention=uses_attention,
+        dualstream=uses_dualstream, decoder="dcr",
+        module="dualstream" if uses_dualstream else "encoder",
+        metrics=score, best_epoch=best_epoch, selection_split=args.selection_split,
+        independent_test=args.selection_split == "val", best_selection_f1=best_f1,
+        last_val_f1=last_val_score["F1"], calibration_split="val",
+        test_threshold=0.5, test_calibrated=secondary.curve()[0],
+        optimizer_steps=step, test_loss=test_loss, total_params_m=params,
+        deploy_params_m=deploy_params, elapsed_seconds=time.time() - started,
+        deploy_verification=DEPLOY_POLICY, deploy_max_diff=difference,
+        deploy_binary_disagreement=disagreement,
+    )
+    (args.output_dir / "result.json").write_text(
+        json.dumps(result, indent=2), encoding="utf-8")
+    peak_memory = torch.cuda.max_memory_allocated() / 1024 ** 2 if device.type == "cuda" else 0.0
+    print("=== TEST RESULTS ===", flush=True)
+    print(f"[MODE] casa_dualstream_run2_{arm}", flush=True)
+    print(f"[TOTAL-PARAMS] {deploy_params:.6f} M", flush=True)
+    print(f"[TRAINABLE-PARAMS] {params:.6f} M", flush=True)
+    print(f"Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | "
+          f"OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | "
+          f"Kappa={score['Kappa']:.6f}", flush=True)
+    print(f"[BEST-EPOCH] {best_epoch}", flush=True)
+    print(f"[DEPLOY-CHECK] maxdiff={difference:.3e} "
+          f"binary_disagreement={disagreement}", flush=True)
+    print(f"[TIME-SCOPE] complete_run", flush=True)
+    print(f"[TIME] {time.time() - started:.1f}s [PEAK-MEMORY] {peak_memory:.0f} MiB", flush=True)
+    print("=== END TEST RESULTS ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+# FILE: models/dataset\casa_transforms.py
+================================================================================
+import numpy as np
+import torch
+import random
+import cv2
+import numpy
+
+
+class Scale(object):
+    """Resize image and label to a fixed size"""
+
+    def __init__(self, wi, he):
+        self.w = wi
+        self.h = he
+
+    def __call__(self, img, label):
+        img = cv2.resize(img, (self.w, self.h))
+        label = cv2.resize(label, (self.w, self.h), interpolation=cv2.INTER_NEAREST)
+        return [img, label]
+
+
+class RandomCropResize(object):
+    """Random crop followed by resize back to original size"""
+
+    def __init__(self, crop_area):
+        self.cw = crop_area
+        self.ch = crop_area
+
+    def __call__(self, img, label):
+        if random.random() < 0.5:
+            h, w = img.shape[:2]
+            top, bottom = random.randint(0, self.ch), random.randint(0, self.ch)
+            left, right = random.randint(0, self.cw), random.randint(0, self.cw)
+
+            img_crop = img[top:h - bottom, left:w - right]
+            label_crop = label[top:h - bottom, left:w - right]
+
+            img_crop = cv2.resize(img_crop, (w, h))
+            label_crop = cv2.resize(label_crop, (w, h), interpolation=cv2.INTER_NEAREST)
+            return img_crop, label_crop
+
+        return [img, label]
+
+
+class RandomFlip(object):
+    """Random horizontal and vertical flip"""
+
+    def __call__(self, image, label):
+        if random.random() < 0.5:
+            image = cv2.flip(image, 0)
+            label = cv2.flip(label, 0)
+        if random.random() < 0.5:
+            image = cv2.flip(image, 1)
+            label = cv2.flip(label, 1)
+        return [image, label]
+
+
+class RandomExchange(object):
+    """Randomly swap pre- and post-event images (for bi-temporal input)"""
+
+    def __call__(self, image, label):
+        if random.random() < 0.5:
+            pre_img = image[:, :, 0:3]
+            post_img = image[:, :, 3:6]
+            image = numpy.concatenate((post_img, pre_img), axis=2)
+        return [image, label]
+
+
+class RandomRotate90(object):
+    """Apply one shared quarter-turn rotation to both dates and the mask."""
+
+    def __call__(self, image, label):
+        k = random.randrange(4)
+        return [np.rot90(image, k).copy(), np.rot90(label, k).copy()]
+
+
+class Normalize(object):
+    """Normalize both RGB dates and binarize the 0/255 change mask."""
+
+    def __init__(self, mean, std):
+        self.mean = mean
+        self.std = std
+
+    def __call__(self, image, label):
+        image = image.astype(np.float32) / 255.0
+        label = (label >= 128).astype(np.float32)
+
+        for i in range(6):
+            image[:, :, i] = (image[:, :, i] - self.mean[i]) / self.std[i]
+
+        return [image, label]
+
+
+class ToTensor(object):
+    """Convert numpy arrays to PyTorch tensors"""
+
+    def __init__(self, scale=1):
+        self.scale = scale
+
+    def __call__(self, image, label):
+        if self.scale != 1:
+            h, w = label.shape[:2]
+            image = cv2.resize(image, (w, h))
+            label = cv2.resize(
+                label,
+                (int(w / self.scale), int(h / self.scale)),
+                interpolation=cv2.INTER_NEAREST
+            )
+
+        image = np.ascontiguousarray(image.transpose((2, 0, 1)))
+
+        image_tensor = torch.from_numpy(image)
+        label_tensor = torch.LongTensor(
+            np.array(label, dtype=np.int_)
+        ).unsqueeze(0)
+
+        return [image_tensor, label_tensor]
+
+
+class Compose(object):
+    """Compose multiple transforms"""
+
+    def __init__(self, transforms):
+        self.transforms = transforms
+
+    def __call__(self, *args):
+        for t in self.transforms:
+            args = t(*args)
+        return args
+
+================================================================================
+# FILE: models/dataset\dataset.py
+================================================================================
+import cv2
+from os.path import join as osp
+import numpy
+import torch.utils.data
+
+
+def read_list(list_path):
+    """Read a list/*.txt file: one image filename per line.
+
+    The server-side dataset layout is `<root>/{A,B,label}/` + `<root>/list/*.txt`.
+    """
+    with open(list_path, "r") as f:
+        names = [line.strip() for line in f if line.strip()]
+    return names
+
+
+class Dataset(torch.utils.data.Dataset):
+    """Bi-temporal change detection dataset in A/B/label + list format.
+
+    Args:
+        file_root: dataset root containing A/ B/ label/ dirs
+        list_path: path to list/*.txt with image filenames
+        transform: Compose of Transforms
+    """
+    def __init__(self, file_root, list_path, transform=None):
+        self.file_list = read_list(list_path)
+
+        self.pre_images = [osp(file_root, 'A', x) for x in self.file_list]
+        self.post_images = [osp(file_root, 'B', x) for x in self.file_list]
+        self.gts = [osp(file_root, 'label', x) for x in self.file_list]
+
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.pre_images)
+
+    def __getitem__(self, idx):
+        pre_image_name = self.pre_images[idx]
+        label_name = self.gts[idx]
+        post_image_name = self.post_images[idx]
+
+        pre_image = cv2.cvtColor(cv2.imread(pre_image_name), cv2.COLOR_BGR2RGB)
+        label = cv2.imread(label_name, 0)
+        post_image = cv2.cvtColor(cv2.imread(post_image_name), cv2.COLOR_BGR2RGB)
+
+        img = numpy.concatenate((pre_image, post_image), axis=2)
+
+        if self.transform:
+            [img, label] = self.transform(img, label)
+
+        return img, label
+
+================================================================================
+# FILE: models/model\casa_net.py
+================================================================================
+"""MobileNetV2 encoder -> DualStream-Run2 -> DCR network.
+
+Four clean ablation arms are supported:
+  ALL      : MCCD decomposition + hyperbolic paired attention + fusion + DCR
+  WO_ATTN  : MCCD decomposition + fusion + DCR (no attention)
+  WO_MCCD  : plain decomposition + hyperbolic paired attention + fusion + DCR
+  BASE     : per-scale encoder concat fusion + DCR
+
+Only DCR is retained as the decoder.  There is no plain decoder, detail head,
+dual-bank retrieval or geometry regularizer in this tree.
+"""
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from model.dual_tar import MultiScaleDualTAR
+from model.layers.hyperbolic_attention import HyperbolicPairedAttention
+from model.mobilenet_v2 import mobilenet_v2
+from model.str_dcr import DCRDecoder
+
+ARMS = ("ALL", "WO_ATTN", "WO_MCCD", "BASE")
+
+
+class EncoderFusion(nn.Module):
+    """Bi-temporal baseline without DualStream: concat and 1x1 project each scale."""
+
+    def __init__(self, in_channels=(24, 32, 96, 320), dim=64):
+        super().__init__()
+        self.projections = nn.ModuleList(
+            [nn.Conv2d(2 * channels, dim, 1, bias=False) for channels in in_channels])
+
+    def forward(self, pre_feats, post_feats):
+        return [projection(torch.cat((pre, post), dim=1))
+                for projection, pre, post in zip(self.projections, pre_feats, post_feats)]
+
+
+class DualStreamFusion(nn.Module):
+    """Per-scale concat fusion: [M; D] (128) -> 64."""
+
+    def __init__(self, channels=128, dim=64, scales=4):
+        super().__init__()
+        self.fuse = nn.ModuleList(
+            [nn.Conv2d(channels, dim, 1, bias=False) for _ in range(scales)])
+
+    def forward(self, m_list, d_list):
+        if len(m_list) != len(self.fuse) or len(d_list) != len(self.fuse):
+            raise ValueError("DualStreamFusion expects four feature scales")
+        return [layer(torch.cat((m, d), dim=1))
+                for layer, m, d in zip(self.fuse, m_list, d_list)]
+
+
+class CASANet(nn.Module):
+    def __init__(self, pretrained_path=None, arm="ALL", attention_seed=2333,
+                 collect_diag=False):
+        super().__init__()
+        if arm not in ARMS:
+            raise ValueError(f"unknown arm: {arm}")
+        self.arm = arm
+        self.use_mccd = arm in ("ALL", "WO_ATTN")
+        self.use_attention = arm in ("WO_MCCD", "ALL")
+        self.use_dualstream = arm != "BASE"
+        self.encoder = mobilenet_v2(pretrained_path)
+
+        self.dual_tar = None
+        self.attention = None
+        if self.use_dualstream:
+            self.dual_tar = MultiScaleDualTAR(
+                (24, 32, 96, 320), dim=64, use_mccd=self.use_mccd)
+            if self.use_attention:
+                devices = (list(range(torch.cuda.device_count()))
+                           if torch.cuda.is_available() else [])
+                with torch.random.fork_rng(devices=devices):
+                    torch.manual_seed(attention_seed)
+                    self.attention = HyperbolicPairedAttention(
+                        channels=64, dim=16, groups=8, scales=4,
+                        temperature=0.16, collect_diag=collect_diag)
+            self.fuse = DualStreamFusion(channels=128, dim=64, scales=4)
+        else:
+            self.encoder_fusion = EncoderFusion((24, 32, 96, 320), dim=64)
+
+        self.decoder = DCRDecoder(dim=64)
+        self.head = nn.Conv2d(64, 1, 1)
+
+    def _decode_streams(self, a, b, return_aux):
+        features_a, features_b = self.encoder(a), self.encoder(b)
+        if not self.use_dualstream:
+            return (self.encoder_fusion(features_a[1:], features_b[1:]),
+                    None, {})
+        m_list, d_list = self.dual_tar(features_a[1:], features_b[1:])
+        evidence = None
+        auxiliary = {}
+        if self.attention is not None:
+            evidence, auxiliary = self.attention(
+                m_list, d_list, return_aux=return_aux)
+        enhanced = self.fuse(m_list, d_list)
+        return enhanced, evidence, auxiliary
+
+    @staticmethod
+    def _resize(logits, size):
+        return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
+
+    @staticmethod
+    def _center_evidence(z0, evidence_list, size):
+        """Spatially weighted evidence centering in float32.
+
+        w_i = p_i(1-p_i) / sum_j p_j(1-p_j), z = z0 + e - sum_i w_i e_i.
+        The weights only use detached z0; evidence retains gradients and the
+        direct z0 + e path propagates to the backbone normally.
+        """
+        maps = [CASANet._resize(evidence, size) for evidence in evidence_list]
+        average = torch.stack(maps, dim=0).mean(dim=0).float()
+        base = z0.float()
+        log_weight = -F.softplus(base.detach()) - F.softplus(-base.detach())
+        weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(base)
+        centered = (weights * average).sum(dim=(1, 2, 3), keepdim=True)
+        return base + average - centered
+
+    def forward(self, a, b, return_aux=False):
+        """Return four probabilities, or raw logits and optional auxiliary data."""
+        enhanced, evidence, auxiliary = self._decode_streams(a, b, return_aux)
+        pyramid = self.decoder.forward_pyramid(enhanced)
+        coarse = self.head(pyramid[0])
+        primary = self._resize(coarse, a.shape[-2:])
+        if evidence is not None:
+            primary = self._center_evidence(primary, evidence, a.shape[-2:])
+        logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
+                             for feature in pyramid[1:]))
+        if return_aux:
+            return logits, dict(auxiliary)
+        return tuple(logit.sigmoid() for logit in logits)
+
+    def predict(self, a, b):
+        """Return final change probability at input resolution."""
+        return self.forward(a, b)[0]
+
+    def switch_to_deploy(self):
+        if self.dual_tar is not None:
+            self.dual_tar.switch_to_deploy()
+        if self.attention is not None:
+            self.attention.switch_to_deploy()
+        self.decoder.switch_to_deploy()
+        return self
+
+    def diagnostics(self):
+        if self.attention is not None:
+            return self.attention.diagnostics()
+        return {}
+
+================================================================================
+# FILE: models/model\dual_tar.py
+================================================================================
+"""Multi-scale symmetric/antisymmetric decomposition for DualStream-Run2.
+
+Four encoder scales are normalized to 64 channels.  S1 and S4 use the plain
+shared mean/difference decomposition; S2 and S3 use the content-conditioned
+decomposition (MCCD) in grouped 32+32 channels.  Only the difference stream is
+propagated from coarse to fine with bilinear residual addition; the content
+stream stays local.
+
+When MCCD is disabled (WO_MCCD / attention-only), every scale uses the plain
+mean/difference decomposition.  Both modes have exactly the same parameter
+count because 2 x (input -> 64) equals 4 x (input -> 32).
+"""
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class RMSNorm(nn.Module):
+    """Per-channel unbiased RMS normalization for B x C x H x W features."""
+
+    def __init__(self, channels, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(channels))
+
+    def forward(self, x):
+        scale = torch.rsqrt(x.pow(2).mean(dim=1, keepdim=True) + self.eps)
+        return x * scale * self.weight.view(1, -1, 1, 1)
+
+
+def mccd_terms(pre, post):
+    """Return m, d, p, C, R for the content-conditioned decomposition.
+
+    m = (pre + post) / 2
+    d = pre - post
+    p = |pre| - |post|
+    C = sign(m) * relu(|m| - |d| / 2)
+    R = m - C
+    """
+    m = 0.5 * (pre + post)
+    d = pre - post
+    p = pre.abs() - post.abs()
+    c = torch.sign(m) * F.relu(m.abs() - 0.5 * d.abs())
+    r = m - c
+    return m, d, p, c, r
+
+
+class PlainDualDecompositionStage(nn.Module):
+    """One scale of symmetric content M and antisymmetric difference D."""
+
+    def __init__(self, in_channels, dim=64):
+        super().__init__()
+        self.proj_m = nn.Conv2d(in_channels, dim, 1, bias=False)
+        self.proj_d = nn.Conv2d(in_channels, dim, 1, bias=False)
+        self.norm_m = RMSNorm(dim)
+        self.norm_d = RMSNorm(dim)
+
+    def forward(self, pre, post):
+        m = 0.5 * (self.proj_m(pre) + self.proj_m(post))
+        d = self.proj_d(pre) - self.proj_d(post)
+        return self.norm_m(m), self.norm_d(d)
+
+
+class MCCDDecompositionStage(nn.Module):
+    """Grouped 32+32 decomposition: [W_C C; W_R R] and [W_d d; W_p p]."""
+
+    def __init__(self, in_channels, dim=64):
+        super().__init__()
+        if dim % 2:
+            raise ValueError("MCCD decomposition requires an even channel dimension")
+        half = dim // 2
+        self.proj_c = nn.Conv2d(in_channels, half, 1, bias=False)
+        self.proj_r = nn.Conv2d(in_channels, half, 1, bias=False)
+        self.proj_d = nn.Conv2d(in_channels, half, 1, bias=False)
+        self.proj_p = nn.Conv2d(in_channels, half, 1, bias=False)
+        self.norm_m = RMSNorm(dim)
+        self.norm_d = RMSNorm(dim)
+
+    def forward(self, pre, post):
+        _, d, p, c, r = mccd_terms(pre, post)
+        content = torch.cat((self.proj_c(c), self.proj_r(r)), dim=1)
+        difference = torch.cat((self.proj_d(d), self.proj_p(p)), dim=1)
+        return self.norm_m(content), self.norm_d(difference)
+
+    def plain_control(self, pre, post):
+        """Same-weights plain control used by no-op guards.
+
+        The four grouped projections keep their shapes but receive the plain
+        mean/difference signals, isolating the effect of the (C, R)/(d, p)
+        decomposition from random initialization.
+        """
+        m = 0.5 * (pre + post)
+        d = pre - post
+        content = torch.cat((self.proj_c(m), self.proj_r(m)), dim=1)
+        difference = torch.cat((self.proj_d(d), self.proj_p(d)), dim=1)
+        return self.norm_m(content), self.norm_d(difference)
+
+
+class MultiScaleDualTAR(nn.Module):
+    """Four-scale DualStream decomposition with coarse-to-fine D propagation."""
+
+    def __init__(self, in_channels=(24, 32, 96, 320), dim=64, use_mccd=True):
+        super().__init__()
+        if len(in_channels) != 4:
+            raise ValueError("MultiScaleDualTAR expects four feature scales")
+        self.use_mccd = bool(use_mccd)
+        stages = []
+        for index, channels in enumerate(in_channels):
+            if self.use_mccd and index in (1, 2):
+                stages.append(MCCDDecompositionStage(channels, dim))
+            else:
+                stages.append(PlainDualDecompositionStage(channels, dim))
+        self.stages = nn.ModuleList(stages)
+
+    def forward(self, pre_feats, post_feats):
+        if len(pre_feats) != len(self.stages) or len(post_feats) != len(self.stages):
+            raise ValueError("MultiScaleDualTAR expects four feature scales")
+        m_list, d_list = [], []
+        for stage, pre, post in zip(self.stages, pre_feats, post_feats):
+            m, d = stage(pre, post)
+            m_list.append(m)
+            d_list.append(d)
+        for index in range(len(d_list) - 2, -1, -1):
+            d_list[index] = d_list[index] + F.interpolate(
+                d_list[index + 1], size=d_list[index].shape[-2:],
+                mode="bilinear", align_corners=False,
+            )
+        return m_list, d_list
+
+    def switch_to_deploy(self):
+        """Only 1x1 convolutions, RMSNorm and interpolation: nothing to fold."""
+        return self
+
+    def diagnostics(self):
+        return {"use_mccd": self.use_mccd}
+
+================================================================================
+# FILE: models/model\metric_tool.py
+================================================================================
+import numpy as np
+
+
+###################       metrics      ###################
+class AverageMeter(object):
+    """Computes and stores the average and current value"""
+
+    def __init__(self):
+        self.initialized = False
+        self.val = None
+        self.avg = None
+        self.sum = None
+        self.count = None
+
+    def initialize(self, val, weight):
+        self.val = val
+        self.avg = val
+        self.sum = val * weight
+        self.count = weight
+        self.initialized = True
+
+    def update(self, val, weight=1):
+        if not self.initialized:
+            self.initialize(val, weight)
+        else:
+            self.add(val, weight)
+
+    def add(self, val, weight):
+        self.val = val
+        self.sum += val * weight
+        self.count += weight
+        self.avg = self.sum / self.count
+
+    def value(self):
+        return self.val
+
+    def average(self):
+        return self.avg
+
+    def get_scores(self):
+        scores_dict = cm2score(self.sum)
+        return scores_dict
+
+    def clear(self):
+        self.initialized = False
+
+
+###################      cm metrics      ###################
+class ConfuseMatrixMeter(AverageMeter):
+    """Computes and stores the average and current value"""
+
+    def __init__(self, n_class):
+        super(ConfuseMatrixMeter, self).__init__()
+        self.n_class = n_class
+
+    def update_cm(self, pr, gt, weight=1):
+        """获得当前混淆矩阵，并计算当前F1得分，并更新混淆矩阵"""
+        val = get_confuse_matrix(num_classes=self.n_class, label_gts=gt, label_preds=pr)
+        self.update(val, weight)
+        current_score = cm2F1(val)
+        return current_score
+
+    def get_scores(self):
+        scores_dict = cm2score(self.sum)
+        return scores_dict
+
+
+def harmonic_mean(xs):
+    harmonic_mean = len(xs) / sum((x + 1e-6) ** -1 for x in xs)
+    return harmonic_mean
+
+
+def cm2F1(confusion_matrix):
+    hist = confusion_matrix
+    tp = hist[1, 1]
+    fn = hist[1, 0]
+    fp = hist[0, 1]
+    tn = hist[0, 0]
+    # recall
+    recall = tp / (tp + fn + np.finfo(np.float32).eps)
+    # precision
+    precision = tp / (tp + fp + np.finfo(np.float32).eps)
+    # F1 score
+    f1 = 2 * recall * precision / (recall + precision + np.finfo(np.float32).eps)
+    return f1
+
+
+def cm2score(confusion_matrix):
+    hist = confusion_matrix
+    tp = hist[1, 1]
+    fn = hist[1, 0]
+    fp = hist[0, 1]
+    tn = hist[0, 0]
+    # acc
+    oa = (tp + tn) / (tp + fn + fp + tn + np.finfo(np.float32).eps)
+    # recall
+    recall = tp / (tp + fn + np.finfo(np.float32).eps)
+    # precision
+    precision = tp / (tp + fp + np.finfo(np.float32).eps)
+    # F1 score
+    f1 = 2 * recall * precision / (recall + precision + np.finfo(np.float32).eps)
+    # IoU
+    iou = tp / (tp + fp + fn + np.finfo(np.float32).eps)
+    # pre
+    pre = ((tp + fn) * (tp + fp) + (tn + fp) * (tn + fn)) / (tp + fp + tn + fn) ** 2
+    # kappa
+    kappa = (oa - pre) / (1 - pre)
+    score_dict = {'Kappa': kappa, 'IoU': iou, 'F1': f1, 'OA': oa, 'recall': recall, 'precision': precision, 'Pre': pre}
+    return score_dict
+
+
+def get_confuse_matrix(num_classes, label_gts, label_preds):
+    """计算一组预测的混淆矩阵"""
+
+    def __fast_hist(label_gt, label_pred):
+        """
+        Collect values for Confusion Matrix
+        For reference, please see: https://en.wikipedia.org/wiki/Confusion_matrix
+        :param label_gt: <np.array> ground-truth
+        :param label_pred: <np.array> prediction
+        :return: <np.ndarray> values for confusion matrix
+        """
+        mask = (label_gt >= 0) & (label_gt < num_classes)
+        hist = np.bincount(num_classes * label_gt[mask].astype(int) + label_pred[mask],
+                           minlength=num_classes ** 2).reshape(num_classes, num_classes)
+        return hist
+
+    confusion_matrix = np.zeros((num_classes, num_classes))
+    for lt, lp in zip(label_gts, label_preds):
+        confusion_matrix += __fast_hist(lt.flatten(), lp.flatten())
+    return confusion_matrix
+
+================================================================================
+# FILE: models/model\mobilenet_v2.py
+================================================================================
+import torch.nn as nn
+import torch
+
+
+class ConvBNReLU(nn.Sequential):
+    def __init__(self, in_planes, out_planes, kernel_size=3, stride=1, groups=1, dilation=1):
+        padding = (kernel_size - 1) // 2
+        if dilation != 1:
+            padding = dilation
+        super(ConvBNReLU, self).__init__(
+            nn.Conv2d(in_planes, out_planes, kernel_size, stride, padding, groups=groups, dilation=dilation,
+                      bias=False),
+            nn.BatchNorm2d(out_planes),
+            nn.ReLU6(inplace=True)
+        )
+
+
+class InvertedResidual(nn.Module):
+    def __init__(self, inp, oup, stride, expand_ratio, dilation=1):
+        super(InvertedResidual, self).__init__()
+        self.stride = stride
+        assert stride in [1, 2]
+
+        hidden_dim = int(round(inp * expand_ratio))
+        self.use_res_connect = self.stride == 1 and inp == oup
+
+        layers = []
+        if expand_ratio != 1:
+            # pw
+            layers.append(ConvBNReLU(inp, hidden_dim, kernel_size=1))
+        layers.extend([
+            # dw
+            ConvBNReLU(hidden_dim, hidden_dim, stride=stride, groups=hidden_dim, dilation=dilation),
+            # pw-linear
+            nn.Conv2d(hidden_dim, oup, 1, 1, 0, bias=False),
+            nn.BatchNorm2d(oup),
+        ])
+        self.conv = nn.Sequential(*layers)
+
+    def forward(self, x):
+        if self.use_res_connect:
+            return x + self.conv(x)
+        else:
+            return self.conv(x)
+
+
+class MobileNetV2(nn.Module):
+    def __init__(self, pretrained=None, num_classes=1000, width_mult=1.0):
+        super(MobileNetV2, self).__init__()
+        block = InvertedResidual
+        input_channel = 32
+        inverted_residual_setting = [
+            # t, c, n, s, d
+            [1, 16, 1, 1, 1],
+            [6, 24, 2, 2, 1],
+            [6, 32, 3, 2, 1],
+            [6, 64, 4, 2, 1],
+            [6, 96, 3, 1, 1],
+            [6, 160, 3, 2, 1],
+            [6, 320, 1, 1, 1],
+        ]
+
+        # building first layer
+        input_channel = int(input_channel * width_mult)
+        features = [ConvBNReLU(3, input_channel, stride=2)]
+        # building inverted residual blocks
+        for t, c, n, s, d in inverted_residual_setting:
+            output_channel = int(c * width_mult)
+            for i in range(n):
+                stride = s if i == 0 else 1
+                dilation = d if i == 0 else 1
+                features.append(block(input_channel, output_channel, stride, expand_ratio=t, dilation=d))
+                input_channel = output_channel
+        # make it nn.Sequential
+        self.features = nn.Sequential(*features)
+
+        # weight initialization
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out')
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, 0, 0.01)
+                nn.init.zeros_(m.bias)
+
+    def forward(self, x):
+        res = []
+        for idx, m in enumerate(self.features):
+            x = m(x)
+            if idx in [1, 3, 6, 13, 17]:
+                res.append(x)
+        return res
+
+
+def mobilenet_v2(pretrained_path=None):
+    model = MobileNetV2()
+    if pretrained_path:
+        state = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        if missing:
+            raise RuntimeError(f"MobileNetV2 missing pretrained tensors: {missing}")
+        print(f"[PRETRAIN-LOAD] MobileNetV2 tensors={len(model.state_dict())} missing=0 unexpected={unexpected}", flush=True)
+    return model
+
+================================================================================
+# FILE: models/model\str_dcr.py
+================================================================================
+"""Top-down DCR decoder (the only Run2 decoder).
+
+DCR fuses 64-channel features at 8/16/32/64 spatial resolution with foldable
+re-parameterized 1x1 pairwise fusion and local refinement blocks.
+"""
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from model.str_reparam import (
+    RepDW3,
+    RepPW1x1,
+    RepPairFuse1x1,
+    switch_module_to_deploy,
+)
+
+
+class RepLocalBlock(nn.Module):
+    """Local refinement: foldable depthwise 3x3 -> SiLU -> pointwise 1x1 -> SiLU."""
+
+    def __init__(self, dim, use_aux=True, use_residual=True, deploy=False):
+        super().__init__()
+        self.dw = RepDW3(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.pw = RepPW1x1(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.act = nn.SiLU()
+
+    def forward(self, x):
+        x = self.act(self.dw(x))
+        return self.act(self.pw(x))
+
+    def switch_to_deploy(self):
+        self.dw.switch_to_deploy()
+        self.pw.switch_to_deploy()
+        return self
+
+
+class DCRDecoder(nn.Module):
+    """Coarse-to-fine decoder over four 64-channel pyramid levels."""
+
+    def __init__(self, dim=64, use_aux=True, use_residual=True, deploy=False):
+        super().__init__()
+        self.dim = dim
+        self.use_aux = use_aux
+        self.act = nn.SiLU()
+        self.fuse3 = RepPairFuse1x1(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.block3 = RepLocalBlock(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.fuse2 = RepPairFuse1x1(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.block2 = RepLocalBlock(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.fuse1 = RepPairFuse1x1(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.block1 = RepLocalBlock(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+        self.refine = RepLocalBlock(dim, use_aux=use_aux, use_residual=use_residual, deploy=deploy)
+
+    def forward(self, feats):
+        return self.forward_pyramid(feats)[0]
+
+    def forward_pyramid(self, feats):
+        t1, t2, t3, t4 = feats
+        d4 = t4
+        u4 = F.interpolate(d4, size=t3.shape[-2:], mode="bilinear", align_corners=False)
+        d3 = self.block3(self.act(self.fuse3(t3, u4)))
+        u3 = F.interpolate(d3, size=t2.shape[-2:], mode="bilinear", align_corners=False)
+        d2 = self.block2(self.act(self.fuse2(t2, u3)))
+        u2 = F.interpolate(d2, size=t1.shape[-2:], mode="bilinear", align_corners=False)
+        d1 = self.block1(self.act(self.fuse1(t1, u2)))
+        return [self.refine(d1), d2, d3, d4]
+
+    def switch_to_deploy(self):
+        switch_module_to_deploy(self)
+        return self
+
+
+================================================================================
+# FILE: models/model\str_reparam.py
+================================================================================
+"""Foldable depthwise, pointwise and paired-feature convolution blocks.
+
+Training branches use separate BatchNorm layers and learnable residuals.
+Kernel and bias composition uses FP64 before one FP32 cast for deployment.
+"""
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def fold_conv_bn(weight, bias, bn):
+    """Fold one Conv (weight, bias) + BatchNorm into (W', b').
+
+    Returns float64 tensors: ALL branch composition must stay in float64 and
+    cast to FP32 once, at the final deploy-conv assignment.
+    """
+    C = weight.shape[0]
+    eps = bn.eps if bn.eps is not None else 1e-5
+    gamma = bn.weight.detach().double()
+    beta = bn.bias.detach().double()
+    mu = bn.running_mean.detach().double()
+    var = bn.running_var.detach().double()
+    std = torch.sqrt(var + eps)
+    t = gamma / std
+    bd = bias.detach().double() if bias is not None else torch.zeros(C, dtype=torch.float64, device=weight.device)
+    W = weight.detach().double() * t.view(C, 1, 1, 1)
+    b = beta + (bd - mu) * t
+    return W, b
+
+
+def pad_1x3_to_3x3(w):
+    return F.pad(w, (0, 0, 1, 1))
+
+
+def pad_3x1_to_3x3(w):
+    return F.pad(w, (1, 1, 0, 0))
+
+
+def identity_dw_kernel(channels, k=3, device=None, dtype=torch.float32):
+    kernel = torch.zeros(channels, 1, k, k, device=device, dtype=dtype)
+    kernel[:, 0, k // 2, k // 2] = 1.0
+    return kernel
+
+
+def identity_1x1_kernel(channels, device=None, dtype=torch.float32):
+    return torch.eye(channels, device=device, dtype=dtype).view(channels, channels, 1, 1)
+
+
+class RepDW3(nn.Module):
+    """Depthwise Rep 3x3: DW3x3 + DW1x3 + DW3x1 (each with own BN) + alpha*x -> single DW3x3."""
+
+    def __init__(self, channels, use_aux=True, use_residual=True, deploy=False):
+        super().__init__()
+        self.channels = channels
+        self.use_aux = use_aux
+        self.use_residual = use_residual
+        self.deploy = deploy
+        if deploy:
+            self.dw = nn.Conv2d(channels, channels, 3, 1, 1, groups=channels, bias=True)
+        else:
+            self.dw3 = nn.Conv2d(channels, channels, 3, 1, 1, groups=channels, bias=False)
+            self.bn3 = nn.BatchNorm2d(channels)
+            nn.init.kaiming_normal_(self.dw3.weight, mode="fan_out", nonlinearity="relu")
+            if self.use_aux:
+                # Keep auxiliary construction independent of the shared initialization stream.
+                from torch.nn.utils import skip_init
+                self.dw13 = skip_init(nn.Conv2d, channels, channels, (1, 3), 1, (0, 1), groups=channels, bias=False)
+                self.bn13 = nn.BatchNorm2d(channels)
+                self.dw31 = skip_init(nn.Conv2d, channels, channels, (3, 1), 1, (1, 0), groups=channels, bias=False)
+                self.bn31 = nn.BatchNorm2d(channels)
+                nn.init.zeros_(self.dw13.weight)
+                nn.init.zeros_(self.dw31.weight)
+            if self.use_residual:
+                self.alpha = nn.Parameter(torch.ones(1))
+
+    def forward(self, x):
+        if self.deploy:
+            return self.dw(x)
+        y = self.bn3(self.dw3(x))
+        if self.use_aux:
+            y = y + self.bn13(self.dw13(x)) + self.bn31(self.dw31(x))
+        if self.use_residual:
+            y = y + self.alpha * x
+        return y
+
+    def get_equivalent_kernel_bias(self):
+        W3, b3 = fold_conv_bn(self.dw3.weight, None, self.bn3)
+        k = W3
+        b = b3
+        if self.use_aux:
+            W13, b13 = fold_conv_bn(self.dw13.weight, None, self.bn13)
+            W31, b31 = fold_conv_bn(self.dw31.weight, None, self.bn31)
+            k = k + pad_1x3_to_3x3(W13) + pad_3x1_to_3x3(W31)
+            b = b + b13 + b31
+        if self.use_residual:
+            k = k + self.alpha.detach().double() * identity_dw_kernel(
+                self.channels, 3, device=k.device, dtype=torch.float64)
+        return k, b
+
+    def branch_stats(self):
+        s = {"dw3": self.dw3.weight.norm().item()}
+        if self.use_aux:
+            s["dw13"] = self.dw13.weight.norm().item()
+            s["dw31"] = self.dw31.weight.norm().item()
+        if self.use_residual:
+            s["alpha"] = self.alpha.item()
+        return s
+
+    def switch_to_deploy(self):
+        if self.deploy:
+            return self
+        kernel, bias = self.get_equivalent_kernel_bias()
+        self.dw = nn.Conv2d(self.channels, self.channels, 3, 1, 1, groups=self.channels, bias=True)
+        self.dw.weight.data = kernel.float()
+        self.dw.bias.data = bias.float()
+        self.deploy = True
+        for name in ("dw13", "dw31", "bn3", "bn13", "bn31", "dw3", "alpha"):
+            if hasattr(self, name):
+                delattr(self, name)
+        return self
+
+
+class RepPW1x1(nn.Module):
+    """Pointwise Rep 1x1: main + serial low-rank + diag (each BN) + alpha*x -> single 1x1."""
+
+    def __init__(self, channels, r=None, use_aux=True, use_residual=True, deploy=False):
+        super().__init__()
+        self.channels = channels
+        self.r = r if r is not None else max(1, channels // 4)
+        self.use_aux = use_aux
+        self.use_residual = use_residual
+        self.deploy = deploy
+        if deploy:
+            self.pw = nn.Conv2d(channels, channels, 1, bias=True)
+        else:
+            self.pw_main = nn.Conv2d(channels, channels, 1, bias=False)
+            self.bn_main = nn.BatchNorm2d(channels)
+            nn.init.kaiming_normal_(self.pw_main.weight, mode="fan_out", nonlinearity="relu")
+            if self.use_aux:
+                # Keep auxiliary construction independent of the shared initialization stream.
+                from torch.nn.utils import skip_init
+                self.pw1 = skip_init(nn.Conv2d, channels, self.r, 1, bias=False)
+                self.pw2 = skip_init(nn.Conv2d, self.r, channels, 1, bias=False)
+                self.bn_lr = nn.BatchNorm2d(channels)
+                self.diag = nn.Parameter(torch.zeros(channels))
+                _g = torch.Generator().manual_seed(0x5F1)
+                nn.init.kaiming_normal_(self.pw1.weight, mode="fan_out", nonlinearity="relu", generator=_g)
+                nn.init.normal_(self.pw2.weight, mean=0.0, std=1e-3, generator=_g)
+                # Zero-initialized normalization keeps the serial branch inactive at initialization.
+                nn.init.zeros_(self.bn_lr.weight)
+                nn.init.zeros_(self.bn_lr.bias)
+            if self.use_residual:
+                self.alpha = nn.Parameter(torch.ones(1))
+
+    def forward(self, x):
+        if self.deploy:
+            return self.pw(x)
+        y = self.bn_main(self.pw_main(x))
+        if self.use_aux:
+            y = y + self.bn_lr(self.pw2(self.pw1(x))) + self.diag.view(1, -1, 1, 1) * x
+        if self.use_residual:
+            y = y + self.alpha * x
+        return y
+
+    def get_equivalent_kernel_bias(self):
+        C = self.channels
+        W, b = fold_conv_bn(self.pw_main.weight, None, self.bn_main)
+        if self.use_aux:
+            W2 = self.pw2.weight[:, :, 0, 0].double()  # (C, r)
+            W1 = self.pw1.weight[:, :, 0, 0].double()  # (r, C)
+            W_serial = (W2 @ W1).view(C, C, 1, 1)      # float64 compose
+            W_lr, b_lr = fold_conv_bn(W_serial, None, self.bn_lr)
+            D = torch.diag(self.diag.detach().double()).view(C, C, 1, 1)
+            W = W + W_lr + D
+            b = b + b_lr
+        if self.use_residual:
+            W = W + self.alpha.detach().double() * identity_1x1_kernel(
+                C, device=W.device, dtype=torch.float64)
+        return W, b
+
+    def branch_stats(self):
+        s = {"main": self.pw_main.weight.norm().item()}
+        if self.use_aux:
+            s["pw1"] = self.pw1.weight.norm().item()
+            s["pw2"] = self.pw2.weight.norm().item()
+        if self.use_residual:
+            s["alpha"] = self.alpha.item()
+        return s
+
+    def switch_to_deploy(self):
+        if self.deploy:
+            return self
+        kernel, bias = self.get_equivalent_kernel_bias()
+        self.pw = nn.Conv2d(self.channels, self.channels, 1, bias=True)
+        self.pw.weight.data = kernel.float()
+        self.pw.bias.data = bias.float()
+        self.deploy = True
+        for name in ("pw1", "pw2", "diag", "bn_main", "bn_lr", "pw_main", "alpha"):
+            if hasattr(self, name):
+                delattr(self, name)
+        return self
+
+
+class RepPairFuse1x1(nn.Module):
+    """Cross-scale fusion Rep 1x1: concat + sum + diff (each BN) + alpha*L -> single 1x1."""
+
+    def __init__(self, channels, use_aux=True, use_residual=True, deploy=False):
+        super().__init__()
+        self.channels = channels
+        self.use_aux = use_aux
+        self.use_residual = use_residual
+        self.deploy = deploy
+        if deploy:
+            self.fuse = nn.Conv2d(2 * channels, channels, 1, bias=True)
+        else:
+            self.fuse_c = nn.Conv2d(2 * channels, channels, 1, bias=False)
+            self.bn_c = nn.BatchNorm2d(channels)
+            nn.init.kaiming_normal_(self.fuse_c.weight, mode="fan_out", nonlinearity="relu")
+            if self.use_aux:
+                # Keep auxiliary construction independent of the shared initialization stream.
+                from torch.nn.utils import skip_init
+                self.fuse_s = skip_init(nn.Conv2d, channels, channels, 1, bias=False)
+                self.bn_s = nn.BatchNorm2d(channels)
+                self.fuse_d = skip_init(nn.Conv2d, channels, channels, 1, bias=False)
+                self.bn_d = nn.BatchNorm2d(channels)
+                nn.init.zeros_(self.fuse_s.weight)
+                nn.init.zeros_(self.fuse_d.weight)
+            if self.use_residual:
+                self.alpha = nn.Parameter(torch.ones(1))
+
+    def forward(self, L, H):
+        if self.deploy:
+            return self.fuse(torch.cat([L, H], dim=1))
+        y = self.bn_c(self.fuse_c(torch.cat([L, H], dim=1)))
+        if self.use_aux:
+            y = y + self.bn_s(self.fuse_s(L + H)) + self.bn_d(self.fuse_d(H - L))
+        if self.use_residual:
+            y = y + self.alpha * L
+        return y
+
+    def get_equivalent_kernel_bias(self):
+        C = self.channels
+        W_c, b_c = fold_conv_bn(self.fuse_c.weight, None, self.bn_c)
+        W_cL = W_c[:, :C]
+        W_cH = W_c[:, C:]
+        if self.use_aux:
+            W_s, b_s = fold_conv_bn(self.fuse_s.weight, None, self.bn_s)
+            W_d, b_d = fold_conv_bn(self.fuse_d.weight, None, self.bn_d)
+            W_L = W_cL + W_s - W_d
+            W_H = W_cH + W_s + W_d
+            b = b_c + b_s + b_d
+        else:
+            W_L, W_H = W_cL, W_cH
+            b = b_c
+        if self.use_residual:
+            W_L = W_L + self.alpha.detach().double() * identity_1x1_kernel(
+                C, device=W_L.device, dtype=torch.float64)
+        W = torch.cat([W_L, W_H], dim=1)
+        return W, b
+
+    def branch_stats(self):
+        s = {"concat": self.fuse_c.weight.norm().item()}
+        if self.use_aux:
+            s["sum"] = self.fuse_s.weight.norm().item()
+            s["diff"] = self.fuse_d.weight.norm().item()
+        if self.use_residual:
+            s["alpha"] = self.alpha.item()
+        return s
+
+    def switch_to_deploy(self):
+        if self.deploy:
+            return self
+        kernel, bias = self.get_equivalent_kernel_bias()
+        self.fuse = nn.Conv2d(2 * self.channels, self.channels, 1, bias=True)
+        self.fuse.weight.data = kernel.float()
+        self.fuse.bias.data = bias.float()
+        self.deploy = True
+        for name in ("fuse_s", "fuse_d", "bn_c", "bn_s", "bn_d", "fuse_c", "alpha"):
+            if hasattr(self, name):
+                delattr(self, name)
+        return self
+
+
+def switch_module_to_deploy(module):
+    for m in module.modules():
+        if m is not module and hasattr(m, "switch_to_deploy"):
+            m.switch_to_deploy()
+    return module
+
+================================================================================
+# FILE: models/model\layers\__init__.py
+================================================================================
+"""Hyperbolic paired-prototype attention for DualStream-Run2."""
+
+================================================================================
+# FILE: models/model\layers\hyperbolic_attention.py
+================================================================================
+"""Hyperbolic paired-prototype attention for DualStream-Run2.
+
+Complete spatial queries (M) attend over eight learnable change/no-change
+prototype pairs (K, P+, P-) per scale.  Distances are Lorentz inner products
+with fixed curvature -1 and fixed temperature 0.16.  The evidence map is a
+convex combination of pairwise distance contrasts in [-1, 1].
+"""
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from model.dual_tar import RMSNorm
+
+
+def lorentz_lift(vector):
+    """Map spatial coordinates (..., D) onto the curvature -1 hyperboloid."""
+    first = torch.sqrt(1.0 + vector.pow(2).sum(dim=-1, keepdim=True))
+    return torch.cat((first, vector), dim=-1)
+
+
+def lorentz_distance(first, second):
+    """H(x, y) = -<x, y>_L = x0*y0 - vec(x).vec(y), so H >= 1."""
+    return (first[..., 0] * second[..., 0]
+            - (first[..., 1:] * second[..., 1:]).sum(dim=-1))
+
+
+class HyperbolicPairedAttention(nn.Module):
+    """Four-scale paired-prototype hyperbolic attention."""
+
+    def __init__(self, channels=64, dim=16, groups=8, scales=4,
+                 temperature=0.16, init_variance=1.0 / 16.0,
+                 collect_diag=False):
+        super().__init__()
+        if channels <= 0 or dim <= 0 or groups <= 0 or scales != 4:
+            raise ValueError("invalid HyperbolicPairedAttention configuration")
+        if temperature <= 0 or init_variance <= 0:
+            raise ValueError("temperature and init_variance must be positive")
+        self.channels = channels
+        self.dim = dim
+        self.groups = groups
+        self.scales = scales
+        self.temperature = float(temperature)
+        self.init_variance = float(init_variance)
+        self.collect_diag = bool(collect_diag)
+
+        self.norm_m = nn.ModuleList([RMSNorm(channels) for _ in range(scales)])
+        self.norm_d = nn.ModuleList([RMSNorm(channels) for _ in range(scales)])
+        self.proj_m = nn.Conv2d(channels, dim, 1, bias=False)
+        self.proj_d = nn.Conv2d(channels, dim, 1, bias=False)
+        self.anchors = nn.Parameter(torch.empty(scales, groups, 3, dim))
+        nn.init.normal_(self.anchors, mean=0.0, std=math.sqrt(init_variance))
+        self.guide = nn.Conv2d(channels, 1, 1)
+        self.last_diag = {}
+
+    def _project(self, m_list, d_list):
+        for index in range(self.scales):
+            m_hat = self.norm_m[index](m_list[index])
+            d_hat = self.norm_d[index](d_list[index])
+            # Geometry is evaluated at full float32 precision.
+            u = self.proj_m(m_hat.float()) / 4.0
+            v = self.proj_d(d_hat.float()).abs() / 4.0
+            yield index, m_hat, d_hat, u, v
+
+    def forward(self, m_list, d_list, return_aux=True):
+        if len(m_list) != self.scales or len(d_list) != self.scales:
+            raise ValueError("HyperbolicPairedAttention expects four scales")
+        evidence = []
+        guide_logits = []
+        diag_entropy, diag_abs = [], []
+
+        for index, m_hat, d_hat, u, v in self._project(m_list, d_list):
+            batch, _, height, width = u.shape
+            tokens = height * width
+
+            q = lorentz_lift(u.flatten(2).transpose(1, 2))  # B, N, D+1
+            x = lorentz_lift(v.flatten(2).transpose(1, 2))   # B, N, D+1
+            anchors = lorentz_lift(self.anchors[index].float())  # G, 3, D+1
+            keys = anchors[:, 0]                             # G, D+1
+            positive = anchors[:, 1]
+            negative = anchors[:, 2]
+
+            # H(Q, K): B, N, G
+            qk = (q[..., :1] * keys[:, 0].view(1, 1, -1)
+                  - torch.einsum("bnd,gd->bng", q[..., 1:], keys[:, 1:]))
+            logits = -(qk - 1.0) / self.temperature
+            attention = torch.softmax(logits, dim=-1)
+
+            # H(X, P+/-): B, N, G
+            xp_plus = (x[..., :1] * positive[:, 0].view(1, 1, -1)
+                       - torch.einsum("bnd,gd->bng", x[..., 1:], positive[:, 1:]))
+            xp_minus = (x[..., :1] * negative[:, 0].view(1, 1, -1)
+                        - torch.einsum("bnd,gd->bng", x[..., 1:], negative[:, 1:]))
+            contrast = (xp_minus - xp_plus) / (xp_minus + xp_plus).clamp_min(1e-6)
+            value = (attention * contrast).sum(dim=-1)
+            evidence.append(value.view(batch, 1, height, width))
+
+            if return_aux and self.guide is not None:
+                guide_logits.append(self.guide(d_hat.abs()))
+
+            if self.collect_diag:
+                with torch.no_grad():
+                    entropy = -(attention * torch.log_softmax(logits, dim=-1)).sum(dim=-1)
+                    diag_entropy.append(float(entropy.mean()))
+                    diag_abs.append(float(evidence[-1].abs().mean()))
+
+        auxiliary = {}
+        if return_aux and guide_logits:
+            auxiliary["guide_logits"] = tuple(guide_logits)
+        if self.collect_diag:
+            self.last_diag = {
+                "attention_entropy": tuple(diag_entropy),
+                "evidence_abs_mean": tuple(diag_abs),
+                "anchors": int(self.anchors.numel()),
+            }
+        return evidence, auxiliary
+
+    def switch_to_deploy(self):
+        """The training-only area guide is removed for deployment."""
+        self.guide = None
+        return self
+
+    def diagnostics(self):
+        return dict(self.last_diag)
+
+================================================================================
+## METRICS (556 results)
+================================================================================
+Run | Recall | Precision | OA | F1 | IoU | Kappa | Params(M) | Trainable(M) | FLOPs(G) | Mode
+CASA-DualStream/Run1/BASE/LEVIR-CD-256 | 0.8649 | 0.9009 | 0.9883 | 0.8825 | 0.7897 | 0.8763 | 1.872 | 1.872 | - | casa_dualstream_encoder_plain
+CASA-DualStream/Run1/BASE/SYSU-CD-256 | 0.6815 | 0.7861 | 0.8812 | 0.7301 | 0.5749 | 0.6544 | 1.872 | 1.872 | - | casa_dualstream_encoder_plain
+CASA-DualStream/Run1/FULL/LEVIR-CD-256 | 0.8983 | 0.9136 | 0.9905 | 0.9059 | 0.8280 | 0.9009 | 1.967 | 2.005 | - | casa_dualstream_dualstream_dcr
+CASA-DualStream/Run1/FULL/SYSU-CD-256 | 0.7830 | 0.8215 | 0.9087 | 0.8017 | 0.6691 | 0.7425 | 1.967 | 2.005 | - | casa_dualstream_dualstream_dcr
+CASA-DualStream/Run1/WO_DCR/LEVIR-CD-256 | 0.8826 | 0.9057 | 0.9893 | 0.8940 | 0.8083 | 0.8884 | 1.923 | 1.923 | - | casa_dualstream_dualstream_plain
+CASA-DualStream/Run1/WO_DCR/SYSU-CD-256 | 0.7331 | 0.7854 | 0.8898 | 0.7583 | 0.6107 | 0.6871 | 1.923 | 1.923 | - | casa_dualstream_dualstream_plain
+CASA-DualStream/Run1/WO_DUALSTREAM/LEVIR-CD-256 | 0.8949 | 0.9158 | 0.9905 | 0.9052 | 0.8269 | 0.9002 | 1.916 | 1.954 | - | casa_dualstream_encoder_dcr
+CASA-DualStream/Run1/WO_DUALSTREAM/SYSU-CD-256 | 0.8009 | 0.8434 | 0.9180 | 0.8216 | 0.6972 | 0.7684 | 1.916 | 1.954 | - | casa_dualstream_encoder_dcr
+CASA-DualStream/Run2/ALL/LEVIR-CD-256 | 0.9016 | 0.9103 | 0.9905 | 0.9059 | 0.8280 | 0.9009 | 1.954 | 1.991 | 0.9535 | casa_dualstream_run2_ALL
+CASA-DualStream/Run2/ALL/SYSU-CD-256 | 0.8152 | 0.8157 | 0.9130 | 0.8155 | 0.6885 | 0.7586 | 1.954 | 1.991 | 0.9535 | casa_dualstream_run2_ALL
+CASA-DualStream/Run2/BASE/LEVIR-CD-256 | 0.8838 | 0.9223 | 0.9903 | 0.9026 | 0.8225 | 0.8975 | 1.916 | 1.954 | 0.8781 | casa_dualstream_run2_BASE
+CASA-DualStream/Run2/BASE/SYSU-CD-256 | 0.7532 | 0.8468 | 0.9097 | 0.7973 | 0.6629 | 0.7394 | 1.916 | 1.954 | 0.8781 | casa_dualstream_run2_BASE
+CASA-DualStream/Run2/WO_ATTN/LEVIR-CD-256 | 0.8970 | 0.9156 | 0.9905 | 0.9062 | 0.8285 | 0.9012 | 1.949 | 1.987 | 0.9392 | casa_dualstream_run2_WO_ATTN
+CASA-DualStream/Run2/WO_ATTN/SYSU-CD-256 | 0.7816 | 0.8370 | 0.9126 | 0.8084 | 0.6784 | 0.7518 | 1.949 | 1.987 | 0.9392 | casa_dualstream_run2_WO_ATTN
+CASA-DualStream/Run2/WO_MCCD/LEVIR-CD-256 | 0.8948 | 0.9152 | 0.9904 | 0.9049 | 0.8263 | 0.8999 | 1.954 | 1.991 | 0.9609 | casa_dualstream_run2_WO_MCCD
+CASA-DualStream/Run2/WO_MCCD/SYSU-CD-256 | 0.7815 | 0.8267 | 0.9099 | 0.8035 | 0.6715 | 0.7451 | 1.954 | 1.991 | 0.9609 | casa_dualstream_run2_WO_MCCD
+CASA-LRepOpt/Run1/CTRL-2334/LEVIR-CD-256 | 0.9050 | 0.9153 | 0.9909 | 0.9101 | 0.8350 | 0.9053 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/CTRL-2334/SYSU-CD-256 | 0.7910 | 0.8726 | 0.9235 | 0.8298 | 0.7091 | 0.7806 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/CTRL-2335/LEVIR-CD-256 | 0.9039 | 0.9170 | 0.9909 | 0.9104 | 0.8356 | 0.9057 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/CTRL-2335/SYSU-CD-256 | 0.7822 | 0.8693 | 0.9209 | 0.8235 | 0.6999 | 0.7727 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/LREPOPT-2334/LEVIR-CD-256 | 0.9021 | 0.9134 | 0.9907 | 0.9077 | 0.8310 | 0.9028 | 2.062 | 2.062 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/LREPOPT-2334/SYSU-CD-256 | 0.8009 | 0.8514 | 0.9201 | 0.8254 | 0.7027 | 0.7736 | 2.062 | 2.062 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/LREPOPT-2335/LEVIR-CD-256 | 0.9033 | 0.9147 | 0.9908 | 0.9090 | 0.8331 | 0.9041 | 2.062 | 2.062 | - | casa_pyramid_manifold
+CASA-LRepOpt/Run1/LREPOPT-2335/SYSU-CD-256 | 0.7759 | 0.8699 | 0.9198 | 0.8202 | 0.6952 | 0.7688 | 2.062 | 2.062 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/D_CG-2334/LEVIR-CD-256 | 0.9004 | 0.9193 | 0.9909 | 0.9097 | 0.8344 | 0.9049 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/D_CG-2334/SYSU-CD-256 | 0.7854 | 0.8667 | 0.9209 | 0.8241 | 0.7008 | 0.7732 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/D_CG-2335/SYSU-CD-256 | 0.7985 | 0.8501 | 0.9193 | 0.8235 | 0.6999 | 0.7712 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/D_CTRL-2334/LEVIR-CD-256 | 0.9025 | 0.9189 | 0.9910 | 0.9106 | 0.8359 | 0.9059 | 1.934 | 2.042 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/D_CTRL-2334/SYSU-CD-256 | 0.7863 | 0.8403 | 0.9144 | 0.8124 | 0.6841 | 0.7570 | 1.934 | 2.042 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/D_CTRL-2335/LEVIR-CD-256 | 0.9007 | 0.9179 | 0.9908 | 0.9092 | 0.8336 | 0.9044 | 1.934 | 2.042 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/D_CTRL-2335/SYSU-CD-256 | 0.7766 | 0.8580 | 0.9170 | 0.8153 | 0.6882 | 0.7619 | 1.934 | 2.042 | - | casa_pyramid_none
+CASA-MinorGoal/Run10/R_COMPACT-2334/SYSU-CD-256 | 0.8096 | 0.8475 | 0.9208 | 0.8282 | 0.7067 | 0.7767 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_COMPACT-2335/SYSU-CD-256 | 0.7804 | 0.8766 | 0.9223 | 0.8257 | 0.7031 | 0.7759 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_FULL-2334/SYSU-CD-256 | 0.7745 | 0.8752 | 0.9208 | 0.8217 | 0.6974 | 0.7710 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_FULL-2335/SYSU-CD-256 | 0.7978 | 0.8612 | 0.9220 | 0.8283 | 0.7070 | 0.7780 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_LEAN-2334/SYSU-CD-256 | 0.7958 | 0.8559 | 0.9203 | 0.8248 | 0.7018 | 0.7732 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_LEAN-2335/SYSU-CD-256 | 0.7990 | 0.8571 | 0.9212 | 0.8270 | 0.7051 | 0.7761 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_RES-2334/SYSU-CD-256 | 0.8061 | 0.8470 | 0.9199 | 0.8261 | 0.7037 | 0.7741 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run10/R_RES-2335/SYSU-CD-256 | 0.7991 | 0.8506 | 0.9195 | 0.8240 | 0.7007 | 0.7719 | 2.043 | 2.090 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run11/CTRL-2334/LEVIR-CD-256 | 0.8999 | 0.9199 | 0.9909 | 0.9098 | 0.8346 | 0.9051 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run11/CTRL-2334/SYSU-CD-256 | 0.7805 | 0.8683 | 0.9203 | 0.8221 | 0.6979 | 0.7710 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run11/CTRL-2335/LEVIR-CD-256 | 0.9036 | 0.9157 | 0.9909 | 0.9096 | 0.8342 | 0.9048 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run11/CTRL-2335/SYSU-CD-256 | 0.8039 | 0.8581 | 0.9224 | 0.8301 | 0.7096 | 0.7799 | 2.026 | 2.072 | - | casa_pyramid_none
+CASA-MinorGoal/Run11/E32-2334/LEVIR-CD-256 | 0.9042 | 0.9171 | 0.9910 | 0.9106 | 0.8359 | 0.9058 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32-2334/SYSU-CD-256 | 0.7927 | 0.8613 | 0.9210 | 0.8256 | 0.7030 | 0.7747 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32-2335/LEVIR-CD-256 | 0.9000 | 0.9139 | 0.9906 | 0.9069 | 0.8297 | 0.9019 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32-2335/SYSU-CD-256 | 0.7699 | 0.8765 | 0.9201 | 0.8197 | 0.6945 | 0.7687 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32_HV-2334/LEVIR-CD-256 | 0.9064 | 0.9161 | 0.9910 | 0.9112 | 0.8369 | 0.9064 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32_HV-2334/SYSU-CD-256 | 0.7849 | 0.8635 | 0.9200 | 0.8223 | 0.6982 | 0.7709 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32_HV-2335/LEVIR-CD-256 | 0.9009 | 0.9171 | 0.9908 | 0.9089 | 0.8330 | 0.9041 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/E32_HV-2335/SYSU-CD-256 | 0.8175 | 0.8547 | 0.9242 | 0.8357 | 0.7177 | 0.7864 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H224-2334/LEVIR-CD-256 | 0.9009 | 0.9182 | 0.9909 | 0.9095 | 0.8340 | 0.9047 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H224-2334/SYSU-CD-256 | 0.7978 | 0.8476 | 0.9185 | 0.8220 | 0.6977 | 0.7692 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H224-2335/LEVIR-CD-256 | 0.9029 | 0.9166 | 0.9909 | 0.9097 | 0.8343 | 0.9049 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H224-2335/SYSU-CD-256 | 0.8051 | 0.8531 | 0.9213 | 0.8284 | 0.7071 | 0.7774 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H32-2334/LEVIR-CD-256 | 0.9022 | 0.9130 | 0.9906 | 0.9076 | 0.8308 | 0.9026 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H32-2334/SYSU-CD-256 | 0.7889 | 0.8525 | 0.9180 | 0.8195 | 0.6941 | 0.7665 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H32-2335/LEVIR-CD-256 | 0.9015 | 0.9213 | 0.9911 | 0.9113 | 0.8371 | 0.9066 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/H32-2335/SYSU-CD-256 | 0.7793 | 0.8743 | 0.9215 | 0.8241 | 0.7008 | 0.7738 | 2.043 | 2.090 | - | casa_pyramid_hra
+CASA-MinorGoal/Run11/LOCAL-2334/LEVIR-CD-256 | 0.9043 | 0.9174 | 0.9910 | 0.9108 | 0.8363 | 0.9061 | 2.031 | 2.077 | - | casa_pyramid_local
+CASA-MinorGoal/Run11/LOCAL-2334/SYSU-CD-256 | 0.7874 | 0.8632 | 0.9204 | 0.8236 | 0.7000 | 0.7723 | 2.031 | 2.077 | - | casa_pyramid_local
+CASA-MinorGoal/Run11/LOCAL-2335/LEVIR-CD-256 | 0.8960 | 0.9242 | 0.9910 | 0.9099 | 0.8346 | 0.9051 | 2.031 | 2.077 | - | casa_pyramid_local
+CASA-MinorGoal/Run11/LOCAL-2335/SYSU-CD-256 | 0.7902 | 0.8612 | 0.9205 | 0.8242 | 0.7009 | 0.7729 | 2.031 | 2.077 | - | casa_pyramid_local
+CASA-MinorGoal/Run12R/E_REL-2334/SYSU-CD-256 | 0.8057 | 0.8464 | 0.9197 | 0.8256 | 0.7029 | 0.7734 | 2.027 | 2.073 | - | casa_pyramid_rel
+CASA-MinorGoal/Run12R/E_REL-2335/SYSU-CD-256 | 0.7753 | 0.8689 | 0.9194 | 0.8195 | 0.6941 | 0.7678 | 2.027 | 2.073 | - | casa_pyramid_rel
+CASA-MinorGoal/Run12R/H_REL-2334/SYSU-CD-256 | 0.7906 | 0.8508 | 0.9179 | 0.8196 | 0.6943 | 0.7665 | 2.027 | 2.073 | - | casa_pyramid_rel
+CASA-MinorGoal/Run12R/H_REL-2335/SYSU-CD-256 | 0.7932 | 0.8573 | 0.9201 | 0.8240 | 0.7007 | 0.7724 | 2.027 | 2.073 | - | casa_pyramid_rel
+CASA-MinorGoal/Run12R/POINT-2334/SYSU-CD-256 | 0.7799 | 0.8685 | 0.9202 | 0.8218 | 0.6975 | 0.7706 | 2.027 | 2.073 | - | casa_pyramid_rel
+CASA-MinorGoal/Run12R/POINT-2335/SYSU-CD-256 | 0.7678 | 0.8704 | 0.9183 | 0.8159 | 0.6891 | 0.7637 | 2.027 | 2.073 | - | casa_pyramid_rel
+CASA-MinorGoal/Run12/CTRL-2334/SYSU-CD-256 | 0.7850 | 0.8659 | 0.9206 | 0.8235 | 0.6999 | 0.7724 | 2.026 | 2.072 | - | casa_pyramid_guide
+CASA-MinorGoal/Run12/CTRL-2335/SYSU-CD-256 | 0.7979 | 0.8617 | 0.9221 | 0.8286 | 0.7073 | 0.7783 | 2.026 | 2.072 | - | casa_pyramid_guide
+CASA-MinorGoal/Run13_logs/CTRL-2334/LEVIR-CD-256 | 0.9045 | 0.9160 | 0.9909 | 0.9102 | 0.8352 | 0.9054 | 2.026 | 2.072 | - | casa_pyramid_guide
+CASA-MinorGoal/Run13_logs/CTRL-2334/SYSU-CD-256 | 0.7874 | 0.8482 | 0.9166 | 0.8167 | 0.6902 | 0.7628 | 2.026 | 2.072 | - | casa_pyramid_guide
+CASA-MinorGoal/Run13_logs/CTRL-2335/LEVIR-CD-256 | 0.8988 | 0.9222 | 0.9910 | 0.9103 | 0.8354 | 0.9056 | 2.026 | 2.072 | - | casa_pyramid_guide
+CASA-MinorGoal/Run13_logs/CTRL-2335/SYSU-CD-256 | 0.7872 | 0.8352 | 0.9132 | 0.8105 | 0.6814 | 0.7543 | 2.026 | 2.072 | - | casa_pyramid_guide
+CASA-MinorGoal/Run13_logs/E_FULL-2334/LEVIR-CD-256 | 0.9072 | 0.9167 | 0.9911 | 0.9119 | 0.8381 | 0.9072 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/E_FULL-2334/SYSU-CD-256 | 0.7871 | 0.8606 | 0.9197 | 0.8222 | 0.6981 | 0.7705 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/E_FULL-2335/SYSU-CD-256 | 0.7974 | 0.8522 | 0.9196 | 0.8239 | 0.7005 | 0.7719 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/E_LOW-2334/LEVIR-CD-256 | 0.9012 | 0.9178 | 0.9909 | 0.9094 | 0.8339 | 0.9046 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/E_LOW-2334/SYSU-CD-256 | 0.8134 | 0.8379 | 0.9189 | 0.8255 | 0.7028 | 0.7727 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/E_LOW-2335/LEVIR-CD-256 | 0.9011 | 0.9198 | 0.9910 | 0.9103 | 0.8354 | 0.9056 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/E_LOW-2335/SYSU-CD-256 | 0.7846 | 0.8614 | 0.9194 | 0.8212 | 0.6967 | 0.7694 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/H_FULL-2334/SYSU-CD-256 | 0.7920 | 0.8495 | 0.9179 | 0.8197 | 0.6945 | 0.7666 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run13_logs/H_FULL-2335/SYSU-CD-256 | 0.8021 | 0.8623 | 0.9231 | 0.8311 | 0.7111 | 0.7815 | 2.029 | 2.076 | - | casa_pyramid_lsd
+CASA-MinorGoal/Run1/CTRL/LEVIR-CD-256 | 0.8976 | 0.9196 | 0.9908 | 0.9085 | 0.8323 | 0.9036 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run1/CTRL/SYSU-CD-256 | 0.8007 | 0.8346 | 0.9156 | 0.8173 | 0.6910 | 0.7624 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run1/CTRL/WHU-CD-256 | 0.9315 | 0.9410 | 0.9950 | 0.9362 | 0.8801 | 0.9336 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run1/DIFF/LEVIR-CD-256 | 0.9012 | 0.9159 | 0.9908 | 0.9085 | 0.8324 | 0.9037 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run1/DIFF/SYSU-CD-256 | 0.8108 | 0.8430 | 0.9198 | 0.8266 | 0.7045 | 0.7745 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run1/DIFF/WHU-CD-256 | 0.9315 | 0.9557 | 0.9956 | 0.9435 | 0.8930 | 0.9412 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run1/SPP/LEVIR-CD-256 | 0.9043 | 0.9170 | 0.9910 | 0.9106 | 0.8359 | 0.9058 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run1/SPP/SYSU-CD-256 | 0.8020 | 0.8556 | 0.9214 | 0.8279 | 0.7064 | 0.7770 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run1/SPP/WHU-CD-256 | 0.9289 | 0.9451 | 0.9950 | 0.9369 | 0.8813 | 0.9343 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/CTRL_S2334/SYSU-CD-256 | 0.7989 | 0.8442 | 0.9178 | 0.8209 | 0.6962 | 0.7676 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/CTRL_S2334/WHU-CD-256 | 0.9182 | 0.9554 | 0.9951 | 0.9364 | 0.8805 | 0.9339 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/CTRL_S2335/SYSU-CD-256 | 0.8021 | 0.8365 | 0.9164 | 0.8190 | 0.6934 | 0.7646 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/CTRL_S2335/WHU-CD-256 | 0.9254 | 0.9377 | 0.9946 | 0.9315 | 0.8717 | 0.9287 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/DIFF_NOSPP/SYSU-CD-256 | 0.8181 | 0.8514 | 0.9234 | 0.8344 | 0.7159 | 0.7847 | 1.917 | 1.955 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_NOSPP/WHU-CD-256 | 0.9259 | 0.9627 | 0.9956 | 0.9439 | 0.8938 | 0.9416 | 1.917 | 1.955 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_S2334/SYSU-CD-256 | 0.8019 | 0.8539 | 0.9209 | 0.8271 | 0.7052 | 0.7759 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_S2334/WHU-CD-256 | 0.9320 | 0.9568 | 0.9956 | 0.9442 | 0.8944 | 0.9420 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_S2335/SYSU-CD-256 | 0.7823 | 0.8748 | 0.9222 | 0.8259 | 0.7035 | 0.7761 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_S2335/WHU-CD-256 | 0.9132 | 0.9617 | 0.9951 | 0.9368 | 0.8811 | 0.9343 | 2.007 | 2.130 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_SPP1/SYSU-CD-256 | 0.8042 | 0.8415 | 0.9181 | 0.8224 | 0.6984 | 0.7693 | 1.995 | 2.107 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/DIFF_SPP1/WHU-CD-256 | 0.9299 | 0.9568 | 0.9956 | 0.9432 | 0.8924 | 0.9409 | 1.995 | 2.107 | - | casa_pyramid_difference
+CASA-MinorGoal/Run2/SPP1/SYSU-CD-256 | 0.8140 | 0.8418 | 0.9201 | 0.8277 | 0.7060 | 0.7756 | 1.983 | 2.096 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/SPP1/WHU-CD-256 | 0.9305 | 0.9500 | 0.9953 | 0.9401 | 0.8870 | 0.9377 | 1.983 | 2.096 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/SPP_S2334/SYSU-CD-256 | 0.7853 | 0.8638 | 0.9202 | 0.8227 | 0.6988 | 0.7713 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/SPP_S2334/WHU-CD-256 | 0.9361 | 0.9410 | 0.9951 | 0.9385 | 0.8842 | 0.9360 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/SPP_S2335/SYSU-CD-256 | 0.7843 | 0.8673 | 0.9208 | 0.8237 | 0.7003 | 0.7729 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run2/SPP_S2335/WHU-CD-256 | 0.9175 | 0.9543 | 0.9950 | 0.9355 | 0.8788 | 0.9329 | 1.996 | 2.118 | - | casa_pyramid_none
+CASA-MinorGoal/Run3/ARM_C/SYSU-CD-256 | 0.8116 | 0.8571 | 0.9236 | 0.8337 | 0.7148 | 0.7842 | 2.007 | 2.130 | - | casa_pyramid_hyperbolic
+CASA-MinorGoal/Run3/ARM_C/WHU-CD-256 | 0.9298 | 0.9416 | 0.9949 | 0.9356 | 0.8791 | 0.9330 | 2.007 | 2.130 | - | casa_pyramid_hyperbolic
+CASA-MinorGoal/Run3/DETAIL/LEVIR-CD-256 | 0.9029 | 0.9225 | 0.9912 | 0.9126 | 0.8393 | 0.9080 | 2.010 | 2.132 | - | casa_pyramid_difference
+CASA-MinorGoal/Run3/SUPP_PIX/SYSU-CD-256 | 0.7996 | 0.8505 | 0.9196 | 0.8242 | 0.7010 | 0.7721 | 2.007 | 2.130 | - | casa_pyramid_hyperbolic
+CASA-MinorGoal/Run5/CG_HRA/LEVIR-CD-256 | 0.9044 | 0.9154 | 0.9909 | 0.9099 | 0.8347 | 0.9051 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run5/CG_HRA/SYSU-CD-256 | 0.7818 | 0.8707 | 0.9212 | 0.8238 | 0.7004 | 0.7732 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run5/CG_HRA_EDGE/LEVIR-CD-256 | 0.9030 | 0.9173 | 0.9909 | 0.9101 | 0.8350 | 0.9053 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run5/CG_HRA_EDGE/SYSU-CD-256 | 0.7985 | 0.8609 | 0.9221 | 0.8286 | 0.7073 | 0.7782 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run6/EDGE_ALL/SYSU-CD-256 | 0.7799 | 0.8702 | 0.9207 | 0.8226 | 0.6986 | 0.7717 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run6/EDGE_FINE/SYSU-CD-256 | 0.7848 | 0.8662 | 0.9207 | 0.8235 | 0.7000 | 0.7725 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run6/EDGE_FULL/SYSU-CD-256 | 0.7897 | 0.8528 | 0.9183 | 0.8201 | 0.6950 | 0.7673 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run6/EDGE_LEVIR/LEVIR-CD-256 | 0.8982 | 0.9223 | 0.9910 | 0.9101 | 0.8350 | 0.9053 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run6/EDGE_TAP_CUT/SYSU-CD-256 | 0.7966 | 0.8683 | 0.9235 | 0.8309 | 0.7107 | 0.7816 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run6/EUCLID_ALL/SYSU-CD-256 | 0.8055 | 0.8456 | 0.9194 | 0.8250 | 0.7022 | 0.7728 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/CTRL/LEVIR-CD-256 | 0.8986 | 0.9193 | 0.9908 | 0.9089 | 0.8329 | 0.9040 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run7/CTRL/SYSU-CD-256 | 0.7788 | 0.8524 | 0.9160 | 0.8139 | 0.6862 | 0.7598 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run7/HRA_ONLY/LEVIR-CD-256 | 0.9000 | 0.9171 | 0.9908 | 0.9085 | 0.8324 | 0.9036 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/HRA_ONLY/SYSU-CD-256 | 0.7918 | 0.8619 | 0.9210 | 0.8253 | 0.7026 | 0.7744 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/POOL_EUCLID/SYSU-CD-256 | 0.8050 | 0.8611 | 0.9234 | 0.8321 | 0.7125 | 0.7826 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/POOL_LORENTZ/SYSU-CD-256 | 0.7946 | 0.8648 | 0.9223 | 0.8282 | 0.7068 | 0.7781 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/TAR_HRA/LEVIR-CD-256 | 0.8936 | 0.9210 | 0.9907 | 0.9071 | 0.8300 | 0.9022 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/TAR_HRA/SYSU-CD-256 | 0.7885 | 0.8765 | 0.9239 | 0.8302 | 0.7096 | 0.7813 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run7/TAR_ONLY/LEVIR-CD-256 | 0.9070 | 0.9149 | 0.9910 | 0.9109 | 0.8365 | 0.9062 | 2.044 | 2.093 | - | casa_pyramid_none
+CASA-MinorGoal/Run7/TAR_ONLY/SYSU-CD-256 | 0.7750 | 0.8705 | 0.9197 | 0.8199 | 0.6948 | 0.7685 | 2.044 | 2.093 | - | casa_pyramid_none
+CASA-MinorGoal/Run8/CTRL/LEVIR-CD-256 | 0.9082 | 0.9086 | 0.9907 | 0.9084 | 0.8321 | 0.9035 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run8/CTRL/SYSU-CD-256 | 0.7685 | 0.8656 | 0.9173 | 0.8141 | 0.6865 | 0.7612 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-MinorGoal/Run8/HRA_ONLY/LEVIR-CD-256 | 0.8960 | 0.9190 | 0.9907 | 0.9073 | 0.8304 | 0.9024 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run8/HRA_ONLY/SYSU-CD-256 | 0.7698 | 0.8738 | 0.9195 | 0.8185 | 0.6928 | 0.7670 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run8/TAR_HRA/LEVIR-CD-256 | 0.9060 | 0.9148 | 0.9909 | 0.9104 | 0.8355 | 0.9056 | 2.090 | 2.140 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run8/TAR_HRA/SYSU-CD-256 | 0.7764 | 0.8721 | 0.9204 | 0.8215 | 0.6971 | 0.7705 | 2.090 | 2.140 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run8/TAR_ONLY/LEVIR-CD-256 | 0.9044 | 0.9161 | 0.9909 | 0.9102 | 0.8353 | 0.9055 | 2.073 | 2.122 | - | casa_pyramid_none
+CASA-MinorGoal/Run8/TAR_ONLY/SYSU-CD-256 | 0.7692 | 0.8792 | 0.9207 | 0.8206 | 0.6957 | 0.7699 | 2.073 | 2.122 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_F_CTRL/LEVIR-CD-256 | 0.8471 | 0.8618 | 0.9853 | 0.8544 | 0.7458 | 0.8466 | 30.546 | 30.782 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_F_CTRL/SYSU-CD-256 | 0.8095 | 0.8416 | 0.9191 | 0.8252 | 0.7025 | 0.7727 | 30.546 | 30.782 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_F_HRA_ONLY/LEVIR-CD-256 | 0.7549 | 0.7464 | 0.9744 | 0.7506 | 0.6007 | 0.7371 | 30.472 | 30.510 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_F_HRA_ONLY/SYSU-CD-256 | 0.7707 | 0.8188 | 0.9057 | 0.7940 | 0.6584 | 0.7330 | 30.472 | 30.510 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_F_TAR_HRA/LEVIR-CD-256 | 0.8567 | 0.8674 | 0.9860 | 0.8621 | 0.7576 | 0.8547 | 30.828 | 30.878 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_F_TAR_HRA/SYSU-CD-256 | 0.7953 | 0.8568 | 0.9204 | 0.8249 | 0.7019 | 0.7734 | 30.828 | 30.878 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_F_TAR_ONLY/LEVIR-CD-256 | 0.8537 | 0.8658 | 0.9858 | 0.8597 | 0.7539 | 0.8522 | 30.810 | 30.860 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_F_TAR_ONLY/SYSU-CD-256 | 0.8002 | 0.8388 | 0.9166 | 0.8191 | 0.6936 | 0.7649 | 30.810 | 30.860 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_T_CTRL/LEVIR-CD-256 | 0.8512 | 0.8698 | 0.9859 | 0.8604 | 0.7550 | 0.8530 | 30.546 | 30.782 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_T_CTRL/SYSU-CD-256 | 0.7777 | 0.7899 | 0.8988 | 0.7837 | 0.6444 | 0.7177 | 30.546 | 30.782 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_T_HRA_ONLY/LEVIR-CD-256 | 0.8526 | 0.8718 | 0.9861 | 0.8621 | 0.7576 | 0.8548 | 30.472 | 30.510 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_T_HRA_ONLY/SYSU-CD-256 | 0.7755 | 0.7787 | 0.8951 | 0.7771 | 0.6355 | 0.7085 | 30.472 | 30.510 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_T_TAR_HRA/LEVIR-CD-256 | 0.8603 | 0.8763 | 0.9867 | 0.8683 | 0.7672 | 0.8613 | 30.828 | 30.878 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_T_TAR_HRA/SYSU-CD-256 | 0.7706 | 0.8045 | 0.9018 | 0.7872 | 0.6491 | 0.7234 | 30.828 | 30.878 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VIT_T_TAR_ONLY/LEVIR-CD-256 | 0.8538 | 0.8793 | 0.9866 | 0.8664 | 0.7643 | 0.8593 | 30.810 | 30.860 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VIT_T_TAR_ONLY/SYSU-CD-256 | 0.7861 | 0.7918 | 0.9008 | 0.7889 | 0.6515 | 0.7241 | 30.810 | 30.860 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_F_CTRL/LEVIR-CD-256 | 0.7897 | 0.8404 | 0.9817 | 0.8143 | 0.6868 | 0.8047 | 30.186 | 30.421 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_F_CTRL/SYSU-CD-256 | 0.8293 | 0.7547 | 0.8962 | 0.7903 | 0.6533 | 0.7215 | 30.186 | 30.421 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_F_HRA_ONLY/LEVIR-CD-256 | 0.6472 | 0.6170 | 0.9616 | 0.6318 | 0.4617 | 0.6115 | 30.112 | 30.150 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_F_HRA_ONLY/SYSU-CD-256 | 0.7514 | 0.7443 | 0.8805 | 0.7478 | 0.5972 | 0.6695 | 30.112 | 30.150 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_F_TAR_HRA/LEVIR-CD-256 | 0.7934 | 0.8412 | 0.9818 | 0.8166 | 0.6901 | 0.8071 | 30.470 | 30.519 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_F_TAR_HRA/SYSU-CD-256 | 0.7866 | 0.7918 | 0.9009 | 0.7892 | 0.6518 | 0.7244 | 30.470 | 30.519 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_F_TAR_ONLY/LEVIR-CD-256 | 0.8013 | 0.8319 | 0.9816 | 0.8163 | 0.6896 | 0.8066 | 30.452 | 30.502 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_F_TAR_ONLY/SYSU-CD-256 | 0.7943 | 0.7789 | 0.8983 | 0.7865 | 0.6482 | 0.7198 | 30.452 | 30.502 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_T_CTRL/LEVIR-CD-256 | 0.8934 | 0.9209 | 0.9907 | 0.9070 | 0.8298 | 0.9021 | 30.186 | 30.421 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_T_CTRL/SYSU-CD-256 | 0.8451 | 0.7776 | 0.9065 | 0.8100 | 0.6806 | 0.7481 | 30.186 | 30.421 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_T_HRA_ONLY/LEVIR-CD-256 | 0.8960 | 0.9128 | 0.9903 | 0.9043 | 0.8253 | 0.8992 | 30.112 | 30.150 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_T_HRA_ONLY/SYSU-CD-256 | 0.8086 | 0.8382 | 0.9180 | 0.8231 | 0.6994 | 0.7698 | 30.112 | 30.150 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_T_TAR_HRA/LEVIR-CD-256 | 0.9005 | 0.9129 | 0.9906 | 0.9067 | 0.8293 | 0.9017 | 30.470 | 30.519 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_T_TAR_HRA/SYSU-CD-256 | 0.7831 | 0.8296 | 0.9109 | 0.8057 | 0.6746 | 0.7480 | 30.470 | 30.519 | - | casa_pyramid_manifold
+CASA-MinorGoal/Run9/VM_T_TAR_ONLY/LEVIR-CD-256 | 0.8871 | 0.9130 | 0.9899 | 0.8999 | 0.8180 | 0.8946 | 30.452 | 30.502 | - | casa_pyramid_none
+CASA-MinorGoal/Run9/VM_T_TAR_ONLY/SYSU-CD-256 | 0.7807 | 0.8461 | 0.9148 | 0.8121 | 0.6836 | 0.7571 | 30.452 | 30.502 | - | casa_pyramid_none
+CASA-MoE/Run1/M0_CTRL/CDD-CD-256 | 0.9682 | 0.9704 | 0.9924 | 0.9693 | 0.9405 | 0.9650 | 1.936 | 2.047 | - | casa_moe_none
+CASA-MoE/Run1/M0_CTRL/LEVIR-CD-256 | 0.9041 | 0.9182 | 0.9910 | 0.9111 | 0.8367 | 0.9064 | 1.936 | 2.047 | - | casa_moe_none
+CASA-MoE/Run1/M0_CTRL/SYSU-CD-256 | 0.8296 | 0.8391 | 0.9223 | 0.8343 | 0.7158 | 0.7836 | 1.936 | 2.047 | - | casa_moe_none
+CASA-MoE/Run1/M0_CTRL/WHU-CD-256 | 0.9379 | 0.9548 | 0.9958 | 0.9463 | 0.8981 | 0.9441 | 1.936 | 2.047 | - | casa_moe_none
+CASA-MoE/Run1/M1_HYPER_QKV/LEVIR-CD-256 | 0.9012 | 0.9221 | 0.9911 | 0.9116 | 0.8375 | 0.9069 | 1.942 | 2.054 | - | casa_moe_hyperbolic
+CASA-MoE/Run1/M1_HYPER_QKV/SYSU-CD-256 | 0.7981 | 0.8661 | 0.9233 | 0.8307 | 0.7104 | 0.7812 | 1.942 | 2.054 | - | casa_moe_hyperbolic
+CASA-MoE/Run1/M2_CA_QKV/LEVIR-CD-256 | 0.9016 | 0.9185 | 0.9909 | 0.9100 | 0.8349 | 0.9052 | 1.942 | 2.054 | - | casa_moe_qkv
+CASA-MoE/Run1/M2_CA_QKV/SYSU-CD-256 | 0.7901 | 0.8692 | 0.9225 | 0.8278 | 0.7062 | 0.7779 | 1.942 | 2.054 | - | casa_moe_qkv
+CASA-MoE/Run1/M3_FREQUENCY/LEVIR-CD-256 | 0.9012 | 0.9199 | 0.9910 | 0.9104 | 0.8356 | 0.9057 | 1.941 | 2.052 | - | casa_moe_frequency
+CASA-MoE/Run1/M3_FREQUENCY/SYSU-CD-256 | 0.7845 | 0.8692 | 0.9213 | 0.8247 | 0.7017 | 0.7742 | 1.941 | 2.052 | - | casa_moe_frequency
+CASA-MoE/Run1/M4_EQUAL/CDD-CD-256 | 0.9687 | 0.9696 | 0.9924 | 0.9691 | 0.9401 | 0.9648 | 1.953 | 2.064 | - | casa_moe_equal
+CASA-MoE/Run1/M4_EQUAL/LEVIR-CD-256 | 0.9050 | 0.9189 | 0.9911 | 0.9119 | 0.8381 | 0.9072 | 1.953 | 2.064 | - | casa_moe_equal
+CASA-MoE/Run1/M4_EQUAL/SYSU-CD-256 | 0.8051 | 0.8594 | 0.9230 | 0.8314 | 0.7114 | 0.7815 | 1.953 | 2.064 | - | casa_moe_equal
+CASA-MoE/Run1/M4_EQUAL/WHU-CD-256 | 0.9317 | 0.9614 | 0.9958 | 0.9463 | 0.8981 | 0.9441 | 1.953 | 2.064 | - | casa_moe_equal
+CASA-MoE/Run1/M4_MOE/CDD-CD-256 | 0.9685 | 0.9693 | 0.9923 | 0.9689 | 0.9397 | 0.9645 | 1.954 | 2.065 | - | casa_moe_moe
+CASA-MoE/Run1/M4_MOE/LEVIR-CD-256 | 0.8996 | 0.9187 | 0.9908 | 0.9091 | 0.8333 | 0.9042 | 1.954 | 2.065 | - | casa_moe_moe
+CASA-MoE/Run1/M4_MOE/SYSU-CD-256 | 0.8148 | 0.8406 | 0.9199 | 0.8275 | 0.7058 | 0.7754 | 1.954 | 2.065 | - | casa_moe_moe
+CASA-MoE/Run1/M4_MOE/WHU-CD-256 | 0.9319 | 0.9571 | 0.9956 | 0.9443 | 0.8945 | 0.9421 | 1.954 | 2.065 | - | casa_moe_moe
+CASA-MoE/Run1/M4_NO_FREQUENCY/LEVIR-CD-256 | 0.9045 | 0.9192 | 0.9911 | 0.9118 | 0.8379 | 0.9071 | 1.950 | 2.061 | - | casa_moe_no_frequency
+CASA-MoE/Run1/M4_NO_FREQUENCY/SYSU-CD-256 | 0.8032 | 0.8568 | 0.9220 | 0.8292 | 0.7082 | 0.7787 | 1.950 | 2.061 | - | casa_moe_no_frequency
+CASA-MoE/Run1/M4_NO_HYPER/LEVIR-CD-256 | 0.9025 | 0.9184 | 0.9910 | 0.9104 | 0.8356 | 0.9056 | 1.948 | 2.059 | - | casa_moe_no_hyperbolic
+CASA-MoE/Run1/M4_NO_HYPER/SYSU-CD-256 | 0.8239 | 0.8415 | 0.9219 | 0.8326 | 0.7132 | 0.7817 | 1.948 | 2.059 | - | casa_moe_no_hyperbolic
+CASA-MoE/Run1/M4_NO_QKV/LEVIR-CD-256 | 0.9003 | 0.9194 | 0.9909 | 0.9098 | 0.8345 | 0.9050 | 1.948 | 2.059 | - | casa_moe_no_qkv
+CASA-MoE/Run1/M4_NO_QKV/SYSU-CD-256 | 0.7938 | 0.8645 | 0.9220 | 0.8276 | 0.7059 | 0.7774 | 1.948 | 2.059 | - | casa_moe_no_qkv
+CASA-MoE/Run2/M_D_DYNAMIC/LEVIR-CD-256 | 0.9001 | 0.9215 | 0.9910 | 0.9106 | 0.8360 | 0.9059 | 2.109 | 2.220 | - | casa_moe_moe
+CASA-MoE/Run2/M_D_DYNAMIC/SYSU-CD-256 | 0.8060 | 0.8676 | 0.9252 | 0.8356 | 0.7177 | 0.7873 | 2.109 | 2.220 | - | casa_moe_moe
+CASA-MoE/Run2/M_S_STATIC/LEVIR-CD-256 | 0.9055 | 0.9175 | 0.9910 | 0.9115 | 0.8374 | 0.9068 | 2.100 | 2.212 | - | casa_moe_static
+CASA-MoE/Run2/M_S_STATIC/SYSU-CD-256 | 0.8223 | 0.8331 | 0.9192 | 0.8277 | 0.7060 | 0.7749 | 2.100 | 2.212 | - | casa_moe_static
+CASA-MoE/Run2/M_T_TAR/LEVIR-CD-256 | 0.9055 | 0.9150 | 0.9909 | 0.9102 | 0.8353 | 0.9055 | 1.936 | 2.111 | - | casa_moe_none
+CASA-MoE/Run2/M_T_TAR/SYSU-CD-256 | 0.7997 | 0.8534 | 0.9204 | 0.8257 | 0.7031 | 0.7741 | 1.936 | 2.111 | - | casa_moe_none
+CASA-Pyramid/Run10/E_POSTERIOR/CDD-CD-256 | 0.9691 | 0.9698 | 0.9925 | 0.9695 | 0.9408 | 0.9652 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run10/E_POSTERIOR/LEVIR-CD-256 | 0.9057 | 0.9166 | 0.9910 | 0.9112 | 0.8368 | 0.9064 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run10/E_POSTERIOR/SYSU-CD-256 | 0.7879 | 0.8737 | 0.9231 | 0.8286 | 0.7073 | 0.7792 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run10/E_POSTERIOR/WHU-CD-256 | 0.9338 | 0.9595 | 0.9958 | 0.9465 | 0.8984 | 0.9443 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run10/H_POSTERIOR/CDD-CD-256 | 0.9683 | 0.9704 | 0.9924 | 0.9693 | 0.9405 | 0.9650 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run10/H_POSTERIOR/LEVIR-CD-256 | 0.9029 | 0.9174 | 0.9909 | 0.9101 | 0.8350 | 0.9053 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run10/H_POSTERIOR/SYSU-CD-256 | 0.7987 | 0.8568 | 0.9211 | 0.8267 | 0.7047 | 0.7757 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run10/H_POSTERIOR/WHU-CD-256 | 0.9238 | 0.9606 | 0.9955 | 0.9418 | 0.8901 | 0.9395 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run10/M0_CTRL/CDD-CD-256 | 0.9679 | 0.9710 | 0.9925 | 0.9695 | 0.9407 | 0.9652 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run10/M0_CTRL/LEVIR-CD-256 | 0.9028 | 0.9175 | 0.9909 | 0.9101 | 0.8350 | 0.9053 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run10/M0_CTRL/SYSU-CD-256 | 0.8143 | 0.8448 | 0.9209 | 0.8293 | 0.7084 | 0.7779 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run10/M0_CTRL/WHU-CD-256 | 0.9346 | 0.9619 | 0.9959 | 0.9480 | 0.9012 | 0.9459 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/CTRL_INTERIOR/CDD-CD-256 | 0.9685 | 0.9702 | 0.9924 | 0.9693 | 0.9405 | 0.9650 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/CTRL_INTERIOR/LEVIR-CD-256 | 0.9053 | 0.9156 | 0.9909 | 0.9104 | 0.8355 | 0.9056 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/CTRL_INTERIOR/SYSU-CD-256 | 0.8041 | 0.8570 | 0.9222 | 0.8297 | 0.7089 | 0.7793 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/CTRL_INTERIOR/WHU-CD-256 | 0.9348 | 0.9542 | 0.9956 | 0.9444 | 0.8947 | 0.9421 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/E_INTERIOR/CDD-CD-256 | 0.9680 | 0.9702 | 0.9924 | 0.9691 | 0.9401 | 0.9648 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_INTERIOR/LEVIR-CD-256 | 0.9005 | 0.9204 | 0.9910 | 0.9104 | 0.8355 | 0.9056 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_INTERIOR/SYSU-CD-256 | 0.7890 | 0.8703 | 0.9225 | 0.8277 | 0.7060 | 0.7778 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_INTERIOR/WHU-CD-256 | 0.9338 | 0.9537 | 0.9956 | 0.9437 | 0.8933 | 0.9414 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_SIMPLE/CDD-CD-256 | 0.9685 | 0.9701 | 0.9924 | 0.9693 | 0.9404 | 0.9650 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_SIMPLE/LEVIR-CD-256 | 0.9071 | 0.9157 | 0.9910 | 0.9114 | 0.8371 | 0.9066 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_SIMPLE/SYSU-CD-256 | 0.8042 | 0.8581 | 0.9225 | 0.8303 | 0.7098 | 0.7801 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/E_SIMPLE/WHU-CD-256 | 0.9335 | 0.9596 | 0.9958 | 0.9464 | 0.8982 | 0.9442 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run11/H_INTERIOR/CDD-CD-256 | 0.9689 | 0.9700 | 0.9925 | 0.9694 | 0.9407 | 0.9651 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_INTERIOR/LEVIR-CD-256 | 0.9058 | 0.9151 | 0.9909 | 0.9104 | 0.8356 | 0.9056 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_INTERIOR/SYSU-CD-256 | 0.8054 | 0.8580 | 0.9227 | 0.8309 | 0.7107 | 0.7808 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_INTERIOR/WHU-CD-256 | 0.9304 | 0.9565 | 0.9956 | 0.9433 | 0.8927 | 0.9410 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_SIMPLE/CDD-CD-256 | 0.9688 | 0.9698 | 0.9924 | 0.9693 | 0.9404 | 0.9650 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_SIMPLE/LEVIR-CD-256 | 0.9027 | 0.9182 | 0.9909 | 0.9104 | 0.8355 | 0.9056 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_SIMPLE/SYSU-CD-256 | 0.8073 | 0.8651 | 0.9249 | 0.8352 | 0.7170 | 0.7866 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/H_SIMPLE/WHU-CD-256 | 0.9301 | 0.9623 | 0.9958 | 0.9459 | 0.8974 | 0.9437 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run11/M0_CTRL/CDD-CD-256 | 0.9685 | 0.9703 | 0.9925 | 0.9694 | 0.9406 | 0.9651 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/M0_CTRL/LEVIR-CD-256 | 0.9052 | 0.9158 | 0.9909 | 0.9105 | 0.8356 | 0.9057 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/M0_CTRL/SYSU-CD-256 | 0.8074 | 0.8544 | 0.9221 | 0.8302 | 0.7097 | 0.7798 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run11/M0_CTRL/WHU-CD-256 | 0.9373 | 0.9553 | 0.9958 | 0.9462 | 0.8978 | 0.9440 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run13/DCR_PLAIN/LEVIR-CD-256 | 0.9025 | 0.9205 | 0.9911 | 0.9114 | 0.8373 | 0.9067 | 1.936 | 2.010 | - | casa_pyramid_none
+CASA-Pyramid/Run13/DCR_PLAIN/SYSU-CD-256 | 0.7932 | 0.8556 | 0.9197 | 0.8232 | 0.6996 | 0.7714 | 1.936 | 2.010 | - | casa_pyramid_none
+CASA-Pyramid/Run13/DCR_PLAIN/WHU-CD-256 | 0.9324 | 0.9627 | 0.9959 | 0.9473 | 0.8999 | 0.9452 | 1.936 | 2.010 | - | casa_pyramid_none
+CASA-Pyramid/Run13/TAR_PLAIN/LEVIR-CD-256 | 0.9000 | 0.9203 | 0.9909 | 0.9100 | 0.8349 | 0.9052 | 1.936 | 1.974 | - | casa_pyramid_none
+CASA-Pyramid/Run13/TAR_PLAIN/SYSU-CD-256 | 0.8021 | 0.8465 | 0.9190 | 0.8237 | 0.7002 | 0.7712 | 1.936 | 1.974 | - | casa_pyramid_none
+CASA-Pyramid/Run13/TAR_PLAIN/WHU-CD-256 | 0.9372 | 0.9587 | 0.9959 | 0.9478 | 0.9009 | 0.9457 | 1.936 | 1.974 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run10/hyperbolic/SYSU-CD-256 | 0.8159 | 0.8382 | 0.9194 | 0.8269 | 0.7049 | 0.7744 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run15/Run10/hyperbolic/WHU-CD-256 | 0.9269 | 0.9531 | 0.9953 | 0.9398 | 0.8865 | 0.9374 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run15/Run10/matched/SYSU-CD-256 | 0.8054 | 0.8497 | 0.9205 | 0.8270 | 0.7050 | 0.7755 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run15/Run10/matched/WHU-CD-256 | 0.9232 | 0.9501 | 0.9950 | 0.9365 | 0.8806 | 0.9339 | 1.947 | 2.058 | - | casa_pyramid_matched
+CASA-Pyramid/Run15/Run10/none/SYSU-CD-256 | 0.7768 | 0.8483 | 0.9146 | 0.8110 | 0.6820 | 0.7559 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run10/none/WHU-CD-256 | 0.9317 | 0.9502 | 0.9954 | 0.9409 | 0.8884 | 0.9385 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run10/qkv/SYSU-CD-256 | 0.8147 | 0.8392 | 0.9195 | 0.8268 | 0.7047 | 0.7743 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run15/Run10/qkv/WHU-CD-256 | 0.9358 | 0.9460 | 0.9953 | 0.9409 | 0.8883 | 0.9384 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run15/Run1/hyperbolic/SYSU-CD-256 | 0.8215 | 0.8411 | 0.9213 | 0.8312 | 0.7111 | 0.7798 | 1.952 | 2.064 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run15/Run1/hyperbolic/WHU-CD-256 | 0.9269 | 0.9571 | 0.9955 | 0.9418 | 0.8900 | 0.9394 | 1.952 | 2.064 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run15/Run1/none/SYSU-CD-256 | 0.8091 | 0.8268 | 0.9150 | 0.8178 | 0.6918 | 0.7624 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run1/none/WHU-CD-256 | 0.9239 | 0.9488 | 0.9950 | 0.9362 | 0.8800 | 0.9336 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run1/qkv/SYSU-CD-256 | 0.7777 | 0.8592 | 0.9175 | 0.8165 | 0.6898 | 0.7634 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run15/Run1/qkv/WHU-CD-256 | 0.9255 | 0.9640 | 0.9957 | 0.9444 | 0.8946 | 0.9421 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run15/Run4/hyperbolic/SYSU-CD-256 | 0.8037 | 0.8606 | 0.9230 | 0.8312 | 0.7111 | 0.7814 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run15/Run4/hyperbolic/WHU-CD-256 | 0.9264 | 0.9528 | 0.9953 | 0.9394 | 0.8857 | 0.9369 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run15/Run4/none/SYSU-CD-256 | 0.8056 | 0.8573 | 0.9225 | 0.8306 | 0.7103 | 0.7805 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run4/none/WHU-CD-256 | 0.9249 | 0.9424 | 0.9948 | 0.9336 | 0.8754 | 0.9309 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run15/Run4/qkv/SYSU-CD-256 | 0.7692 | 0.8773 | 0.9202 | 0.8197 | 0.6945 | 0.7687 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run15/Run4/qkv/WHU-CD-256 | 0.9292 | 0.9546 | 0.9954 | 0.9417 | 0.8898 | 0.9393 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run16/Run10/DCR_SINGLE/SYSU-CD-256 | 0.7786 | 0.8537 | 0.9163 | 0.8144 | 0.6869 | 0.7606 | 1.901 | 1.975 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run10/DCR_SINGLE/WHU-CD-256 | 0.9284 | 0.9425 | 0.9949 | 0.9354 | 0.8787 | 0.9328 | 1.901 | 1.975 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run10/TAR_DIFF/SYSU-CD-256 | 0.7837 | 0.8723 | 0.9219 | 0.8256 | 0.7030 | 0.7755 | 1.906 | 1.944 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run10/TAR_DIFF/WHU-CD-256 | 0.9352 | 0.9466 | 0.9953 | 0.9408 | 0.8883 | 0.9384 | 1.906 | 1.944 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run1/DCR_SINGLE/SYSU-CD-256 | 0.7548 | 0.8681 | 0.9151 | 0.8075 | 0.6772 | 0.7534 | 1.901 | 1.975 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run1/DCR_SINGLE/WHU-CD-256 | 0.9229 | 0.9429 | 0.9947 | 0.9328 | 0.8741 | 0.9301 | 1.901 | 1.975 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run1/TAR_DIFF/SYSU-CD-256 | 0.8050 | 0.8396 | 0.9178 | 0.8219 | 0.6977 | 0.7685 | 1.906 | 1.944 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run1/TAR_DIFF/WHU-CD-256 | 0.9307 | 0.9443 | 0.9951 | 0.9374 | 0.8822 | 0.9349 | 1.906 | 1.944 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run4/DCR_SINGLE/SYSU-CD-256 | 0.7402 | 0.8680 | 0.9122 | 0.7990 | 0.6653 | 0.7433 | 1.901 | 1.975 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run4/DCR_SINGLE/WHU-CD-256 | 0.9252 | 0.9543 | 0.9953 | 0.9395 | 0.8860 | 0.9371 | 1.901 | 1.975 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run4/TAR_DIFF/SYSU-CD-256 | 0.8067 | 0.8480 | 0.9203 | 0.8268 | 0.7048 | 0.7751 | 1.906 | 1.944 | - | casa_pyramid_none
+CASA-Pyramid/Run16/Run4/TAR_DIFF/WHU-CD-256 | 0.9346 | 0.9488 | 0.9954 | 0.9416 | 0.8897 | 0.9393 | 1.906 | 1.944 | - | casa_pyramid_none
+CASA-Pyramid/Run1/M0_CTRL/CDD-CD-256 | 0.9673 | 0.9687 | 0.9921 | 0.9680 | 0.9380 | 0.9635 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run1/M0_CTRL/LEVIR-CD-256 | 0.9042 | 0.9149 | 0.9908 | 0.9096 | 0.8341 | 0.9047 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run1/M0_CTRL/SYSU-CD-256 | 0.7718 | 0.8569 | 0.9158 | 0.8122 | 0.6837 | 0.7581 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run1/M0_CTRL/WHU-CD-256 | 0.9283 | 0.9536 | 0.9954 | 0.9408 | 0.8882 | 0.9384 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run1/M1_HYPER_QKV/CDD-CD-256 | 0.9665 | 0.9685 | 0.9920 | 0.9675 | 0.9370 | 0.9629 | 1.952 | 2.064 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run1/M1_HYPER_QKV/LEVIR-CD-256 | 0.8959 | 0.9242 | 0.9910 | 0.9099 | 0.8346 | 0.9051 | 1.952 | 2.064 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run1/M1_HYPER_QKV/SYSU-CD-256 | 0.7734 | 0.8630 | 0.9176 | 0.8158 | 0.6888 | 0.7629 | 1.952 | 2.064 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run1/M1_HYPER_QKV/WHU-CD-256 | 0.9263 | 0.9534 | 0.9953 | 0.9397 | 0.8862 | 0.9372 | 1.952 | 2.064 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run1/M2_CA_QKV/CDD-CD-256 | 0.9668 | 0.9683 | 0.9920 | 0.9675 | 0.9371 | 0.9630 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run1/M2_CA_QKV/LEVIR-CD-256 | 0.8995 | 0.9237 | 0.9911 | 0.9115 | 0.8373 | 0.9068 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run1/M2_CA_QKV/SYSU-CD-256 | 0.7952 | 0.8449 | 0.9173 | 0.8193 | 0.6939 | 0.7657 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run1/M2_CA_QKV/WHU-CD-256 | 0.9229 | 0.9533 | 0.9951 | 0.9378 | 0.8830 | 0.9353 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run2/M0_CTRL/CDD-CD-256 | 0.9687 | 0.9695 | 0.9924 | 0.9691 | 0.9400 | 0.9647 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run2/M0_CTRL/LEVIR-CD-256 | 0.8974 | 0.9225 | 0.9909 | 0.9098 | 0.8345 | 0.9050 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run2/M0_CTRL/SYSU-CD-256 | 0.8160 | 0.8522 | 0.9232 | 0.8337 | 0.7148 | 0.7838 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run2/M0_CTRL/WHU-CD-256 | 0.9264 | 0.9612 | 0.9956 | 0.9435 | 0.8931 | 0.9412 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run2/M1_HYPER_QKV/CDD-CD-256 | 0.9683 | 0.9703 | 0.9924 | 0.9693 | 0.9404 | 0.9650 | 1.948 | 2.059 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run2/M1_HYPER_QKV/LEVIR-CD-256 | 0.9038 | 0.9196 | 0.9911 | 0.9116 | 0.8376 | 0.9069 | 1.948 | 2.059 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run2/M1_HYPER_QKV/SYSU-CD-256 | 0.7953 | 0.8643 | 0.9223 | 0.8284 | 0.7070 | 0.7783 | 1.948 | 2.059 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run2/M1_HYPER_QKV/WHU-CD-256 | 0.9269 | 0.9652 | 0.9958 | 0.9456 | 0.8969 | 0.9435 | 1.948 | 2.059 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run2/M2_CA_QKV/CDD-CD-256 | 0.9684 | 0.9689 | 0.9923 | 0.9687 | 0.9392 | 0.9642 | 1.948 | 2.059 | - | casa_pyramid_qkv
+CASA-Pyramid/Run2/M2_CA_QKV/LEVIR-CD-256 | 0.9029 | 0.9198 | 0.9910 | 0.9113 | 0.8370 | 0.9065 | 1.948 | 2.059 | - | casa_pyramid_qkv
+CASA-Pyramid/Run2/M2_CA_QKV/SYSU-CD-256 | 0.8034 | 0.8486 | 0.9198 | 0.8254 | 0.7026 | 0.7734 | 1.948 | 2.059 | - | casa_pyramid_qkv
+CASA-Pyramid/Run2/M2_CA_QKV/WHU-CD-256 | 0.9311 | 0.9634 | 0.9959 | 0.9470 | 0.8993 | 0.9448 | 1.948 | 2.059 | - | casa_pyramid_qkv
+CASA-Pyramid/Run2_val/M0_CTRL/LEVIR-CD-256 | 0.8958 | 0.9210 | 0.9908 | 0.9083 | 0.8319 | 0.9034 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run2_val/M2_CA_QKV/LEVIR-CD-256 | 0.8988 | 0.9191 | 0.9908 | 0.9088 | 0.8329 | 0.9040 | 1.952 | 2.064 | - | casa_pyramid_qkv
+CASA-Pyramid/Run3/M0_CTRL/CDD-CD-256 | 0.9497 | 0.9565 | 0.9885 | 0.9531 | 0.9104 | 0.9465 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run3/M0_CTRL/LEVIR-CD-256 | 0.8897 | 0.9209 | 0.9905 | 0.9050 | 0.8265 | 0.9000 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run3/M0_CTRL/SYSU-CD-256 | 0.7809 | 0.8617 | 0.9188 | 0.8193 | 0.6939 | 0.7671 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run3/M0_CTRL/WHU-CD-256 | 0.9262 | 0.9673 | 0.9958 | 0.9463 | 0.8982 | 0.9442 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run3/M1_HYPER_QKV/CDD-CD-256 | 0.9512 | 0.9581 | 0.9888 | 0.9546 | 0.9132 | 0.9482 | 1.962 | 2.074 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run3/M1_HYPER_QKV/LEVIR-CD-256 | 0.8997 | 0.9103 | 0.9904 | 0.9050 | 0.8264 | 0.8999 | 1.962 | 2.074 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run3/M1_HYPER_QKV/SYSU-CD-256 | 0.7688 | 0.8853 | 0.9220 | 0.8229 | 0.6991 | 0.7732 | 1.962 | 2.074 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run3/M1_HYPER_QKV/WHU-CD-256 | 0.9272 | 0.9603 | 0.9956 | 0.9435 | 0.8930 | 0.9412 | 1.962 | 2.074 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run3/M2_CA_QKV/CDD-CD-256 | 0.9523 | 0.9581 | 0.9890 | 0.9552 | 0.9142 | 0.9489 | 1.975 | 2.086 | - | casa_pyramid_qkv
+CASA-Pyramid/Run3/M2_CA_QKV/LEVIR-CD-256 | 0.8905 | 0.9207 | 0.9905 | 0.9054 | 0.8271 | 0.9004 | 1.975 | 2.086 | - | casa_pyramid_qkv
+CASA-Pyramid/Run3/M2_CA_QKV/SYSU-CD-256 | 0.7906 | 0.8558 | 0.9192 | 0.8219 | 0.6976 | 0.7697 | 1.975 | 2.086 | - | casa_pyramid_qkv
+CASA-Pyramid/Run3/M2_CA_QKV/WHU-CD-256 | 0.9226 | 0.9655 | 0.9956 | 0.9436 | 0.8932 | 0.9413 | 1.975 | 2.086 | - | casa_pyramid_qkv
+CASA-Pyramid/Run4/M0_CTRL/CDD-CD-256 | 0.9682 | 0.9701 | 0.9924 | 0.9691 | 0.9401 | 0.9648 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run4/M0_CTRL/LEVIR-CD-256 | 0.9015 | 0.9176 | 0.9909 | 0.9095 | 0.8340 | 0.9047 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run4/M0_CTRL/SYSU-CD-256 | 0.7844 | 0.8660 | 0.9205 | 0.8232 | 0.6995 | 0.7721 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run4/M0_CTRL/WHU-CD-256 | 0.9306 | 0.9534 | 0.9954 | 0.9419 | 0.8902 | 0.9395 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run4/M1_HYPER_QKV/CDD-CD-256 | 0.9689 | 0.9699 | 0.9924 | 0.9694 | 0.9406 | 0.9651 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run4/M1_HYPER_QKV/LEVIR-CD-256 | 0.9016 | 0.9209 | 0.9910 | 0.9112 | 0.8368 | 0.9065 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run4/M1_HYPER_QKV/SYSU-CD-256 | 0.7995 | 0.8581 | 0.9215 | 0.8278 | 0.7061 | 0.7770 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run4/M1_HYPER_QKV/WHU-CD-256 | 0.9315 | 0.9611 | 0.9958 | 0.9461 | 0.8977 | 0.9439 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run4/M2_CA_QKV/CDD-CD-256 | 0.9679 | 0.9701 | 0.9924 | 0.9690 | 0.9399 | 0.9646 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run4/M2_CA_QKV/LEVIR-CD-256 | 0.9070 | 0.9159 | 0.9910 | 0.9114 | 0.8373 | 0.9067 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run4/M2_CA_QKV/SYSU-CD-256 | 0.8197 | 0.8384 | 0.9202 | 0.8289 | 0.7078 | 0.7769 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run4/M2_CA_QKV/WHU-CD-256 | 0.9306 | 0.9645 | 0.9959 | 0.9472 | 0.8998 | 0.9451 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run5/M0_CTRL/CDD-CD-256 | 0.9685 | 0.9705 | 0.9925 | 0.9695 | 0.9408 | 0.9652 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run5/M0_CTRL/LEVIR-CD-256 | 0.9032 | 0.9181 | 0.9910 | 0.9106 | 0.8358 | 0.9058 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run5/M0_CTRL/SYSU-CD-256 | 0.7949 | 0.8605 | 0.9212 | 0.8264 | 0.7042 | 0.7756 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run5/M0_CTRL/WHU-CD-256 | 0.9313 | 0.9561 | 0.9956 | 0.9435 | 0.8931 | 0.9412 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run5/M1_HYPER_QKV/CDD-CD-256 | 0.9673 | 0.9708 | 0.9924 | 0.9691 | 0.9400 | 0.9647 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run5/M1_HYPER_QKV/LEVIR-CD-256 | 0.9017 | 0.9203 | 0.9910 | 0.9109 | 0.8364 | 0.9062 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run5/M1_HYPER_QKV/SYSU-CD-256 | 0.7937 | 0.8552 | 0.9197 | 0.8233 | 0.6997 | 0.7714 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run5/M1_HYPER_QKV/WHU-CD-256 | 0.9334 | 0.9555 | 0.9956 | 0.9443 | 0.8945 | 0.9420 | 1.953 | 2.065 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run5/M2_CA_QKV/CDD-CD-256 | 0.9682 | 0.9692 | 0.9923 | 0.9687 | 0.9394 | 0.9643 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run5/M2_CA_QKV/LEVIR-CD-256 | 0.9064 | 0.9183 | 0.9911 | 0.9123 | 0.8388 | 0.9077 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run5/M2_CA_QKV/SYSU-CD-256 | 0.8025 | 0.8582 | 0.9221 | 0.8294 | 0.7085 | 0.7790 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run5/M2_CA_QKV/WHU-CD-256 | 0.9321 | 0.9582 | 0.9957 | 0.9449 | 0.8956 | 0.9427 | 1.953 | 2.065 | - | casa_pyramid_qkv
+CASA-Pyramid/Run7/M0_CTRL/CDD-CD-256 | 0.9689 | 0.9701 | 0.9925 | 0.9695 | 0.9409 | 0.9652 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run7/M0_CTRL/LEVIR-CD-256 | 0.9030 | 0.9193 | 0.9910 | 0.9111 | 0.8366 | 0.9063 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run7/M0_CTRL/SYSU-CD-256 | 0.8184 | 0.8376 | 0.9198 | 0.8279 | 0.7064 | 0.7756 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run7/M0_CTRL/WHU-CD-256 | 0.9354 | 0.9598 | 0.9959 | 0.9475 | 0.9002 | 0.9453 | 1.936 | 2.047 | - | casa_pyramid_none
+CASA-Pyramid/Run7/M1_HYPER_QKV/CDD-CD-256 | 0.9689 | 0.9692 | 0.9924 | 0.9691 | 0.9400 | 0.9647 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run7/M1_HYPER_QKV/LEVIR-CD-256 | 0.9007 | 0.9222 | 0.9911 | 0.9113 | 0.8371 | 0.9066 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run7/M1_HYPER_QKV/SYSU-CD-256 | 0.7991 | 0.8609 | 0.9222 | 0.8289 | 0.7077 | 0.7786 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run7/M1_HYPER_QKV/WHU-CD-256 | 0.9290 | 0.9621 | 0.9957 | 0.9453 | 0.8962 | 0.9431 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run8/H_CLASS/SYSU-CD-256 | 0.7895 | 0.8699 | 0.9225 | 0.8277 | 0.7061 | 0.7779 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run8/H_CLASS/WHU-CD-256 | 0.9288 | 0.9589 | 0.9956 | 0.9436 | 0.8933 | 0.9413 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run8/H_NONE/SYSU-CD-256 | 0.7851 | 0.8718 | 0.9221 | 0.8261 | 0.7038 | 0.7761 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-Pyramid/Run8/H_NONE/WHU-CD-256 | 0.9282 | 0.9639 | 0.9958 | 0.9457 | 0.8970 | 0.9435 | 1.947 | 2.058 | - | casa_pyramid_hyperbolic
+CASA-STR/Run1/A0_BASE_PLAIN/CDD-CD-256 | 0.9408 | 0.9526 | 0.9869 | 0.9467 | 0.8987 | 0.9392 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A0_BASE_PLAIN/LEVIR-CD-256 | 0.8855 | 0.9130 | 0.9899 | 0.8990 | 0.8166 | 0.8937 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A0_BASE_PLAIN/SYSU-CD-256 | 0.8209 | 0.8284 | 0.9177 | 0.8247 | 0.7016 | 0.7709 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A0_BASE_PLAIN/WHU-CD-256 | 0.9234 | 0.9510 | 0.9951 | 0.9370 | 0.8815 | 0.9344 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A1_CASAA_PLAIN/CDD-CD-256 | 0.9390 | 0.9519 | 0.9866 | 0.9454 | 0.8964 | 0.9378 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/A1_CASAA_PLAIN/LEVIR-CD-256 | 0.8882 | 0.9093 | 0.9898 | 0.8987 | 0.8160 | 0.8933 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/A1_CASAA_PLAIN/SYSU-CD-256 | 0.7966 | 0.8553 | 0.9203 | 0.8249 | 0.7020 | 0.7734 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/A1_CASAA_PLAIN/WHU-CD-256 | 0.9182 | 0.9556 | 0.9951 | 0.9365 | 0.8807 | 0.9340 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/A2_STR_ONLY/CDD-CD-256 | 0.9505 | 0.9602 | 0.9890 | 0.9553 | 0.9145 | 0.9491 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A2_STR_ONLY/LEVIR-CD-256 | 0.8899 | 0.9162 | 0.9902 | 0.9028 | 0.8229 | 0.8977 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A2_STR_ONLY/SYSU-CD-256 | 0.7930 | 0.8594 | 0.9206 | 0.8249 | 0.7019 | 0.7736 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/A2_STR_ONLY/WHU-CD-256 | 0.9215 | 0.9470 | 0.9948 | 0.9341 | 0.8763 | 0.9314 | 2.378 | 2.378 | 1.2051 | casa_str
+CASA-STR/Run1/M1_CASAA_STR/CDD-CD-256 | 0.9506 | 0.9601 | 0.9890 | 0.9554 | 0.9145 | 0.9491 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/M1_CASAA_STR/LEVIR-CD-256 | 0.8947 | 0.9128 | 0.9903 | 0.9037 | 0.8243 | 0.8986 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/M1_CASAA_STR/SYSU-CD-256 | 0.8139 | 0.8472 | 0.9215 | 0.8302 | 0.7097 | 0.7792 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-STR/Run1/M1_CASAA_STR/WHU-CD-256 | 0.9200 | 0.9551 | 0.9951 | 0.9372 | 0.8819 | 0.9347 | 2.416 | 2.416 | 1.2365 | casa_str
+CASA-TAR-Ablation/Run1/TAR_CG-2334/LEVIR-CD-256 | 0.9047 | 0.9178 | 0.9910 | 0.9112 | 0.8369 | 0.9065 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_CG-2334/SYSU-CD-256 | 0.7823 | 0.8744 | 0.9222 | 0.8258 | 0.7033 | 0.7759 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_CG-2335/LEVIR-CD-256 | 0.9055 | 0.9132 | 0.9908 | 0.9093 | 0.8338 | 0.9045 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_CG-2335/SYSU-CD-256 | 0.7912 | 0.8709 | 0.9231 | 0.8291 | 0.7081 | 0.7797 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_DIFF-2334/LEVIR-CD-256 | 0.9033 | 0.9126 | 0.9907 | 0.9079 | 0.8314 | 0.9030 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_DIFF-2334/SYSU-CD-256 | 0.7937 | 0.8705 | 0.9235 | 0.8303 | 0.7099 | 0.7811 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_DIFF-2335/LEVIR-CD-256 | 0.9002 | 0.9164 | 0.9907 | 0.9082 | 0.8319 | 0.9034 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_DIFF-2335/SYSU-CD-256 | 0.8096 | 0.8547 | 0.9227 | 0.8316 | 0.7117 | 0.7814 | 1.923 | 1.962 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOCONTRAST-2334/LEVIR-CD-256 | 0.9000 | 0.9195 | 0.9909 | 0.9097 | 0.8343 | 0.9049 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOCONTRAST-2334/SYSU-CD-256 | 0.8094 | 0.8539 | 0.9224 | 0.8310 | 0.7109 | 0.7807 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOCONTRAST-2335/LEVIR-CD-256 | 0.9084 | 0.9126 | 0.9909 | 0.9105 | 0.8357 | 0.9057 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOCONTRAST-2335/SYSU-CD-256 | 0.8077 | 0.8584 | 0.9232 | 0.8323 | 0.7127 | 0.7826 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOGATE-2334/LEVIR-CD-256 | 0.9053 | 0.9167 | 0.9910 | 0.9110 | 0.8365 | 0.9062 | 2.015 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOGATE-2334/SYSU-CD-256 | 0.7924 | 0.8599 | 0.9206 | 0.8247 | 0.7017 | 0.7735 | 2.015 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOGATE-2335/LEVIR-CD-256 | 0.8995 | 0.9164 | 0.9907 | 0.9078 | 0.8312 | 0.9029 | 2.015 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOGATE-2335/SYSU-CD-256 | 0.7746 | 0.8744 | 0.9206 | 0.8215 | 0.6971 | 0.7707 | 2.015 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOPROP-2334/LEVIR-CD-256 | 0.9045 | 0.9158 | 0.9909 | 0.9101 | 0.8351 | 0.9053 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOPROP-2334/SYSU-CD-256 | 0.7935 | 0.8708 | 0.9235 | 0.8304 | 0.7099 | 0.7812 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOPROP-2335/LEVIR-CD-256 | 0.9013 | 0.9173 | 0.9908 | 0.9092 | 0.8335 | 0.9044 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_NOPROP-2335/SYSU-CD-256 | 0.7987 | 0.8610 | 0.9221 | 0.8287 | 0.7075 | 0.7784 | 2.062 | 2.111 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP-2334/LEVIR-CD-256 | 0.9036 | 0.9195 | 0.9911 | 0.9114 | 0.8373 | 0.9067 | 2.014 | 2.136 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP-2334/SYSU-CD-256 | 0.7988 | 0.8598 | 0.9218 | 0.8281 | 0.7067 | 0.7776 | 2.014 | 2.136 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP-2335/LEVIR-CD-256 | 0.9078 | 0.9155 | 0.9910 | 0.9116 | 0.8376 | 0.9069 | 2.014 | 2.136 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP-2335/SYSU-CD-256 | 0.7859 | 0.8720 | 0.9223 | 0.8267 | 0.7046 | 0.7768 | 2.014 | 2.136 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP1-2334/LEVIR-CD-256 | 0.9045 | 0.9221 | 0.9912 | 0.9132 | 0.8403 | 0.9086 | 2.001 | 2.113 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP1-2334/SYSU-CD-256 | 0.7866 | 0.8594 | 0.9193 | 0.8214 | 0.6969 | 0.7694 | 2.001 | 2.113 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP1-2335/LEVIR-CD-256 | 0.9039 | 0.9168 | 0.9909 | 0.9103 | 0.8354 | 0.9055 | 2.001 | 2.113 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run1/TAR_SPP1-2335/SYSU-CD-256 | 0.7813 | 0.8838 | 0.9242 | 0.8294 | 0.7085 | 0.7809 | 2.001 | 2.113 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/DIFF-2334/LEVIR-CD-256 | 0.9096 | 0.9079 | 0.9907 | 0.9088 | 0.8328 | 0.9039 | 1.924 | 1.974 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/DIFF-2334/SYSU-CD-256 | 0.7932 | 0.8475 | 0.9176 | 0.8194 | 0.6941 | 0.7661 | 1.924 | 1.974 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/DIFF-2335/LEVIR-CD-256 | 0.8987 | 0.9170 | 0.9907 | 0.9077 | 0.8311 | 0.9028 | 1.924 | 1.974 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/DIFF-2335/SYSU-CD-256 | 0.7958 | 0.8521 | 0.9193 | 0.8230 | 0.6992 | 0.7708 | 1.924 | 1.974 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG-2334/LEVIR-CD-256 | 0.9065 | 0.9165 | 0.9910 | 0.9115 | 0.8373 | 0.9067 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG-2334/SYSU-CD-256 | 0.7883 | 0.8658 | 0.9213 | 0.8252 | 0.7025 | 0.7746 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG-2335/LEVIR-CD-256 | 0.9118 | 0.9124 | 0.9910 | 0.9121 | 0.8384 | 0.9074 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG-2335/SYSU-CD-256 | 0.7890 | 0.8747 | 0.9236 | 0.8297 | 0.7089 | 0.7806 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOGATE-2334/LEVIR-CD-256 | 0.9020 | 0.9179 | 0.9909 | 0.9099 | 0.8346 | 0.9051 | 1.954 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOGATE-2334/SYSU-CD-256 | 0.7777 | 0.8746 | 0.9213 | 0.8233 | 0.6996 | 0.7728 | 1.954 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOGATE-2335/LEVIR-CD-256 | 0.9015 | 0.9188 | 0.9909 | 0.9101 | 0.8350 | 0.9053 | 1.954 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOGATE-2335/SYSU-CD-256 | 0.8086 | 0.8490 | 0.9209 | 0.8283 | 0.7069 | 0.7770 | 1.954 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOPROP-2334/LEVIR-CD-256 | 0.8969 | 0.9227 | 0.9909 | 0.9096 | 0.8342 | 0.9048 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOPROP-2334/SYSU-CD-256 | 0.7922 | 0.8777 | 0.9250 | 0.8328 | 0.7135 | 0.7846 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOPROP-2335/LEVIR-CD-256 | 0.9086 | 0.9153 | 0.9911 | 0.9119 | 0.8381 | 0.9072 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TAR-Ablation/Run2/SYMCG_NOPROP-2335/SYSU-CD-256 | 0.8041 | 0.8532 | 0.9212 | 0.8279 | 0.7064 | 0.7769 | 1.971 | 2.021 | - | casa_pyramid_manifold
+CASA-TViM/Exploration/Exp1/STG_INJ/LEVIR-CD-256 | 0.9038 | 0.9191 | 0.9910 | 0.9114 | 0.8372 | 0.9066 | - | - | - | casa_vmamba_stgeo
+CASA-TViM/Exploration/Exp1/STG_INJ/SYSU-CD-256 | 0.8118 | 0.8219 | 0.9141 | 0.8168 | 0.6904 | 0.7608 | - | - | - | casa_vmamba_stgeo
+CASA-TViM/Exploration/Exp1/STG_SUP/LEVIR-CD-256 | 0.9063 | 0.9156 | 0.9910 | 0.9109 | 0.8364 | 0.9062 | 31.979 | - | - | casa_vmamba_stgeo
+CASA-TViM/Exploration/Exp1/STG_SUP/SYSU-CD-256 | 0.8128 | 0.8275 | 0.9159 | 0.8201 | 0.6950 | 0.7652 | 31.979 | - | - | casa_vmamba_stgeo
+CASA-TViM/Exploration/Exp1/STG_V2/LEVIR-CD-256 | 0.9052 | 0.9185 | 0.9911 | 0.9118 | 0.8379 | 0.9071 | - | - | - | casa_vmamba_stgeo
+CASA-TViM/Exploration/Exp1/STG_V2/SYSU-CD-256 | 0.7934 | 0.8424 | 0.9163 | 0.8172 | 0.6909 | 0.7630 | - | - | - | casa_vmamba_stgeo
+CASA-TViM/Run1/A0_TVIM_PLAIN/CDD-CD-256 | 0.9658 | 0.9694 | 0.9920 | 0.9676 | 0.9373 | 0.9631 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A0_TVIM_PLAIN/LEVIR-CD-256 | 0.8952 | 0.9269 | 0.9911 | 0.9108 | 0.8362 | 0.9061 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A0_TVIM_PLAIN/SYSU-CD-256 | 0.7993 | 0.8501 | 0.9194 | 0.8239 | 0.7006 | 0.7718 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A0_TVIM_PLAIN/WHU-CD-256 | 0.9269 | 0.9696 | 0.9959 | 0.9478 | 0.9008 | 0.9457 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A1_CAACP/CDD-CD-256 | 0.9662 | 0.9688 | 0.9920 | 0.9675 | 0.9370 | 0.9629 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A1_CAACP/LEVIR-CD-256 | 0.8995 | 0.9213 | 0.9910 | 0.9103 | 0.8353 | 0.9055 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A1_CAACP/SYSU-CD-256 | 0.8014 | 0.8418 | 0.9176 | 0.8211 | 0.6965 | 0.7676 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A1_CAACP/WHU-CD-256 | 0.9245 | 0.9737 | 0.9960 | 0.9484 | 0.9019 | 0.9464 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A2_STR/CDD-CD-256 | 0.9702 | 0.9721 | 0.9929 | 0.9711 | 0.9439 | 0.9671 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A2_STR/LEVIR-CD-256 | 0.8959 | 0.9284 | 0.9912 | 0.9119 | 0.8381 | 0.9073 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A2_STR/SYSU-CD-256 | 0.8124 | 0.8529 | 0.9227 | 0.8321 | 0.7125 | 0.7820 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/A2_STR/WHU-CD-256 | 0.9310 | 0.9601 | 0.9957 | 0.9453 | 0.8963 | 0.9431 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/M1_FULL/CDD-CD-256 | 0.9703 | 0.9733 | 0.9930 | 0.9718 | 0.9451 | 0.9678 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/M1_FULL/LEVIR-CD-256 | 0.9033 | 0.9182 | 0.9910 | 0.9107 | 0.8360 | 0.9059 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/M1_FULL/SYSU-CD-256 | 0.8441 | 0.8255 | 0.9212 | 0.8347 | 0.7163 | 0.7829 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run1/M1_FULL/WHU-CD-256 | 0.9356 | 0.9662 | 0.9961 | 0.9507 | 0.9060 | 0.9487 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run2/E1_CP_CAACP/CDD-CD-256 | 0.9702 | 0.9727 | 0.9930 | 0.9714 | 0.9445 | 0.9674 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run2/E1_CP_CAACP/LEVIR-CD-256 | 0.9064 | 0.9164 | 0.9910 | 0.9114 | 0.8372 | 0.9066 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run2/E1_CP_CAACP/SYSU-CD-256 | 0.8094 | 0.8543 | 0.9225 | 0.8313 | 0.7112 | 0.7810 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run2/E1_CP_CAACP/WHU-CD-256 | 0.9374 | 0.9667 | 0.9962 | 0.9518 | 0.9081 | 0.9499 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run2/E2_FRH/CDD-CD-256 | 0.9702 | 0.9733 | 0.9930 | 0.9717 | 0.9450 | 0.9678 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E2_FRH/LEVIR-CD-256 | 0.9022 | 0.9222 | 0.9911 | 0.9121 | 0.8383 | 0.9074 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E2_FRH/SYSU-CD-256 | 0.8010 | 0.8605 | 0.9224 | 0.8297 | 0.7089 | 0.7796 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E2_FRH/WHU-CD-256 | 0.9346 | 0.9600 | 0.9959 | 0.9471 | 0.8995 | 0.9449 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E3_CP_FRH/CDD-CD-256 | 0.9702 | 0.9734 | 0.9930 | 0.9718 | 0.9451 | 0.9678 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E3_CP_FRH/LEVIR-CD-256 | 0.9021 | 0.9241 | 0.9912 | 0.9129 | 0.8398 | 0.9083 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E3_CP_FRH/SYSU-CD-256 | 0.8069 | 0.8512 | 0.9212 | 0.8285 | 0.7072 | 0.7774 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run2/E3_CP_FRH/WHU-CD-256 | 0.9380 | 0.9618 | 0.9961 | 0.9498 | 0.9044 | 0.9477 | 4.881 | 4.881 | 2.6947 | casa_tvim_str
+CASA-TViM/Run3/E4_RA_CAACP/CDD-CD-256 | 0.9702 | 0.9725 | 0.9929 | 0.9713 | 0.9442 | 0.9673 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run3/E4_RA_CAACP/LEVIR-CD-256 | 0.9005 | 0.9212 | 0.9910 | 0.9107 | 0.8360 | 0.9060 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run3/E4_RA_CAACP/SYSU-CD-256 | 0.8144 | 0.8494 | 0.9222 | 0.8316 | 0.7117 | 0.7810 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run3/E4_RA_CAACP/WHU-CD-256 | 0.9342 | 0.9666 | 0.9961 | 0.9502 | 0.9050 | 0.9481 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run3/E5_FS_TAR/CDD-CD-256 | 0.9703 | 0.9724 | 0.9929 | 0.9713 | 0.9443 | 0.9673 | 4.954 | 4.954 | 2.9767 | casa_tvim_str
+CASA-TViM/Run3/E5_FS_TAR/LEVIR-CD-256 | 0.9025 | 0.9212 | 0.9911 | 0.9118 | 0.8378 | 0.9071 | 4.954 | 4.954 | 2.9767 | casa_tvim_str
+CASA-TViM/Run3/E5_FS_TAR/SYSU-CD-256 | 0.8126 | 0.8531 | 0.9228 | 0.8324 | 0.7129 | 0.7823 | 4.954 | 4.954 | 2.9767 | casa_tvim_str
+CASA-TViM/Run3/E5_FS_TAR/WHU-CD-256 | 0.9311 | 0.9678 | 0.9960 | 0.9491 | 0.9031 | 0.9470 | 4.954 | 4.954 | 2.9767 | casa_tvim_str
+CASA-TViM/Run7/E10_HFAE_B/CDD-CD-256 | 0.9697 | 0.9708 | 0.9927 | 0.9702 | 0.9422 | 0.9660 | 4.890 | 4.890 | 2.7170 | casa_tvim_str
+CASA-TViM/Run7/E10_HFAE_B/LEVIR-CD-256 | 0.9015 | 0.9233 | 0.9912 | 0.9123 | 0.8387 | 0.9076 | 4.890 | 4.890 | 2.7170 | casa_tvim_str
+CASA-TViM/Run7/E10_HFAE_B/SYSU-CD-256 | 0.8190 | 0.8453 | 0.9220 | 0.8319 | 0.7122 | 0.7811 | 4.890 | 4.890 | 2.7170 | casa_tvim_str
+CASA-TViM/Run7/E10_HFAE_B/WHU-CD-256 | 0.9402 | 0.9637 | 0.9962 | 0.9518 | 0.9080 | 0.9498 | 4.890 | 4.890 | 2.7170 | casa_tvim_str
+CASA-TViM/Run7/E9_HFAE_A/CDD-CD-256 | 0.9694 | 0.9717 | 0.9927 | 0.9705 | 0.9427 | 0.9664 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/E9_HFAE_A/LEVIR-CD-256 | 0.9009 | 0.9262 | 0.9913 | 0.9134 | 0.8406 | 0.9088 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/E9_HFAE_A/SYSU-CD-256 | 0.8110 | 0.8565 | 0.9234 | 0.8331 | 0.7140 | 0.7835 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/E9_HFAE_A/WHU-CD-256 | 0.9380 | 0.9638 | 0.9961 | 0.9507 | 0.9061 | 0.9487 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/M1_R7CTRL/CDD-CD-256 | 0.9700 | 0.9733 | 0.9930 | 0.9717 | 0.9449 | 0.9677 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/M1_R7CTRL/LEVIR-CD-256 | 0.8963 | 0.9271 | 0.9911 | 0.9115 | 0.8373 | 0.9068 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/M1_R7CTRL/SYSU-CD-256 | 0.8041 | 0.8507 | 0.9205 | 0.8268 | 0.7047 | 0.7753 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run7/M1_R7CTRL/WHU-CD-256 | 0.9344 | 0.9628 | 0.9960 | 0.9484 | 0.9019 | 0.9463 | 4.880 | 4.880 | 2.6747 | casa_tvim_str
+CASA-TViM/Run8/CTRL_R8/LEVIR-CD-256 | 0.9043 | 0.9201 | 0.9911 | 0.9121 | 0.8384 | 0.9074 | 31.026 | 31.026 | 13.6715 | casa_vmamba_str
+CASA-TViM/Run8/CTRL_R8/SYSU-CD-256 | 0.7966 | 0.8422 | 0.9169 | 0.8188 | 0.6932 | 0.7649 | 31.026 | 31.026 | 13.6715 | casa_vmamba_str
+CASA-TViM/Run9/S0_CTRL/CDD-CD-256 | 0.9777 | 0.9777 | 0.9945 | 0.9777 | 0.9565 | 0.9746 | 31.977 | 31.977 | 14.6841 | baseline
+CASA-TViM/Run9/S0_CTRL/LEVIR-CD-256 | 0.8979 | 0.9253 | 0.9911 | 0.9114 | 0.8372 | 0.9067 | 31.977 | 31.977 | 14.6841 | baseline
+CASA-TViM/Run9/S1_HSAM/CDD-CD-256 | 0.9766 | 0.9765 | 0.9942 | 0.9765 | 0.9542 | 0.9732 | 31.977 | 31.977 | 14.7690 | baseline
+CASA-WDMF/Run1/M0_CTRL/SYSU-CD-256 | 0.8027 | 0.8519 | 0.9206 | 0.8265 | 0.7044 | 0.7751 | 3.017 | 3.100 | - | casa_wdmf_str_none
+CASA-WDMF/Run2/M0_CTRL/LEVIR-CD-256 | 0.9120 | 0.9172 | 0.9913 | 0.9146 | 0.8426 | 0.9100 | 3.017 | 3.100 | - | casa_wdmf_str_none
+CASA-WDMF/Run2/M0_CTRL/SYSU-CD-256 | 0.8039 | 0.8289 | 0.9146 | 0.8162 | 0.6895 | 0.7607 | 3.017 | 3.100 | - | casa_wdmf_str_none
+CASA-WDMF/Run2/M0_CTRL/WHU-CD-256 | 0.9261 | 0.9526 | 0.9952 | 0.9392 | 0.8853 | 0.9367 | 3.017 | 3.100 | - | casa_wdmf_str_none
+CASA-WDMF/Run2/M1_HYPER_QKV/LEVIR-CD-256 | 0.9055 | 0.9203 | 0.9912 | 0.9128 | 0.8396 | 0.9082 | 3.050 | 3.133 | - | casa_wdmf_str_hyperbolic
+CASA-WDMF/Run2/M1_HYPER_QKV/SYSU-CD-256 | 0.7867 | 0.8508 | 0.9172 | 0.8175 | 0.6913 | 0.7640 | 3.050 | 3.133 | - | casa_wdmf_str_hyperbolic
+CASA-WDMF/Run2/M1_HYPER_QKV/WHU-CD-256 | 0.9285 | 0.9532 | 0.9954 | 0.9407 | 0.8880 | 0.9383 | 3.050 | 3.133 | - | casa_wdmf_str_hyperbolic
+CASA-WDMF/Run2/M2_CA_QKV/LEVIR-CD-256 | 0.8972 | 0.9312 | 0.9914 | 0.9139 | 0.8414 | 0.9093 | 3.050 | 3.133 | - | casa_wdmf_str_qkv
+CASA-WDMF/Run2/M2_CA_QKV/SYSU-CD-256 | 0.8283 | 0.8286 | 0.9191 | 0.8285 | 0.7072 | 0.7756 | 3.050 | 3.133 | - | casa_wdmf_str_qkv
+CASA-WDMF/Run2/M2_CA_QKV/WHU-CD-256 | 0.9304 | 0.9608 | 0.9957 | 0.9453 | 0.8963 | 0.9431 | 3.050 | 3.133 | - | casa_wdmf_str_qkv
+CASAA/Run1/A1_SAA/LEVIR-CD-256 | 0.9109 | 0.9280 | 0.9919 | 0.9194 | 0.8508 | 0.9151 | 11.754 | 20.661 | 26.3183 | saa
+CASAA/Run1/A1_SAA/SYSU-CD-256 | 0.8030 | 0.8481 | 0.9196 | 0.8250 | 0.7021 | 0.7729 | 11.754 | 20.661 | 26.3183 | saa
+CASAA/Run1/A2_CASAA/LEVIR-CD-256 | 0.9099 | 0.9275 | 0.9918 | 0.9186 | 0.8494 | 0.9143 | 11.754 | 20.661 | 26.2593 | casaa
+CASAA/Run1/A2_CASAA/SYSU-CD-256 | 0.8055 | 0.8423 | 0.9186 | 0.8235 | 0.7000 | 0.7706 | 11.754 | 20.661 | 26.2593 | casaa
+CASAA/Run2/A1_SAA_FROZEN/LEVIR-CD-256 | 0.9138 | 0.9230 | 0.9917 | 0.9184 | 0.8491 | 0.9140 | 11.754 | 15.125 | 26.1484 | saa
+CASAA/Run2/A1_SAA_FROZEN/SYSU-CD-256 | 0.7840 | 0.8603 | 0.9190 | 0.8204 | 0.6955 | 0.7683 | 11.754 | 15.125 | 26.1484 | saa
+CASAA/Run2/A3_ORACLE_FROZEN/LEVIR-CD-256 | 0.9113 | 0.9265 | 0.9918 | 0.9188 | 0.8498 | 0.9145 | 11.754 | 15.125 | 26.0894 | casaa
+CASAA/Run2/A3_ORACLE_FROZEN/SYSU-CD-256 | 0.8204 | 0.8505 | 0.9236 | 0.8352 | 0.7170 | 0.7855 | 11.754 | 15.125 | 26.0894 | casaa
+CASAA/Run3/A4_DETAIL_FROZEN/SYSU-CD-256 | 0.7968 | 0.8428 | 0.9170 | 0.8192 | 0.6937 | 0.7654 | 11.754 | 15.125 | 26.0894 | casaa
+CASA/Run3/M0_CTRL/CDD-CD-256 | 0.9743 | 0.9747 | 0.9937 | 0.9745 | 0.9502 | 0.9709 | 3.017 | 3.100 | - | casa_none
+CASA/Run3/M0_CTRL/LEVIR-CD-256 | 0.9041 | 0.9183 | 0.9910 | 0.9111 | 0.8367 | 0.9064 | 3.017 | 3.100 | - | casa_none
+CASA/Run3/M0_CTRL/SYSU-CD-256 | 0.7981 | 0.8385 | 0.9161 | 0.8178 | 0.6918 | 0.7634 | 3.017 | 3.100 | - | casa_none
+CASA/Run3/M0_CTRL/WHU-CD-256 | 0.9320 | 0.9471 | 0.9952 | 0.9395 | 0.8859 | 0.9370 | 3.017 | 3.100 | - | casa_none
+CASA/Run3/M1_HYPER_QKV/CDD-CD-256 | 0.9748 | 0.9745 | 0.9937 | 0.9747 | 0.9506 | 0.9711 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run3/M1_HYPER_QKV/LEVIR-CD-256 | 0.9061 | 0.9237 | 0.9914 | 0.9148 | 0.8430 | 0.9103 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run3/M1_HYPER_QKV/SYSU-CD-256 | 0.7755 | 0.8581 | 0.9168 | 0.8147 | 0.6873 | 0.7612 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run3/M1_HYPER_QKV/WHU-CD-256 | 0.9250 | 0.9621 | 0.9956 | 0.9432 | 0.8925 | 0.9409 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run3/M2_CA_QKV/CDD-CD-256 | 0.9751 | 0.9745 | 0.9938 | 0.9748 | 0.9509 | 0.9713 | 3.059 | 3.143 | - | casa_qkv
+CASA/Run3/M2_CA_QKV/LEVIR-CD-256 | 0.9058 | 0.9177 | 0.9911 | 0.9117 | 0.8377 | 0.9070 | 3.059 | 3.143 | - | casa_qkv
+CASA/Run3/M2_CA_QKV/SYSU-CD-256 | 0.7670 | 0.8582 | 0.9152 | 0.8101 | 0.6807 | 0.7557 | 3.059 | 3.143 | - | casa_qkv
+CASA/Run3/M2_CA_QKV/WHU-CD-256 | 0.9261 | 0.9531 | 0.9953 | 0.9394 | 0.8858 | 0.9369 | 3.059 | 3.143 | - | casa_qkv
+CASA/Run5/M0_CTRL/CDD-CD-256 | 0.9741 | 0.9743 | 0.9936 | 0.9742 | 0.9498 | 0.9706 | 3.017 | 3.100 | - | casa_none
+CASA/Run5/M0_CTRL/LEVIR-CD-256 | 0.9029 | 0.9258 | 0.9914 | 0.9142 | 0.8419 | 0.9096 | 3.017 | 3.100 | - | casa_none
+CASA/Run5/M0_CTRL/SYSU-CD-256 | 0.8038 | 0.8522 | 0.9209 | 0.8273 | 0.7055 | 0.7760 | 3.017 | 3.100 | - | casa_none
+CASA/Run5/M0_CTRL/WHU-CD-256 | 0.9287 | 0.9604 | 0.9957 | 0.9443 | 0.8944 | 0.9420 | 3.017 | 3.100 | - | casa_none
+CASA/Run5/M1_HYPER_QKV/CDD-CD-256 | 0.9752 | 0.9742 | 0.9938 | 0.9747 | 0.9507 | 0.9711 | 3.061 | 3.144 | - | casa_hyperbolic
+CASA/Run5/M1_HYPER_QKV/LEVIR-CD-256 | 0.9048 | 0.9291 | 0.9916 | 0.9168 | 0.8464 | 0.9124 | 3.061 | 3.144 | - | casa_hyperbolic
+CASA/Run5/M1_HYPER_QKV/SYSU-CD-256 | 0.8320 | 0.8095 | 0.9142 | 0.8206 | 0.6958 | 0.7642 | 3.061 | 3.144 | - | casa_hyperbolic
+CASA/Run5/M1_HYPER_QKV/WHU-CD-256 | 0.9236 | 0.9544 | 0.9952 | 0.9388 | 0.8846 | 0.9363 | 3.061 | 3.144 | - | casa_hyperbolic
+CASA/Run5/M2_CA_QKV/CDD-CD-256 | 0.9743 | 0.9751 | 0.9938 | 0.9747 | 0.9506 | 0.9711 | 3.077 | 3.161 | - | casa_qkv
+CASA/Run5/M2_CA_QKV/LEVIR-CD-256 | 0.9045 | 0.9268 | 0.9915 | 0.9155 | 0.8442 | 0.9111 | 3.077 | 3.161 | - | casa_qkv
+CASA/Run5/M2_CA_QKV/SYSU-CD-256 | 0.7850 | 0.8620 | 0.9197 | 0.8217 | 0.6974 | 0.7700 | 3.077 | 3.161 | - | casa_qkv
+CASA/Run5/M2_CA_QKV/WHU-CD-256 | 0.9188 | 0.9499 | 0.9949 | 0.9341 | 0.8763 | 0.9314 | 3.077 | 3.161 | - | casa_qkv
+CASA/Run6/M0_CTRL/CDD-CD-256 | 0.9750 | 0.9735 | 0.9936 | 0.9743 | 0.9499 | 0.9707 | 3.017 | 3.100 | - | casa_none
+CASA/Run6/M0_CTRL/LEVIR-CD-256 | 0.9069 | 0.9243 | 0.9915 | 0.9155 | 0.8442 | 0.9110 | 3.017 | 3.100 | - | casa_none
+CASA/Run6/M0_CTRL/SYSU-CD-256 | 0.8258 | 0.8225 | 0.9169 | 0.8242 | 0.7009 | 0.7698 | 3.017 | 3.100 | - | casa_none
+CASA/Run6/M0_CTRL/WHU-CD-256 | 0.9231 | 0.9460 | 0.9949 | 0.9344 | 0.8769 | 0.9317 | 3.017 | 3.100 | - | casa_none
+CASA/Run6/M1_HYPER_QKV/CDD-CD-256 | 0.9753 | 0.9738 | 0.9937 | 0.9745 | 0.9503 | 0.9709 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run6/M1_HYPER_QKV/LEVIR-CD-256 | 0.9035 | 0.9177 | 0.9910 | 0.9105 | 0.8357 | 0.9058 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run6/M1_HYPER_QKV/SYSU-CD-256 | 0.7632 | 0.8591 | 0.9146 | 0.8083 | 0.6783 | 0.7537 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run6/M1_HYPER_QKV/WHU-CD-256 | 0.9355 | 0.9595 | 0.9959 | 0.9473 | 0.8999 | 0.9452 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run6/M2_CA_QKV/CDD-CD-256 | 0.9745 | 0.9749 | 0.9938 | 0.9747 | 0.9507 | 0.9712 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run6/M2_CA_QKV/LEVIR-CD-256 | 0.9067 | 0.9258 | 0.9915 | 0.9162 | 0.8453 | 0.9117 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run6/M2_CA_QKV/SYSU-CD-256 | 0.7790 | 0.8742 | 0.9215 | 0.8239 | 0.7005 | 0.7736 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run6/M2_CA_QKV/WHU-CD-256 | 0.9261 | 0.9577 | 0.9954 | 0.9416 | 0.8897 | 0.9393 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run7/M0_CTRL/CDD-CD-256 | 0.9732 | 0.9754 | 0.9937 | 0.9743 | 0.9499 | 0.9707 | 3.017 | 3.100 | - | casa_none
+CASA/Run7/M0_CTRL/LEVIR-CD-256 | 0.8979 | 0.9227 | 0.9910 | 0.9101 | 0.8351 | 0.9054 | 3.017 | 3.100 | - | casa_none
+CASA/Run7/M0_CTRL/SYSU-CD-256 | 0.7992 | 0.8481 | 0.9189 | 0.8229 | 0.6991 | 0.7704 | 3.017 | 3.100 | - | casa_none
+CASA/Run7/M0_CTRL/WHU-CD-256 | 0.9278 | 0.9523 | 0.9953 | 0.9399 | 0.8866 | 0.9375 | 3.017 | 3.100 | - | casa_none
+CASA/Run7/M1_HYPER_QKV/CDD-CD-256 | 0.9749 | 0.9745 | 0.9937 | 0.9747 | 0.9506 | 0.9711 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run7/M1_HYPER_QKV/LEVIR-CD-256 | 0.8974 | 0.9342 | 0.9916 | 0.9154 | 0.8440 | 0.9110 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run7/M1_HYPER_QKV/SYSU-CD-256 | 0.7778 | 0.8404 | 0.9128 | 0.8079 | 0.6777 | 0.7516 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run7/M1_HYPER_QKV/WHU-CD-256 | 0.9305 | 0.9614 | 0.9958 | 0.9457 | 0.8970 | 0.9435 | 3.051 | 3.134 | - | casa_hyperbolic
+CASA/Run7/M2_CA_QKV/CDD-CD-256 | 0.9741 | 0.9753 | 0.9938 | 0.9747 | 0.9506 | 0.9711 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run7/M2_CA_QKV/LEVIR-CD-256 | 0.9068 | 0.9198 | 0.9912 | 0.9133 | 0.8404 | 0.9087 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run7/M2_CA_QKV/SYSU-CD-256 | 0.7718 | 0.8553 | 0.9154 | 0.8114 | 0.6827 | 0.7571 | 3.068 | 3.151 | - | casa_qkv
+CASA/Run7/M2_CA_QKV/WHU-CD-256 | 0.9263 | 0.9655 | 0.9958 | 0.9455 | 0.8967 | 0.9433 | 3.068 | 3.151 | - | casa_qkv
+STR-Fusion/Run2_TASS/C0_TOKEN/CDD-CD-256 | 0.9313 | 0.9516 | 0.9857 | 0.9413 | 0.8891 | 0.9332 | 2.596 | 0.620 | 2.2136 | str_tass
+STR-Fusion/Run2_TASS/C0_TOKEN/LEVIR-CD-256 | 0.8637 | 0.8925 | 0.9878 | 0.8779 | 0.7824 | 0.8714 | 2.596 | 0.620 | 2.2136 | str_tass
+STR-Fusion/Run2_TASS/C0_TOKEN/SYSU-CD-256 | 0.7993 | 0.8450 | 0.9181 | 0.8215 | 0.6971 | 0.7684 | 2.596 | 0.620 | 2.2136 | str_tass
+STR-Fusion/Run2_TASS/C0_TOKEN/WHU-CD-256 | 0.9016 | 0.9397 | 0.9938 | 0.9202 | 0.8523 | 0.9170 | 2.596 | 0.620 | 2.2136 | str_tass
+STR-Fusion/Run2_TASS/M1_TASS/CDD-CD-256 | 0.9470 | 0.9613 | 0.9888 | 0.9541 | 0.9122 | 0.9477 | 3.455 | 1.478 | 3.5459 | str_tass
+STR-Fusion/Run2_TASS/M1_TASS/LEVIR-CD-256 | 0.8842 | 0.9197 | 0.9902 | 0.9016 | 0.8208 | 0.8964 | 3.455 | 1.478 | 3.5459 | str_tass
+STR-Fusion/Run2_TASS/M1_TASS/SYSU-CD-256 | 0.7873 | 0.8498 | 0.9170 | 0.8174 | 0.6911 | 0.7638 | 3.455 | 1.478 | 3.5459 | str_tass
+STR-Fusion/Run2_TASS/M1_TASS/WHU-CD-256 | 0.9164 | 0.9482 | 0.9947 | 0.9320 | 0.8727 | 0.9293 | 3.455 | 1.478 | 3.5459 | str_tass
+UltraLight/Run4/R4_0_A0_FULL12_FROZEN/SYSU-CD-256 | 0.8242 | 0.8387 | 0.9212 | 0.8314 | 0.7114 | 0.7799 | 11.754 | 15.125 | 26.3246 | baseline
+UltraLight/Run4/R4_1_VIT4_OLDHEAD/SYSU-CD-256 | 0.8215 | 0.8340 | 0.9194 | 0.8277 | 0.7061 | 0.7751 | 8.195 | 15.125 | 24.1021 | baseline
+UltraLight/Run4/R4_2_VIT4_LIGHTDETAIL/SYSU-CD-256 | 0.7994 | 0.8479 | 0.9189 | 0.8230 | 0.6992 | 0.7704 | 5.492 | 3.515 | 10.7311 | baseline
+UltraLight/Run4/R4_2b_VIT4_LIGHTDETAIL48/SYSU-CD-256 | 0.8087 | 0.8381 | 0.9181 | 0.8232 | 0.6995 | 0.7699 | 5.533 | 3.556 | 10.9824 | baseline
+UltraLight/Run4/R4_2d_PSD_DETAIL/SYSU-CD-256 | 0.7978 | 0.8439 | 0.9175 | 0.8202 | 0.6952 | 0.7668 | 5.491 | 3.514 | 11.5239 | baseline
+baseline/Run1/CDD-CD-256 | 0.9772 | 0.9778 | 0.9944 | 0.9775 | 0.9560 | 0.9743 | 11.754 | 20.661 | 26.3246 | baseline
+baseline/Run1/LEVIR-CD-256 | 0.9157 | 0.9233 | 0.9918 | 0.9195 | 0.8510 | 0.9152 | 11.754 | 20.661 | 26.3246 | baseline
+baseline/Run1/SYSU-CD-256 | 0.8077 | 0.8427 | 0.9191 | 0.8248 | 0.7019 | 0.7723 | 11.754 | 20.661 | 26.3246 | baseline
+baseline/Run1/WHU-CD-256 | 0.9362 | 0.9609 | 0.9960 | 0.9484 | 0.9018 | 0.9463 | 11.754 | 20.661 | 26.3246 | baseline
+
+================================================================================
+## SELECTED RUN LOGS WITHOUT FINAL TEST (0)
+================================================================================

@@ -4,12 +4,12 @@
 
 ## 四个消融臂
 
-| 臂 | 分解 | 双曲成对注意力 | 融合 | 解码器 | 训练 / 部署参数 |
-|---|---|---|---:|---:|---:|
-| `ALL` | S2/S3 MCCD（S1/S4 均值差分） | 开 | `DualStreamFusion` | DCR | 1,991,181 / 1,953,537 |
-| `WO_ATTN` | S2/S3 MCCD（S1/S4 均值差分） | 关 | `DualStreamFusion` | DCR | 1,987,020 / 1,949,441 |
-| `WO_MCCD` | 所有尺度普通均值差分 | 开 | `DualStreamFusion` | DCR | 1,991,181 / 1,953,537 |
-| `BASE` | 不分解，编码器特征拼接投影 | 关 | `EncoderFusion` | DCR | 1,953,740 / 1,916,161 |
+| 臂 | 分解 | 双曲成对注意力 | 融合 | 解码器 | 训练 / 部署参数 | 部署 GFLOPs |
+|---|---|---|---:|---:|---:|---:|
+| `ALL` | S2/S3 MCCD（S1/S4 均值差分） | 开 | `DualStreamFusion` | DCR | 1,991,181 / 1,953,537 | 0.9535 |
+| `WO_ATTN` | S2/S3 MCCD（S1/S4 均值差分） | 关 | `DualStreamFusion` | DCR | 1,987,020 / 1,949,441 | 0.9392 |
+| `WO_MCCD` | 所有尺度普通均值差分 | 开 | `DualStreamFusion` | DCR | 1,991,181 / 1,953,537 | 0.9609 |
+| `BASE` | 不分解，编码器特征拼接投影 | 关 | `EncoderFusion` | DCR | 1,953,740 / 1,916,161 | 0.8781 |
 
 输入均为两期 RGB 图像；`BASE` 只用编码器特征和 DCR，`EncoderFusion` 是喂入 DCR 64 通道所需的逐尺度投影接口。所有臂都使用 DCR，不包含其余解码器选项。
 
@@ -60,4 +60,4 @@ python train_scripts/CASA-DualStream/Run2/validate.py
 python train_scripts/CASA-DualStream/Run2/prepare.py --fold-device cpu
 ```
 
-`models/README.md` 只描述当前 Run2 工作树；Run2 四库分析背景见 [Run2 方案](../docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md)，实验和服务器 staging 见 [Run2 README](../train_scripts/CASA-DualStream/Run2/README.md)。Run2 正式精度与结果归档在完成训练后更新到根 `README.md`、`docs/temporary/` 和 `docs/experiment_metrics.xlsx`；当前不引用未生成的正式成绩。
+`models/README.md` 只描述当前 Run2 工作树；Run2 四库分析背景见 [Run2 方案](../docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md)，实验和服务器 staging 见 [Run2 README](../train_scripts/CASA-DualStream/Run2/README.md)。Run2 的 8 个正式任务已于 2026-12-19 全部完成，六指标、参数量与部署 GFLOPs 统一归档在 [根 README](../README.md) 的 Run2 结果节、[Run2 TXT 快照](../docs/temporary/CASA-DualStream/Run2/models_and_metrics_CASA-DualStream_Run2.txt) 和 [docs/experiment_metrics.xlsx](../docs/experiment_metrics.xlsx)。表中部署 GFLOPs 为 `switch_to_deploy()` 折叠图、FP32、batch=1、两期 256×256 输入，`fvcore 0.1.5.post20221221` 实测，1 MAC=1 FLOP，仅计支持算子（口径见根 README）。

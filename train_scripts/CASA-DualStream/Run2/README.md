@@ -64,9 +64,10 @@
    启动前确认无重复本轮 `pipeline.py`/`train_CASA.py`；查看 `pipeline_status.json`、`pipeline_stdout.log` 与各任务 `placement.json`/`train_log.txt`。不要停止无关的 GPU0 进程。
 5. **收集与归档**：8 个任务全部有完整 `TEST RESULTS`/`END TEST RESULTS` 后运行 `python train_scripts/CASA-DualStream/Run2/collect_results.py`；把最终四臂数字、对照结论、xlsx 行和 TXT 快照同步到根 `README.md`、`docs/temporary/CASA-DualStream/Run2/` 与本目录说明。`outputs/`、权重、凭据和临时文件不提交。
 
-## 当前状态（初始记录）
+## 当前状态（已完成，2026-12-19）
 
-- 本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`validate.py`、`prepare.py --fold-device cpu` 已通过；本地 smoke/折叠结果记录在各命令输出中。
-- 2026-12-19 01:42：`bootstrap.py` 已上传并固化 Run2 runtime（`base_commit=d83dbfb`，28 个源码文件指纹）；服务器 GPU1 上 `prepare.py --fold-device cuda` 通过（四臂单步 smoke，折叠最大差 ALL/WO_ATTN/WO_MCCD 2.98e-7、BASE 5.96e-8，二值差均 0，GPU1 显存预算 31,583 MiB，`SLOTS=2`）。
-- 2026-12-19 01:42 已通过 `launch_remote.py` 启动 `pipeline.py`：先并行 `ALL/LEVIR-CD-256`、`ALL/SYSU-CD-256`（两个训练进程各约 9.4 GiB，GPU1 合计约 18.9 GiB），随后按 `WO_ATTN → WO_MCCD → BASE` 与槽位自动续排。截至 01:45 `ALL/LEVIR` 已到 epoch 1、`ALL/SYSU` 已到 epoch 0，训练正常；完整日志与状态在远端 `Run2/`、`Run2/ALL/*/train_log.txt` 和 `pipeline_status.json`。
-- 尚无 Run2 正式测试指标；后续所有数字以服务器 `result.json`/完整 `TEST RESULTS` 和归档快照为准，不把分析阶段的冻结特征数字当作本模型成绩。
+- 本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`validate.py`、`prepare.py --fold-device cpu` 已通过；本地 smoke/折叠、梯度、no-op 与指标测试通过。
+- 2026-12-19 01:42：`bootstrap.py` 已上传并固化 Run2 runtime；服务器 GPU1 上 `prepare.py --fold-device cuda` 通过（四臂单步 smoke，折叠最大差 ALL/WO_ATTN/WO_MCCD 2.98e-7、BASE 5.96e-8，二值差均 0，GPU1 显存预算 31,583 MiB，`SLOTS=2`）。
+- 2026-12-19 01:42:38 通过 `launch_remote.py` 启动 `pipeline.py`：先并行 `ALL/LEVIR-CD-256`、`ALL/SYSU-CD-256`，随后按 `WO_ATTN → WO_MCCD → BASE` 与槽位自动续排；全程仅使用物理 GPU1。2026-12-19 12:25:52 8/8 任务全部完成（`pipeline_status.json` `status=complete`，`failed=[]`），每个 `train_log.txt` 均含唯一完整 `TEST RESULTS`/`END TEST RESULTS` 区块，GPU1 已释放，未触碰 GPU0 无关进程。各任务训练/测试正式文件保存在服务器与本地 `outputs/CASA-DualStream/Run2/<ARM>/<DATASET>/`（含 `result.json`、`train_log.txt`、`evaluation_manifest.json`、`per_image_cm.npz`）。
+- **正式结果已归档（2026-12-19）**：8 行六指标与参数量/GFLOPs 已写入 [docs/experiment_metrics.xlsx](../../../docs/experiment_metrics.xlsx)（共 556 条数据行），模型代码+556 行指标快照在 [Run2 TXT 快照](../../../docs/temporary/CASA-DualStream/Run2/models_and_metrics_CASA-DualStream_Run2.txt)，结论与完整六指标/配对差表见 [根 README](../../../README.md) 的 Run2 结果节，设计与实现边界见 [Run2 方案](../../../docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md)。
+- **结果摘要**：SYSU 上 `ALL` 最优（F1 81.55%，WO_ATTN 80.84%、WO_MCCD 80.35%、BASE 79.72%；ALL−BASE +1.824 pp）；LEVIR 四臂 F1 90.26–90.62%，WO_ATTN 最高 90.62%、ALL 90.59%，差异小，单 seed 下不足以区分结构。四臂部署 GFLOPs 为 ALL 0.9535、WO_ATTN 0.9392、WO_MCCD 0.9609、BASE 0.8781（部署折叠图，fvcore，1 MAC=1 FLOP，仅计支持算子；口径见根 README）。需注意 Run2 `BASE` 与 Run1 `WO_DUALSTREAM` 名义结构与参数量相同但两库 F1 分别为 79.72/90.26 与 82.16/90.52，跨轮只作参考，不作绝对提升结论；暂未做多 seed 重复与显著性检验。
