@@ -59,7 +59,8 @@ def smoke(arm):
     torch.manual_seed(C.seed_for(arm))
     model = CASANet(None, module=spec["module"], tar_variant=spec["tar"],
                     decoder_variant=spec["decoder"], support=spec["support"],
-                    detail_head=spec["detail"]).train()
+                    detail_head=spec["detail"],
+                    edge_supervision=spec["edge_weight"] > 0).train()
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=5e-4)
     a, b = torch.randn(2, 3, 256, 256), torch.randn(2, 3, 256, 256)
     target = (torch.rand(2, 1, 256, 256) > 0.9).float()
@@ -69,12 +70,21 @@ def smoke(arm):
     logits = [torch.logit(value.clamp(1e-6, 1 - 1e-6)) for value in outputs]
     loss = sum(torch.nn.functional.binary_cross_entropy_with_logits(value, target)
                for value in logits) / 4
+    if spec["edge_weight"] > 0:
+        from model.edge_supervision import edge_loss, sobel_edge_map
+        _, auxiliary = model(a, b, return_aux=True)
+        edge_target = sobel_edge_map(target, dilate=C.EDGE_DILATE)
+        edge_term = sum(edge_loss(map_, torch.nn.functional.interpolate(
+            edge_target, size=map_.shape[-2:], mode="area"))
+            for map_ in auxiliary["edge_logits"])
+        loss = loss + spec["edge_weight"] * edge_term
     loss.backward()
     optimizer.step()
     assert torch.isfinite(loss), arm
     deploy = CASANet(None, module=spec["module"], tar_variant=spec["tar"],
                      decoder_variant=spec["decoder"], support=spec["support"],
-                     detail_head=spec["detail"]).eval().switch_to_deploy()
+                     detail_head=spec["detail"],
+                     edge_supervision=spec["edge_weight"] > 0).eval().switch_to_deploy()
     payload = dict(arm=arm, module=spec["module"], tar_variant=spec["tar"],
                    decoder_variant=spec["decoder"], support=spec["support"],
                    detail_head=spec["detail"], seed=C.seed_for(arm),

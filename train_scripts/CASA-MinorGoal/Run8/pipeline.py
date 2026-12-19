@@ -55,6 +55,10 @@ def fit(pending, active, budget, gpu):
     """
     if not pending or len(active) >= SLOTS:
         return None
+    # strict dataset order: never start a later dataset while an earlier one is
+    # still waiting, so SYSU finishes before LEVIR begins.
+    first_dataset = pending[0][1]
+    pending = [job for job in pending if job[1] == first_dataset]
     available = min(budget - sum(item['reserved'] for item in active.values()), free_memory(gpu) - HEADROOM)
     for job in pending:
         if reservation_mib(job[0]) <= available:

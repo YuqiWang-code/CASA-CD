@@ -1,4 +1,4 @@
-"""Schedule the the two Run7 jobs on the single authorized GPU."""
+"""Schedule the eight Run7 jobs on the single authorized GPU."""
 import argparse
 import fcntl
 import json
@@ -10,10 +10,11 @@ import sys
 import time
 from pathlib import Path
 
+import config as C
 from config import (GPUS, HEADROOM, PROTOCOL, ROOT, SLOTS, experiments, reservation_mib)
 
 HERE = Path(__file__).resolve().parent
-# SYSU only: the library where the edge term moved the needle.
+# SYSU first, then LEVIR, and the four arms inside each library.
 DATASET_ORDER = tuple(C.DATASETS)
 ARM_ORDER = tuple(C.ARM_ORDER)
 # Measured wall-clock per job, used only for the dry-run forecast.
@@ -46,7 +47,7 @@ def forecast(jobs):
     return plan, max(slots)
 
 
-def fit(pending, active, budget, reservations, gpu):
+def fit(pending, active, budget, gpu):
     """Pick the first pending job that fits *this* GPU's slots and memory.
 
     ``active`` is the per-GPU table (not the global one), so the slot limit holds
@@ -56,7 +57,7 @@ def fit(pending, active, budget, reservations, gpu):
         return None
     available = min(budget - sum(item['reserved'] for item in active.values()), free_memory(gpu) - HEADROOM)
     for job in pending:
-        if reservation_mib(job[0], reservations) <= available:
+        if reservation_mib(job[0]) <= available:
             return job
     return None
 
@@ -180,7 +181,7 @@ def main():
                             print(f'[DONE] {name} gpu={gpu}', flush=True)
                         save('running')
                 for gpu in GPUS:
-                    job = fit(pending, per_gpu[gpu], budgets[gpu], reservations, gpu)
+                    job = fit(pending, per_gpu[gpu], budgets[gpu], gpu)
                     if job is None:
                         continue
                     pending.remove(job)
@@ -189,7 +190,7 @@ def main():
                     if args.resume:
                         command.append('--resume')
                     process = subprocess.Popen(command, start_new_session=True)
-                    reserved = reservation_mib(arm, reservations)
+                    reserved = reservation_mib(arm)
                     per_gpu[gpu][process.pid] = dict(job=job, process=process, reserved=reserved)
                     folder = ROOT.joinpath(*job)
                     folder.mkdir(parents=True, exist_ok=True)
