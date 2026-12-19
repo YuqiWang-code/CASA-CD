@@ -1,3 +1,9 @@
+## 2026-12-19 14:35 · CASA-DualStream / Run2 8/8 完成、指标归档与工作区整理
+
+- 服务器训练（仅 GPU1，seed 2334，val 选模，`independent_test=true`，test 阈值 0.5）于 01:42:38 启动、12:25:52 全部完成，耗时约 10 小时 43 分钟；8/8 任务均有完整 `TEST RESULTS` 区块、`result.json` 与逐图 TP/FP/FN，`failed=[]`。部署折叠最大差 1.10e-6（≤2e-4），二值差 0；GPU0 当时由他人任务占用，未触碰，完成后 GPU1 空闲。
+- 正式测试 F1（LEVIR/SYSU）：ALL 90.589/81.549，WO_ATTN 90.617/80.836，WO_MCCD 90.490/80.350，BASE 90.258/79.725；ALL−WO_ATTN = −0.029/+0.713 pp，ALL−WO_MCCD = +0.099/+1.199 pp，ALL−BASE = +0.331/+1.824 pp。结论：SYSU 上两模块组合相对单模块/编码器基线有正边际，LEVIR 四臂同水平不足以区分；单 seed 无方差/显著性，跨轮比较仅作参考。参数与 GFLOPs：ALL/WO_MCCD 训练 1.991181 M、部署 1.953537 M、部署 0.9535/0.9609 GFLOPs；WO_ATTN 1.987020/1.949441 M、0.9392 GFLOPs；BASE 1.953740/1.916161 M、0.8781 GFLOPs。完整六指标、配对差与结论见根 `README.md`、`models/README.md`、Run2 设计文档及 TXT 快照。
+- 归档与提交：`docs/experiment_metrics.xlsx` 更新至 556 行（含 Run2 8 行与 FLOPs）；`docs/temporary/CASA-DualStream/Run2/models_and_metrics_CASA-DualStream_Run2.txt` 新建（14 个源码文件 + 556 行指标）；根 README、`models/README.md`、`train_scripts/CASA-DualStream/Run2/README.md`、Run2 设计文档同步；提交 `1f0e299` 已推送 GitHub。`AGENTS.md` 已更新到 Run2 最新主线；命令 `git add` 范围外的既有工作区无关删除/修改与未跟踪归档材料按用户要求另行提交并推送。
+
 ## 2026-12-18 22:15 · CASA-DualStream / Run1 8/8 完成、指标归档与结果说明
 
 - 服务器检查：远端 8 个任务目录均有完整 `result.json`/`train_log.txt`；`pipeline_status.json` 仍显示旧 scheduler PID（已死），实际 `pgrep` 无本项目训练或调度进程；GPU1 空闲，GPU0 仅他人任务占用。未动任何他人进程。
