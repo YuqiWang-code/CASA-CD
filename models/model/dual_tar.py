@@ -1,10 +1,11 @@
-"""Multi-scale symmetric/antisymmetric decomposition for DualStream-Run2.
+"""Multi-scale symmetric/antisymmetric decomposition for DualStream-Run3.
 
 Four encoder scales are normalized to 64 channels.  S1 and S4 use the plain
 shared mean/difference decomposition; S2 and S3 use the content-conditioned
 decomposition (MCCD) in grouped 32+32 channels.  Only the difference stream is
-propagated from coarse to fine with bilinear residual addition; the content
-stream stays local.
+propagated from coarse to fine.  Run3 uses gated bilinear propagation with a
+depthwise 3x3 alignment convolution and a post-residual RMSNorm (MCCD-GP);
+the content stream stays local.
 
 When MCCD is disabled (WO_MCCD / attention-only), every scale uses the plain
 mean/difference decomposition.  Both modes have exactly the same parameter
@@ -99,7 +100,7 @@ class MCCDDecompositionStage(nn.Module):
 
 
 class MultiScaleDualTAR(nn.Module):
-    """Four-scale DualStream decomposition with coarse-to-fine D propagation."""
+    """Four-scale DualStream decomposition with MCCD-GP D propagation."""
 
     def __init__(self, in_channels=(24, 32, 96, 320), dim=64, use_mccd=True):
         super().__init__()
@@ -114,6 +115,21 @@ class MultiScaleDualTAR(nn.Module):
                 stages.append(PlainDualDecompositionStage(channels, dim))
         self.stages = nn.ModuleList(stages)
 
+        initial_gates = (0.25, 0.45, 0.80)
+        self.prop_gate_logits = nn.Parameter(torch.tensor(
+            [math.log(value / (1.0 - value)) for value in initial_gates],
+            dtype=torch.float32))
+        self.prop_norms = nn.ModuleList([RMSNorm(dim) for _ in range(3)])
+        self.align_convs = nn.ModuleList([
+            nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim,
+                      bias=False)
+            for _ in range(3)
+        ])
+        for conv in self.align_convs:
+            nn.init.zeros_(conv.weight)
+            with torch.no_grad():
+                conv.weight[:, :, 1, 1] = 1.0
+
     def forward(self, pre_feats, post_feats):
         if len(pre_feats) != len(self.stages) or len(post_feats) != len(self.stages):
             raise ValueError("MultiScaleDualTAR expects four feature scales")
@@ -123,10 +139,14 @@ class MultiScaleDualTAR(nn.Module):
             m_list.append(m)
             d_list.append(d)
         for index in range(len(d_list) - 2, -1, -1):
-            d_list[index] = d_list[index] + F.interpolate(
+            up = F.interpolate(
                 d_list[index + 1], size=d_list[index].shape[-2:],
                 mode="bilinear", align_corners=False,
             )
+            up = self.align_convs[index](up)
+            gate = torch.sigmoid(self.prop_gate_logits[index])
+            d_list[index] = self.prop_norms[index](
+                d_list[index] + gate * up)
         return m_list, d_list
 
     def switch_to_deploy(self):
@@ -134,4 +154,9 @@ class MultiScaleDualTAR(nn.Module):
         return self
 
     def diagnostics(self):
-        return {"use_mccd": self.use_mccd}
+        return {
+            "use_mccd": self.use_mccd,
+            "prop_gates": [float(torch.sigmoid(value).detach())
+                           for value in self.prop_gate_logits],
+            "alignment": "depthwise3x3_identity_init",
+        }

@@ -1,4 +1,4 @@
-"""Unit tests for CASA-DualStream Run2.
+"""Unit tests for CASA-DualStream Run3.
 
 Run from the repository root with:
 
@@ -33,6 +33,7 @@ from operating_point import ThresholdCounts
 from train_CASA import (
     BASE_LR,
     attention_decay_names,
+    evidence_loss,
     guide_loss,
     learning_rate,
     make_optimizer,
@@ -90,8 +91,15 @@ def test_dual_tar_modes():
     post = [torch.randn(2, c, s, s) for c, s in zip(channels, sizes)]
     for use_mccd in (True, False):
         module = MultiScaleDualTAR((24, 32, 96, 320), dim=64, use_mccd=use_mccd)
-        assert sum(p.numel() for p in module.parameters()) == 60_928
+        assert sum(p.numel() for p in module.parameters()) == 62_851
         assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in module.modules())
+        gates = torch.sigmoid(module.prop_gate_logits)
+        expected_gates = torch.tensor([0.25, 0.45, 0.80])
+        assert torch.allclose(gates, expected_gates, atol=1e-6)
+        check = torch.randn(1, 64, 5, 5)
+        for conv in module.align_convs:
+            assert conv.groups == 64 and conv.kernel_size == (3, 3)
+            assert torch.allclose(conv(check), check, atol=1e-6)
         for index, stage in enumerate(module.stages):
             want_mccd = use_mccd and index in (1, 2)
             assert isinstance(stage, MCCDDecompositionStage) == want_mccd
@@ -120,17 +128,31 @@ def test_dual_tar_modes():
                 grad = layer.weight.grad
                 assert grad is not None and torch.isfinite(grad).all()
                 assert grad.abs().sum() > 0
+        for name in ("prop_gate_logits",):
+            grad = getattr(module, name).grad
+            assert grad is not None and torch.isfinite(grad).all()
+            assert grad.abs().sum() > 0
+        for group in (module.prop_norms, module.align_convs):
+            for layer in group:
+                grad = layer.weight.grad
+                assert grad is not None and torch.isfinite(grad).all()
+                assert grad.abs().sum() > 0
 
 
 def _attention_manual(attention, m_list, d_list, index):
     m_hat = attention.norm_m[index](m_list[index])
     d_hat = attention.norm_d[index](d_list[index])
-    u = attention.proj_m(m_hat.float()) / 4.0
-    v = attention.proj_d(d_hat.float()).abs() / 4.0
+    scale = torch.exp(attention.proj_log_scale[index].float())
+    u = attention.proj_m(m_hat.float()) * scale[0]
+    v = attention.proj_d(d_hat.float()).abs() * scale[1]
     batch, _, height, width = u.shape
     q = lorentz_lift(u.flatten(2).transpose(1, 2))
     x = lorentz_lift(v.flatten(2).transpose(1, 2))
-    anchors = lorentz_lift(attention.anchors[index].float())
+    raw_anchors = attention.anchors[index].float()
+    directions = raw_anchors / raw_anchors.norm(
+        dim=-1, keepdim=True).clamp_min(1e-8)
+    anchors = lorentz_lift(
+        directions * torch.exp(attention.anchor_log_radius[index].float()))
 
     keys = anchors[:, 0]
     positive = anchors[:, 1]
@@ -146,7 +168,10 @@ def _attention_manual(attention, m_list, d_list, index):
     minus = distance(x, negative)
     contrast = (minus - plus) / (minus + plus)
     evidence = (alpha * contrast).sum(dim=-1).view(batch, 1, height, width)
-    return evidence, attention.guide(d_hat.abs())
+    calibrated = (
+        torch.exp(attention.evidence_log_scale[index].float()) * evidence
+        + attention.evidence_bias[index].float())
+    return calibrated, attention.guide(d_hat.abs())
 
 
 def test_hyperbolic_attention_geometry_and_function():
@@ -164,9 +189,24 @@ def test_hyperbolic_attention_geometry_and_function():
 
     torch.manual_seed(3)
     attention = HyperbolicPairedAttention(collect_diag=True)
-    assert sum(p.numel() for p in attention.parameters()) == 4_161
+    assert sum(p.numel() for p in attention.parameters()) == 4_181
     assert attention.anchors.shape == (4, 8, 3, 16)
     assert 0.20 < float(attention.anchors.detach().std()) < 0.30
+    assert torch.allclose(attention.anchor_log_radius, torch.zeros(4))
+    assert torch.all(torch.exp(attention.anchor_log_radius) > 0)
+    assert not hasattr(attention, "anchor_radius")
+    assert torch.allclose(attention.proj_log_scale,
+                          torch.full((4, 2), math.log(0.25)))
+    assert torch.allclose(attention.evidence_log_scale,
+                          torch.full((4,), math.log(2.0)))
+    assert torch.allclose(attention.evidence_bias, torch.zeros(4))
+    for index in range(4):
+        raw = attention.anchors[index].float()
+        directions = raw / raw.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        lifted_anchors = lorentz_lift(directions * 1.0)
+        assert torch.allclose(lifted_anchors[..., 0],
+                              torch.full((8, 3), math.sqrt(2.0)),
+                              atol=1e-5)
     assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in attention.modules())
 
     small = HyperbolicPairedAttention(
@@ -175,10 +215,10 @@ def test_hyperbolic_attention_geometry_and_function():
     d = [torch.randn(2, 4, 2, 2) for _ in range(4)]
     evidence, auxiliary = small(m, d, return_aux=True)
     assert len(evidence) == 4 and len(auxiliary["guide_logits"]) == 4
+    assert len(auxiliary["evidence_logits"]) == 4
     assert all(e.shape == (2, 1, 2, 2) for e in evidence)
     assert all(g.shape == (2, 1, 2, 2) for g in auxiliary["guide_logits"])
-    assert all(torch.isfinite(e).all() and (e.abs() <= 1.0 + 1e-5).all()
-               for e in evidence)
+    assert all(torch.isfinite(e).all() for e in evidence)
     for index in range(4):
         expected_e, expected_g = _attention_manual(small, m, d, index)
         assert torch.allclose(evidence[index], expected_e, atol=1e-6)
@@ -215,42 +255,35 @@ def test_hyperbolic_attention_geometry_and_function():
     with torch.no_grad():
         reference, _ = full(m, d, return_aux=True)
         deploy = copy.deepcopy(full).eval().switch_to_deploy()
-        assert sum(p.numel() for p in deploy.parameters()) == 4_096
+        assert sum(p.numel() for p in deploy.parameters()) == 4_116
         assert deploy.guide is None
         deployed, auxiliary_deploy = deploy(m, d, return_aux=True)
         assert "guide_logits" not in auxiliary_deploy
         assert all(torch.equal(a, b) for a, b in zip(reference, deployed))
         assert deploy.switch_to_deploy() is deploy
-        assert sum(p.numel() for p in deploy.parameters()) == 4_096
+        assert sum(p.numel() for p in deploy.parameters()) == 4_116
 
 
-def test_centering_formula_and_legacy_removed():
+def test_direct_evidence_fusion_and_legacy_removed():
     torch.manual_seed(6)
     z0 = torch.randn(2, 1, 4, 4, requires_grad=True)
-    e = torch.randn(2, 1, 4, 4, requires_grad=True)
-    output = CASANet._center_evidence(z0, [e], (4, 4))
-    log_weight = -F.softplus(z0.detach()) - F.softplus(-z0.detach())
-    weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(z0)
-    centered = (weights * e).sum(dim=(1, 2, 3), keepdim=True)
-    assert torch.allclose(output, z0 + e - centered, atol=1e-6)
+    evidence = [torch.randn(2, 1, 2, 2, requires_grad=True)
+                for _ in range(4)]
+    output = CASANet._fuse_evidence(z0, evidence, (4, 4))
+    expected = torch.stack([
+        F.interpolate(item, size=(4, 4), mode="bilinear",
+                      align_corners=False)
+        for item in evidence], dim=0).mean(dim=0).float()
+    assert torch.allclose(output, z0.float() + expected, atol=1e-6)
     upstream = torch.randn_like(output)
     (output * upstream).sum().backward()
     assert torch.allclose(z0.grad, upstream, atol=1e-5)
-    expected_e_grad = upstream - upstream.sum(
-        dim=(1, 2, 3), keepdim=True) * weights
-    assert torch.allclose(e.grad, expected_e_grad, atol=1e-5)
+    for item in evidence:
+        assert item.grad is not None
+        assert torch.isfinite(item.grad).all()
+        assert item.grad.abs().sum() > 0
 
-    evidence = [torch.randn(2, 1, 4, 4) for _ in range(4)]
-    average = torch.stack([F.interpolate(item, size=(4, 4), mode="bilinear",
-                                         align_corners=False)
-                           for item in evidence], dim=0).mean(dim=0)
-    output = CASANet._center_evidence(z0.detach(), evidence, (4, 4))
-    log_weight = -F.softplus(z0.detach()) - F.softplus(-z0.detach())
-    weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(z0.detach())
-    expected = z0.detach() + average - (weights * average).sum(
-        dim=(1, 2, 3), keepdim=True)
-    assert torch.allclose(output, expected, atol=1e-6)
-
+    assert not hasattr(CASANet, "_center_evidence")
     assert not hasattr(str_dcr, "PlainDecoder")
     assert not hasattr(str_dcr, "build_decoder")
     old_context = Path(__file__).resolve().parent / "model" / "layers" / "dual_stream_context.py"
@@ -260,9 +293,9 @@ def test_centering_formula_and_legacy_removed():
 def test_model_arms_deploy_guards_and_gradients():
     torch.set_num_threads(4)
     expected = {
-        "ALL": (1_991_181, 1_953_537),
-        "WO_ATTN": (1_987_020, 1_949_441),
-        "WO_MCCD": (1_991_181, 1_953_537),
+        "ALL": (1_993_124, 1_955_480),
+        "WO_ATTN": (1_988_943, 1_951_364),
+        "WO_MCCD": (1_993_124, 1_955_480),
         "BASE": (1_953_740, 1_916_161),
     }
     a = torch.randn(1, 3, 128, 128)
@@ -282,7 +315,7 @@ def test_model_arms_deploy_guards_and_gradients():
         if model.attention is not None:
             assert not any(isinstance(m, torch.nn.BatchNorm2d)
                            for m in model.attention.modules())
-            assert sum(p.numel() for p in model.attention.parameters()) == 4_161
+            assert sum(p.numel() for p in model.attention.parameters()) == 4_181
         if arm == "BASE":
             assert sum(p.numel() for p in model.encoder_fusion.parameters()) == 60_416
         else:
@@ -299,6 +332,7 @@ def test_model_arms_deploy_guards_and_gradients():
         assert torch.allclose(prediction, outputs[0], atol=1e-6)
         if model.attention is not None:
             assert len(auxiliary["guide_logits"]) == 4
+            assert len(auxiliary["evidence_logits"]) == 4
             assert all(g.shape[1] == 1 for g in auxiliary["guide_logits"])
         else:
             assert auxiliary == {}
@@ -332,12 +366,24 @@ def test_model_arms_deploy_guards_and_gradients():
         assert all(torch.isfinite(x).all() for x in folded)
         del deploy, model
 
+    torch.manual_seed(3)
+    all_model = CASANet(None, arm="ALL").eval()
+    torch.manual_seed(3)
+    plain_mccd_model = CASANet(None, arm="WO_MCCD").eval()
+    with torch.no_grad():
+        all_output = all_model(a, b, return_aux=True)[0][0]
+        plain_output = plain_mccd_model(a, b, return_aux=True)[0][0]
+    assert float((all_output - plain_output).abs().max()) > 1e-4
+    del all_model, plain_mccd_model
+
     # Every replaced branch must receive nonzero finite gradients in a real step.
     for arm in ARMS:
         torch.manual_seed(4)
         model = CASANet(None, arm=arm).train()
         optimizer = make_optimizer(model, encoder_lr_mult=0.5)
-        active = {"guide": 0.1 if arm in ("ALL", "WO_MCCD") else 0.0}
+        attention_on = arm in ("ALL", "WO_MCCD")
+        active = {"guide": 0.1 if attention_on else 0.0,
+                  "evidence": 0.1 if attention_on else 0.0}
         for _ in range(2):
             optimizer.zero_grad(set_to_none=True)
             logits, auxiliary = model(a, b, return_aux=True)
@@ -359,6 +405,11 @@ def test_model_arms_deploy_guards_and_gradients():
                          "encoder_fusion.projections.3.weight"]
         else:
             required += ["fuse.fuse.0.weight", "fuse.fuse.3.weight"]
+            required += [
+                "dual_tar.prop_gate_logits",
+                *[f"dual_tar.prop_norms.{i}.weight" for i in range(3)],
+                *[f"dual_tar.align_convs.{i}.weight" for i in range(3)],
+            ]
             if arm in ("ALL", "WO_ATTN"):
                 required += [
                     "dual_tar.stages.0.proj_m.weight",
@@ -378,6 +429,8 @@ def test_model_arms_deploy_guards_and_gradients():
                     "attention.proj_m.weight", "attention.proj_d.weight",
                     "attention.anchors", "attention.guide.weight",
                     "attention.guide.bias",
+                    "attention.anchor_log_radius", "attention.proj_log_scale",
+                    "attention.evidence_log_scale", "attention.evidence_bias",
                 ]
                 required += [f"attention.norm_m.{i}.weight" for i in range(4)]
                 required += [f"attention.norm_d.{i}.weight" for i in range(4)]
@@ -394,6 +447,7 @@ def test_optimizer_groups_and_loss():
     torch.set_num_threads(4)
     model = CASANet(None, arm="ALL").train()
     optimizer = make_optimizer(model, encoder_lr_mult=0.5)
+    assert isinstance(optimizer, torch.optim.AdamW)
     assert [g["group_name"] for g in optimizer.param_groups] == [
         "encoder", "body", "attention_decay", "attention_no_decay"]
     all_ids = [id(p) for g in optimizer.param_groups for p in g["params"]]
@@ -402,7 +456,7 @@ def test_optimizer_groups_and_loss():
     assert decay == {"attention.proj_m.weight", "attention.proj_d.weight",
                      "attention.guide.weight"}
     for group in optimizer.param_groups:
-        assert group["weight_decay"] in (0.0, 1e-4)
+        assert group["weight_decay"] in (0.0, 0.01)
         if group["group_name"] == "encoder":
             assert group["lr_scale"] == 0.5
         else:
@@ -433,17 +487,32 @@ def test_optimizer_groups_and_loss():
     with torch.no_grad():
         logits, auxiliary = model(a, b, return_aux=True)
         total, main, auxiliary_loss = training_losses(
-            logits, auxiliary, target, {"guide": 0.1})
-    expected_auxiliary = 0.1 * guide_loss(auxiliary["guide_logits"], target)
+            logits, auxiliary, target, {"guide": 0.1, "evidence": 0.1})
+    expected_auxiliary = (
+        0.1 * guide_loss(auxiliary["guide_logits"], target)
+        + 0.1 * evidence_loss(auxiliary["evidence_logits"], target))
     assert torch.allclose(total, main + auxiliary_loss)
     assert torch.allclose(auxiliary_loss, expected_auxiliary, atol=1e-6)
+    manual_evidence = target.new_zeros(())
+    for z in auxiliary["evidence_logits"]:
+        y = F.adaptive_avg_pool2d(target, z.shape[-2:])
+        probability = z.sigmoid()
+        dice = (2 * (probability * y).sum() + 1e-5) / (
+            probability.sum() + y.sum() + 1e-5)
+        manual_evidence = manual_evidence + (
+            F.binary_cross_entropy_with_logits(z, y) + 1 - dice)
+    manual_evidence = manual_evidence / len(auxiliary["evidence_logits"])
+    assert torch.allclose(
+        evidence_loss(auxiliary["evidence_logits"], target),
+        manual_evidence, atol=1e-6)
 
     base.eval()
     with torch.no_grad():
         logits_base, auxiliary_base = base(a, b, return_aux=True)
         assert auxiliary_base == {}
         total_base, main_base, auxiliary_base_loss = training_losses(
-            logits_base, auxiliary_base, target, {"guide": 0.0})
+            logits_base, auxiliary_base, target,
+            {"guide": 0.0, "evidence": 0.0})
     assert float(auxiliary_base_loss) == 0.0
     assert torch.allclose(total_base, main_base)
 
@@ -481,11 +550,11 @@ def main():
     test_rms_norm_and_mccd_formula()
     test_dual_tar_modes()
     test_hyperbolic_attention_geometry_and_function()
-    test_centering_formula_and_legacy_removed()
+    test_direct_evidence_fusion_and_legacy_removed()
     test_model_arms_deploy_guards_and_gradients()
     test_optimizer_groups_and_loss()
     test_metrics_and_operating_point()
-    print("CASA-DualStream Run2 model tests PASS")
+    print("CASA-DualStream Run3 model tests PASS")
 
 
 if __name__ == "__main__":

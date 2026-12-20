@@ -3,7 +3,7 @@
 项目定位与研究原则见 `README.md`。当前任务和服务器状态见 `.codex/STATE.md`，服务器操作见 `.codex/SERVER.md`。完整项目结构、模块接口、运行/复核方法与踩坑见下文交接文档（原 `docs/HANDOVER.md` 已并入本文件并删除）。
 
 - 面向普通 RGB、全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较准确率与推理、可学习参数开销。模块设计须对应可验证的问题，保持完整 Q、压缩 KV，优先简洁且收益可归因的结构。
-- 当前主线是 CASA-DualStream / Run2（协议 `casa_dualstream_run2_v1`，`models/` 仅保留这一最新版本；四臂 `ALL/WO_ATTN/WO_MCCD/BASE`，编码器 + MCCD + 双曲成对原型注意力 + DCR）。2026-12-19 已完成 seed 2334 下 LEVIR/SYSU 8 组训练与归档，训练/部署参数、GFLOPs、逐图与汇总指标及结论见 `docs/temporary/CASA-DualStream/Run2/models_and_metrics_CASA-DualStream_Run2.txt`、`docs/experiment_metrics.xlsx` 和根 `README.md`。Run1（`casa_dualstream_run1_v1`）及更早的 Run7/MinorGoal、CASA-STRAC / CurvedTriOp 已停训或归档，历史材料在 `docs/temporary/`（旧想法与快照归档于 `docs/temporary/过去的想法和快照/`），旧脚本不能对当前 `models/` 直接运行，需要时从 git 历史取回对应模型；MoE 探索线在 `models_MoE/`，RepH/仿真历史归档在 `models_RepH/`。改模型前先确认属于哪一条线、哪一轮，运行中的源码不直接覆盖。
+- 当前主线是 CASA-DualStream / Run3（协议 `casa_dualstream_run3_v1`，`models/` 仅保留这一最新版本；四臂 `ALL/WO_ATTN/WO_MCCD/BASE`，编码器 + MCCD-GP 归一化门控残差传播 + GHPA-R3 等半径双曲锚点/可学习投影尺度 + 仿射校准证据 + DCR，AdamW 与四项互斥训练增强）。2026-12-20 09:45（UTC+8）已完成 seed 2334 下 LEVIR/SYSU 8 组训练与归档；训练/部署参数、GFLOPs、逐图与汇总指标及结论见 `docs/temporary/CASA-DualStream/Run3/models_and_metrics_CASA-DualStream_Run3.txt`、`docs/experiment_metrics.xlsx`、`docs/temporary/CASA-DualStream/Run3/DualStream_Run3_四库分析与重构方案.md` 和根 `README.md`。Run2（`casa_dualstream_run2_v1`）已完成并归为上一轮主线，Run1（`casa_dualstream_run1_v1`）及更早的 Run7/MinorGoal、CASA-STRAC / CurvedTriOp 已停训或归档，历史材料在 `docs/temporary/`（旧想法与快照归档于 `docs/temporary/过去的想法和快照/`），旧脚本不能对当前 `models/` 直接运行，需要时从 git 历史取回对应模型；MoE 探索线在 `models_MoE/`，RepH/仿真历史归档在 `models_RepH/`。改模型前先确认属于哪一条线、哪一轮，运行中的源码不直接覆盖。
 - 每个新臂必须同时给出：训练/部署参数、部署折叠一致性（≤2e-4）、no-op 守卫（改动后的输出必须与对照不同）、被替换层梯度非零，以及 test 侧的 per-image TP/FP/FN。缺任一项不算跑过。
 - 选模口径由 `--selection-split {test,val}` 决定，manifest 记 `selection_split` / `independent_test`。test 选模的结果必须写明"test 参与选模"，不得称独立盲测；跨轮比较只用同一口径，不同口径只作参考。
 - 使用本项目 `tools/` 处理日志下载、指标汇表和源码快照。正式指标只取完整 `TEST RESULTS` 区块；保留全部历史记录，直接比较已有单元格。中断留下的 `.dup-*` 目录没有 TEST 块，汇表时会跳过，不要手工补行。
@@ -19,34 +19,35 @@
 
 # CASA-CD 交接文档（原 `docs/HANDOVER.md`）
 
-> 更新于 2026-12-19，对应当前主线 CASA-DualStream / Run2 8/8 训练完成并归档后的状态。
-> `models/` 是仅保留 Run2 的 17 文件树（协议 `casa_dualstream_run2_v1`）；原交接文档更新提交为 `5b6bb6a`，远端 `origin/main` 以 `git log -1` 为准。
+> 更新于 2026-12-20，§0 已同步当前主线 CASA-DualStream / Run3 8/8 训练完成并归档后的状态。
+> `models/` 是仅保留 Run3 的当前工作树（协议 `casa_dualstream_run3_v1`）；远端 `origin/main` 以 `git log -1` 为准。
 > 更细的流水账在 `.codex/STATE.md`，对外叙述在 `README.md`；本文只讲「东西在哪、是干什么的、现在是什么状态、怎么用」。
 > 原 `docs/HANDOVER.md` 已于 2026-12-19 全文并入本文件并删除；以下为交接文档正文。
+> **归档说明**：§1–§11 的逐项说明写于 2026-12-19 Run2 完成时；其中 `Run2`/`casa_dualstream_run2_v1` 的旧接口、参数、命令和服务器路径仅作历史归档参考，不能直接驱动 Run3 当前 `models/`。Run3 当前主线以 §0、根 `README.md`、`models/README.md`、`docs/temporary/CASA-DualStream/Run3/DualStream_Run3_四库分析与重构方案.md` 和 `train_scripts/CASA-DualStream/Run3/README.md` 为准（Run3 相关路径与改动见 §0）。
 
 ---
 
 ## 0. 一页速览
 
 - **做什么**：普通 RGB、全监督的遥感二值变化检测，四个库（LEVIR / SYSU / WHU / CDD），项目研究目标 SYSU 84 / LEVIR 92 / WHU 95 / CDD 97.5（项目目标，不是同协议 SOTA）。
-- **当前主线**：`CASA-DualStream / Run2`（协议 `casa_dualstream_run2_v1`）。`models/` 只保留这一版：MobileNetV2 四尺度特征 → MCCD 流分解（或关闭时的普通均值/差分）→ 双曲成对原型注意力（可关闭）→ DualStreamFusion → DCR 解码器 + 1×1 主头。四臂：`ALL / WO_ATTN / WO_MCCD / BASE`。
-- **训练与归档状态**：2026-12-19 已完成 seed 2334 下 LEVIR/SYSU × 四臂共 **8 组** Run2 训练与正式归档（`failed=[]`），全部只用服务器物理 GPU1。正式指标、参数、GFLOPs 已写入 [Run2 TXT 快照](docs/temporary/CASA-DualStream/Run2/models_and_metrics_CASA-DualStream_Run2.txt)、[docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx) 和 [根 README](README.md)。Run1 保留为历史归档。
+- **当前主线**：`CASA-DualStream / Run3`（协议 `casa_dualstream_run3_v1`）。`models/` 只保留这一版：MobileNetV2 四尺度特征 → MCCD-GP 归一化门控残差传播 + 3×3 depthwise 对齐（关闭时普通均值/差分）→ GHPA-R3 等半径双曲锚点、可学习投影尺度与仿射校准证据直接残差（可关闭）→ DualStreamFusion → DCR 解码器 + 1×1 主头。四臂：`ALL / WO_ATTN / WO_MCCD / BASE`。优化器 AdamW，训练增强为四项互斥分支（共享光度、独立光度、zoom 裁剪、小目标中心裁剪）。
+- **训练与归档状态**：2026-12-20 已完成 seed 2334 下 LEVIR/SYSU × 四臂共 **8 组** Run3 训练与正式归档（`failed=[]`），全部只用服务器物理 GPU1（三槽并行；2026-12-19 22:50:38 启动 → 2026-12-20 09:45:41 完成，10h55m）。正式指标、参数、GFLOPs 已写入 [Run3 TXT 快照](docs/temporary/CASA-DualStream/Run3/models_and_metrics_CASA-DualStream_Run3.txt)、[docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)、[Run3 方案](docs/temporary/CASA-DualStream/Run3/DualStream_Run3_四库分析与重构方案.md) 和 [根 README](README.md)。Run2 保留为上一轮归档，Run1 为历史归档。
 - **成本口径**（部署折叠后 / 训练端可训练参数 / 部署图 GFLOPs）：
 
   | 臂 | 配置要点 | 训练参数(M) | 部署参数(M) | 部署GFLOPs |
   |---|---|---:|---:|---:|
-  | `ALL` | MCCD + 双曲注意力 + DCR | 1.991181 | 1.953537 | 0.9535 |
-  | `WO_ATTN` | MCCD，关闭注意力，DCR | 1.987020 | 1.949441 | 0.9392 |
-  | `WO_MCCD` | 关闭 MCCD（普通均值/差分），开注意力，DCR | 1.991181 | 1.953537 | 0.9609 |
+  | `ALL` | MCCD-GP + GHPA-R3 + DCR | 1.993124 | 1.955480 | 0.9566 |
+  | `WO_ATTN` | MCCD-GP，关闭注意力，DCR | 1.988943 | 1.951364 | 0.9423 |
+  | `WO_MCCD` | 关闭 MCCD-GP（普通均值/差分），开 GHPA-R3，DCR | 1.993124 | 1.955480 | 0.9640 |
   | `BASE` | 仅编码器融合 + DCR（无 MCCD、无注意力） | 1.953740 | 1.916161 | 0.8781 |
 
-- **当前结论（Run2，seed 2334，val 选模、`independent_test=true`、test 主阈值 0.5）**：
-  - SYSU：`ALL` F1 **81.55%** 最佳；`WO_ATTN` 80.84%、`WO_MCCD` 80.35%、`BASE` 79.72%。ALL 相对三个对照分别 +0.71 / +1.20 / +1.82 pp，两个模块的边际增量方向为正。
-  - LEVIR：四臂 F1 90.26%–90.62%，`WO_ATTN` 90.62% 名义最高、`ALL` 90.59%，即全部落在同一水平、当前实验分辨不出差异。
-  - 相对项目目标（SYSU 84 / LEVIR 92）仍未达到；SYSU 领先 BASE +1.82 pp 目前只有单 seed，没有多 seed 方差及显著性，不能写成已证明的稳定绝对提升。
-  - 跨轮注意：Run1 的 `WO_DUALSTREAM` 与 Run2 的 `BASE` 名义同构且同参数量，但结果分别为 SYSU 82.16/LEVIR 90.52 与 79.72/90.26，存在初始化和训练随机性波动；跨轮只作参考，不可据此声称模块的绝对收益。
-- **代价**：`ALL` 比 `BASE` 训练多 37,441 参数、部署多 37,376 参数（约 +1.95%）、部署 GFLOPs 多 0.0754（+8.59%）；开注意力比关注意力（`WO_ATTN`）部署多 4,096 参数、多 0.0143 GFLOPs（+1.52%）。
-- **入库范围**：源码、说明、文档与参考文献、指标表、源码快照进 git；数据集、权重、日志、`outputs/`、凭据不入库。2026-12-19 的工作区清理提交已把之前长期未提交的历史归档、参考文献 PDF 等（`7897012`）入库；工作区应为 clean。
+- **当前结论（Run3，seed 2334，val 选模、`independent_test=true`、test 主阈值 0.5）**：
+  - SYSU：`ALL` F1 **82.30%** 最佳；`WO_ATTN` 82.26%、`WO_MCCD` 80.48%、`BASE` 81.16%。ALL 相对 WO_ATTN 仅 +0.039 pp，相对 WO_MCCD +1.821 pp，相对 BASE +1.145 pp；WO_MCCD 低于 BASE。本轮 SYSU 正增益主要对应 MCCD-GP，GHPA-R3 在已有 MCCD 时边际≈0，未显示稳定结构贡献。
+  - LEVIR：四臂 F1 90.16%–90.43%（`WO_MCCD` 90.43%、`ALL` 90.35%、`WO_ATTN` 90.25%、`BASE` 90.16%），极差仅 0.27 pp，无法区分结构。`ALL` 低于 Run2 `ALL` 90.59%，未通过预设“不低于 Run2 ALL”门槛，且距目标 92% 仍有距离。
+  - 相对 Run2（跨轮只作参考）：SYSU 四臂 +0.13～+1.43 pp，LEVIR 四臂 −0.06～−0.37 pp；Run3 同时改结构、优化器与增强，无单一配方对照，不能归因于单个模块/增强。单 seed，无多 seed 方差及显著性，WHU/CDD 未做 Run3 端到端训练。
+- **代价**：`ALL` 比 `BASE` 训练多 39,384 参数（+2.02%）、部署多 39,319 参数（+2.05%）、部署 GFLOPs 多 0.0785（+8.94%）；开注意力相对 `WO_ATTN` 增加 4,181 训练 / 4,116 部署参数与 0.0143 GFLOPs（+1.52%），对应 SYSU F1 +0.039 pp、LEVIR +0.096 pp。相对 Run2 `ALL`，训练/部署参数各 +1,943、部署 GFLOPs +0.0031（+0.33%）；`BASE` 不变。
+- **Run3 关键路径**：`docs/temporary/CASA-DualStream/Run3/DualStream_Run3_四库分析与重构方案.md`（§7 实现/预算、§8 正式结果与结论）、`models_and_metrics_CASA-DualStream_Run3.txt`（14 源码 + 564 指标行快照）、`outputs/CASA-DualStream/Run3/<ARM>/<DATASET>/` 与服务器 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run3/`、`train_scripts/CASA-DualStream/Run3/`（11 文件，三槽调度，仅 GPU1）、服务器 `Run3/analysis/flops/run3_deploy_flops.json`（部署 GFLOPs 口径同 Run2，fvcore 支持算子、1 MAC=1 FLOP）。Run3 四臂已完成，不要重复启动；本地/服务器预检与归档已冻结。
+- **入库范围**：源码、说明、文档与参考文献、指标表、源码快照进 git；数据集、权重、日志、`outputs/`、凭据不入库。2026-12-19 工作区清理提交已把之前长期未提交的历史归档、参考文献 PDF 等（`7897012`）入库；当前 Run3 代码/文档/快照按本轮提交入库。工作区应保持 clean。
 - **历史**：Run1、Run7/MinorGoal、CASA-STRAC、CurvedTriOp 已停训或归档；旧轮脚本不能直接对当前 `models/` 运行，需要对应代码时从 git 历史取回。Run7 的模型提交是 `0752b0f`，Run1 是 `8269647`，CASA-STRAC 是 `392f2db`，CurvedTriOp 是 `b462694`，TAR Ablation Run2 的 SymCGStage 是 `034c985`。
 
 ---
@@ -55,9 +56,9 @@
 
 ```text
 CASA-CD/
-├─ README.md             # 主文档：Run2 最新结果 + 历史沿革
-├─ AGENTS.md             # 项目工作约定 + 交接文档（2026-12-19 已更新到 Run2 并合入本文件）
-├─ models/               # 当前主线唯一模型树（Run2，17 个版控文件）
+├─ README.md             # 主文档：Run3 最新结果 + 历史沿革
+├─ AGENTS.md             # 项目工作约定 + 交接文档（2026-12-20 §0 已同步 Run3，§1–§11 为 Run2 归档细节）
+├─ models/               # 当前主线唯一模型树（Run3）
 ├─ models_MoE/           # MoE 探索线（原 models_v1 系列整理而来）
 ├─ models_RepH/          # RepH / Simulation / WDMF-Net 等历史模型归档
 ├─ train_scripts/        # 各轮训练/预检/调度/汇总脚本
@@ -70,13 +71,13 @@ CASA-CD/
 └─ .gitignore .gitattributes
 ```
 
-- `models/` 只放当前 Run2 树；不要再把旧轮模型文件塞回来。
+- `models/` 只放当前 Run3 树；不要再把旧轮模型文件塞回来。
 - `models_MoE/`、`models_RepH/` 都是归档/探索目录，不应拿来覆盖 `models/`，运行前务必确认属于哪一条线。
 - `outputs/` 和 `.tmp/` 不入 git；远程结果、权重、日志全部在服务器/本地 outputs 中。
 
 ---
 
-## 2. `models/`（当前 Run2 唯一代码）
+## 2. `models/`（以下为 2026-12-19 Run2 归档代码说明；Run3 当前代码见 §0 与根 README）
 
 ### 2.1 文件树（17 个跟踪文件）
 
@@ -434,7 +435,8 @@ python train_scripts/CASA-DualStream/Run2/collect_results.py
 
 | 版本 | 用途/状态 | 备份位置 |
 |---|---|---|
-| Run2 (`casa_dualstream_run2_v1`) | **当前主线**，8/8 完成并归档 | `models/`、`train_scripts/CASA-DualStream/Run2/`、`docs/temporary/CASA-DualStream/Run2/` |
+| Run3 (`casa_dualstream_run3_v1`) | **当前主线**，8/8 完成并归档 | `models/`、`train_scripts/CASA-DualStream/Run3/`、`docs/temporary/CASA-DualStream/Run3/`、git 历史含提交记录 |
+| Run2 (`casa_dualstream_run2_v1`) | 上一轮主线，8/8 完成；被 Run3 取代并保留归档 | `train_scripts/CASA-DualStream/Run2/`、`docs/temporary/CASA-DualStream/Run2/`、`outputs/.../Run2/` |
 | Run1 (`casa_dualstream_run1_v1`) | 4 臂 × LEVIR/SYSU 已完成；被 Run2 取代，归档 | TXT 快照 `docs/temporary/CASA-DualStream/Run1/`、`outputs/.../Run1/`、git `8269647` |
 | Run7 / CASA-MinorGoal | 2026-12-17 前主线，已回退归档 | git `0752b0f`、`docs/temporary/过去的想法和快照/` |
 | CASA-STRAC / CurvedTriOp | 已停训/归档（CurvedTriOp 仅完成 ALL/SYSU 一臂） | git `392f2db` / `b462694`；历史文档归档 |

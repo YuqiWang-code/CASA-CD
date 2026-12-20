@@ -1,4 +1,4 @@
-"""MobileNetV2 encoder -> DualStream-Run2 -> DCR network.
+"""MobileNetV2 encoder -> DualStream-Run3 -> DCR network.
 
 Four clean ablation arms are supported:
   ALL      : MCCD decomposition + hyperbolic paired attention + fusion + DCR
@@ -100,20 +100,12 @@ class CASANet(nn.Module):
         return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
 
     @staticmethod
-    def _center_evidence(z0, evidence_list, size):
-        """Spatially weighted evidence centering in float32.
-
-        w_i = p_i(1-p_i) / sum_j p_j(1-p_j), z = z0 + e - sum_i w_i e_i.
-        The weights only use detached z0; evidence retains gradients and the
-        direct z0 + e path propagates to the backbone normally.
-        """
-        maps = [CASANet._resize(evidence, size) for evidence in evidence_list]
+    def _fuse_evidence(z0, evidence_logits, size):
+        """Direct equal-weight residual fusion of calibrated evidence logits."""
+        maps = [CASANet._resize(evidence, size)
+                for evidence in evidence_logits]
         average = torch.stack(maps, dim=0).mean(dim=0).float()
-        base = z0.float()
-        log_weight = -F.softplus(base.detach()) - F.softplus(-base.detach())
-        weights = torch.softmax(log_weight.flatten(2), dim=2).view_as(base)
-        centered = (weights * average).sum(dim=(1, 2, 3), keepdim=True)
-        return base + average - centered
+        return z0.float() + average
 
     def forward(self, a, b, return_aux=False):
         """Return four probabilities, or raw logits and optional auxiliary data."""
@@ -122,7 +114,7 @@ class CASANet(nn.Module):
         coarse = self.head(pyramid[0])
         primary = self._resize(coarse, a.shape[-2:])
         if evidence is not None:
-            primary = self._center_evidence(primary, evidence, a.shape[-2:])
+            primary = self._fuse_evidence(primary, evidence, a.shape[-2:])
         logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
                              for feature in pyramid[1:]))
         if return_aux:

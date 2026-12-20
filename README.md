@@ -1,6 +1,6 @@
-﻿# CASA-CD
+# CASA-CD
 
-普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run2**（协议 `casa_dualstream_run2_v1`：S2/S3 分组 MCCD、S1/S4 均值差分、仅 D 跨尺度传播、完整空间查询与四尺度成对双曲锚点注意力、面积引导与中心化证据残余、每尺度 128→64 融合 + DCR；`--arm {ALL,WO_ATTN,WO_MCCD,BASE}`）。`models/` 已整理为只保留 Run2 的干净工作树；上一轮 CASA-DualStream / Run1（`casa_dualstream_run1_v1`，历史提交 `8269647`）的 8/8 任务已完成：**DCR 是主要增益来源；旧 DualStream 未显示与 DCR 叠加的独立收益**（历史归档见下文，当前代码不再加载）。Run2 四臂 × LEVIR/SYSU 共 8 个任务已于 2026-12-19 在服务器 GPU1 全部完成（协议 `casa_dualstream_run2_v1`，seed 2334，`selection_split=val`、`independent_test=true`，test 主阈值 0.5）：**SYSU 上 ALL 最佳（F1 81.55%，Recall/Precision 81.52/81.57%），比 BASE 高 1.82 pp，比 WO_ATTN、WO_MCCD 分别高 0.71、1.20 pp；LEVIR 四臂接近（F1 90.26–90.62%，WO_ATTN 90.62% 最高，ALL 90.59%），差异不足以区分优劣**；详见下文 Run2 结果与归档。
+普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run3**（协议 `casa_dualstream_run3_v1`：MCCD-GP 归一化门控残差传播与 3×3 depthwise 对齐、GHPA-R3 等半径双曲锚点与可学习投影尺度、仿射校准证据直接残差融合、AdamW 及四项互斥训练增强；`--arm {ALL,WO_ATTN,WO_MCCD,BASE}`）。`models/` 只保留 Run3 工作树；Run3 四臂 × LEVIR/SYSU 共 8 个任务已于 2026-12-20 在服务器 GPU1 全部完成（seed 2334，`selection_split=val`、`independent_test=true`，test 主阈值 0.5）：**SYSU 上 ALL 最佳（F1 82.30%，Recall/Precision 81.29/83.34%），WO_ATTN 82.26% 基本持平，ALL 比 WO_MCCD、BASE 分别高 1.82、1.15 pp；WO_MCCD 低于 BASE，注意力边际增益≈0，本轮 SYSU 相对 BASE 的增益主要对应 MCCD-GP 分解。LEVIR 四臂集中在 F1 90.16–90.43%（WO_MCCD 最高，ALL 90.35%），差异不足以区分结构。** 相比 Run2，SYSU 四臂提升 +0.13～+1.43 pp，LEVIR 略降 −0.06～−0.37 pp（单 seed，`ALL` 未达到预设的“不低于 Run2 ALL”门槛）。Run2（`casa_dualstream_run2_v1`）、Run1（`casa_dualstream_run1_v1`，历史提交 `8269647`）均已完成并归档；详见下文 Run3 结果、Run2 结果与归档。
 
 CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)，其 `train_scripts/`、`tools/` 目录仅作归档，不能对当前 `models/` 直接运行（模型需从 `392f2db` 取回）。
 
@@ -16,8 +16,8 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 | 内容 | 位置 |
 |---|---|
-| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前仅保留 Run2 工作树，见 [models/README.md](models/README.md)、[Run2 方案](docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md) 与 [Run2 附加导出表](docs/temporary/CASA-DualStream/Run2/Run2_附加导出表.md)） |
-| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)（当前）、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（上一轮归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
+| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前仅保留 Run3 工作树，见 [models/README.md](models/README.md) 与 [Run3 方案](docs/temporary/CASA-DualStream/Run3/DualStream_Run3_四库分析与重构方案.md)） |
+| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run3/](train_scripts/CASA-DualStream/Run3/)（当前）、[train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)（上一轮归档）、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（历史归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
 | 服务器与环境 | [.codex/STATE.md](.codex/STATE.md)、[.codex/SERVER.md](.codex/SERVER.md)、`.codex/status.py` |
 | 指标、曲线、冻结源码 | `outputs/<tag>/<Run>/`，[指标表](docs/experiment_metrics.xlsx)、[TXT 快照](docs/temporary/) |
 | 下载 / 汇表 / 导出工具 | [tools/](tools/) |
@@ -25,7 +25,54 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 代码仓库 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器 RSML-3。工作约定见 [AGENTS.md](AGENTS.md)。
 
-## 当前主线：CASA-DualStream / Run2（已完成，2026-12-19）
+## 当前主线：CASA-DualStream / Run3（已完成，2026-12-20）
+
+- 设计与实现边界见 [DualStream_Run3_四库分析与重构方案.md](docs/temporary/CASA-DualStream/Run3/DualStream_Run3_四库分析与重构方案.md)；源码说明见 [models/README.md](models/README.md)，完整指标/模型快照归档为 [Run3 TXT 快照](docs/temporary/CASA-DualStream/Run3/models_and_metrics_CASA-DualStream_Run3.txt) 与 [docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)。实验脚本与运行说明在 [train_scripts/CASA-DualStream/Run3/](train_scripts/CASA-DualStream/Run3/)。
+- 模型与训练：MobileNetV2 四尺度特征 → MCCD-GP 流分解（S2/S3 MCCD，S1/S4 均值/差分；差异流经 `RMSNorm(D_i + g_i·DWConv3x3(Up(D_{i+1})))` 传播）→ 可关闭的 GHPA-R3 等半径锚点注意力（等半径约束、每尺度可学习投影尺度、证据仿射校准、直接残差 `z=z0+mean(Up(e))`）→ `DualStreamFusion` → DCR。主损失四尺度 BCE+1−Dice；注意力臂加 `guide 0.1` 与 `evidence 0.1`；优化器 `AdamW(betas=(0.9,0.99), eps=1e-8)`，主体权重衰减 0.01、注意力无衰减组 0；训练加入共享光度 0.50 / 独立光度 0.30 / 放大裁剪 0.45 / 小目标中心裁剪 0.25 四项互斥分支，保留原有翻转、旋转、时相交换。`BASE` 仅编码器 `EncoderFusion` + DCR。
+- 四臂、实测参数与部署 GFLOPs：
+
+| 臂（`--arm`） | 分解 / 传播 | GHPA-R3 | 训练 / 部署参数 | 部署 GFLOPs |
+|---|---|---:|---:|---:|
+| `ALL` | S2/S3 MCCD + MCCD-GP | 开 | 1,993,124 / 1,955,480 | 0.9566 |
+| `WO_ATTN` | S2/S3 MCCD + MCCD-GP | 关 | 1,988,943 / 1,951,364 | 0.9423 |
+| `WO_MCCD` | 全尺度普通均值/差分 + MCCD-GP | 开 | 1,993,124 / 1,955,480 | 0.9640 |
+| `BASE` | 无分解/传播，编码器融合 | 关 | 1,953,740 / 1,916,161 | 0.8781 |
+
+- **预检与运行**：本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、Run3 `validate.py` 与 `prepare.py --fold-device cpu` 通过；服务器 GPU1 预检通过（四臂一步 smoke 折叠检查最大差 4.17e-7，runtime manifest 完整）。训练 2026-12-19 22:50:38 启动、2026-12-20 09:45:41 全部完成（8/8，`failed=[]`，GPU1 三槽并行，总时长 10h55m；实际优化步数 LEVIR 40,182、SYSU 40,125）。正式 8 任务 `TEST RESULTS` 仅各含 1 个完整块，部署折叠最大差 1.31e-6（≤2e-4）、二值预测差均为 0，所有任务 `selection_split=val`、`independent_test=true`、test 主阈值 0.5。结果本地/服务器路径为 `outputs/CASA-DualStream/Run3/<ARM>/<DATASET>/` 与 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run3/`。
+- **GFLOPs 口径**：`switch_to_deploy()` 部署折叠图、FP32、batch=1、两期各 `1×3×256×256`，服务器 GPU1 上 `fvcore 0.1.5.post20221221` 的 `flop_count` 实测（`1 MAC = 1 FLOP`，仅支持算子；元素级/双曲等 unsupported 不计，记录于 `outputs/CASA-DualStream/Run3/analysis/flops/run3_deploy_flops.json`）。该口径与历史表一致，不等同完整算术量或延迟；MCCD 含较多 fvcore 不支持的逐元素算子，故 `WO_MCCD` 的 GFLOPs 数值反而略高于 `ALL`。
+
+### Run3 结果（test；协议 `casa_dualstream_run3_v1`，seed 2334，`selection_split=val`，`independent_test=true`，主阈值 0.5）
+
+| 臂 | 数据集 | Recall (%) | Precision (%) | OA (%) | F1 (%) | IoU (%) | Kappa (%) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `ALL` | LEVIR-CD-256 | 89.07 | 91.66 | 99.03 | 90.35 | 82.40 | 89.84 |
+| `ALL` | SYSU-CD-256 | 81.29 | 83.34 | 91.76 | **82.30** | 69.93 | 76.93 |
+| `WO_ATTN` | LEVIR-CD-256 | 88.82 | 91.73 | 99.02 | 90.25 | 82.24 | 89.74 |
+| `WO_ATTN` | SYSU-CD-256 | 82.34 | 82.19 | 91.63 | 82.26 | 69.87 | 76.78 |
+| `WO_MCCD` | LEVIR-CD-256 | 89.43 | 91.46 | 99.04 | **90.43** | 82.53 | 89.92 |
+| `WO_MCCD` | SYSU-CD-256 | 76.95 | 84.35 | 91.20 | 80.48 | 67.34 | 74.81 |
+| `BASE` | LEVIR-CD-256 | 88.68 | 91.70 | 99.01 | 90.16 | 82.09 | 89.64 |
+| `BASE` | SYSU-CD-256 | 77.59 | 85.07 | 91.50 | 81.16 | 68.29 | 75.69 |
+
+同轮配对 F1 差值（左 − 右，pp；完整表见 `outputs/CASA-DualStream/Run3/comparison.md`）：
+
+| 对比 | LEVIR-CD-256 | SYSU-CD-256 |
+|---|---:|---:|
+| `ALL − WO_ATTN` | +0.096 | +0.039 |
+| `ALL − WO_MCCD` | −0.083 | +1.821 |
+| `ALL − BASE` | +0.187 | +1.145 |
+| `WO_ATTN − BASE` | +0.091 | +1.106 |
+| `WO_MCCD − BASE` | +0.270 | −0.676 |
+
+**结论（单 seed 点估计；WHU/CDD 未做端到端训练，详见下）：**
+
+- **SYSU：ALL 最佳但两层结构的作用不同。** ALL F1 82.30%，相对 BASE 81.16% 高 1.145 pp；WO_ATTN（有 MCCD-GP、无注意力）82.26%，相对 BASE 高 1.106 pp，与 ALL 仅差 0.039 pp。相反，WO_MCCD（无 MCCD、开注意力）80.48%，比 BASE 低 0.676 pp。这说明本轮 SYSU 的增益主要与 MCCD-GP 分解有关，GHPA-R3 边际贡献在单次运行中不可分辨；注意力不能在缺少 MCCD 时单独补回收益。ALL Recall 81.29% 已接近 WO_ATTN 82.34%，但 Precision 更高（83.34% vs 82.19%）。
+- **LEVIR：四臂无结构结论。** F1 90.16–90.43%，极差 0.27 pp；WO_MCCD 名义最高 90.43%，ALL 90.35%，BASE 90.16%。单 seed 下不能据排序声称任何模块收益。
+- **相对 Run2（跨轮只作参考）**：Run3 四臂在 SYSU 均高于 Run2 同名臂（+0.13～+1.43 pp；ALL 81.55→82.30，+0.75 pp），但在 LEVIR 均略低于 Run2 同名臂（−0.06～−0.37 pp；ALL 90.59→90.35，−0.24 pp）。因此 `ALL` 未达到 Run3 方案中预设的“LEVIR 不低于 Run2 ALL 0.9059”门槛；且 Run3 同时改变了分解/传播、注意力、AdamW 与数据增强，**不能把 SYSU 的跨轮差异归因于单个模块或增强**。同轮对比中 `ALL`（90.35%）相对 `WO_MCCD`（90.43%）和 `WO_ATTN`（90.25%）差异均很小。
+- **代价**：`ALL` 相对 `BASE` 训练多 39,384 参数（+2.02%）、部署多 39,319 参数（+2.05%）、部署 GFLOPs 多 0.0785（+8.94%）；注意力本身相对 `WO_ATTN` 增加 4,181 训练 / 4,116 部署参数与 0.0143 GFLOPs（+1.52%），对应 SYSU 精度 +0.039 pp、LEVIR +0.096 pp。相对 Run2，`ALL` 训练/部署参数各多 1,943，GFLOPs +0.0031（+0.33%）；`BASE` 不变。
+- **口径与限制**：以上全部为同轮同 seed（2334）、同预算 40K steps、val 选模、`independent_test=true`、test 主阈值 0.5 的正式 `TEST RESULTS`；单 seed，无多 seed 方差/显著性检验，模块收益结论只能作为点估计。WHU/CDD 没有 Run3 端到端训练；本轮也没有完成训练后的机制探针复核（如传播门、锚点半径、证据幅度），因此只报告精度、参数与可复现性结论。部署折叠最大误差 1.31e-6 ≤ 2e-4，二值差均为 0。
+
+## 上一轮主线：CASA-DualStream / Run2（已完成，2026-12-19）
 
 - 设计与冻结特征证据见 [DualStream_Run2_四库分析与重构方案.md](docs/temporary/CASA-DualStream/Run2/DualStream_Run2_四库分析与重构方案.md)（§7 为当前实现边界、实测参数、GFLOPs 与四臂）；附加导出表见 [Run2_附加导出表.md](docs/temporary/CASA-DualStream/Run2/Run2_附加导出表.md)，源码说明见 [models/README.md](models/README.md)，完整指标/模型快照归档为 [Run2 TXT 快照](docs/temporary/CASA-DualStream/Run2/models_and_metrics_CASA-DualStream_Run2.txt) 与 [docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)。实验脚本在 [train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)。
 - 模型：MobileNetV2 四尺度特征 → S2/S3 MCCD（S1/S4 普通均值/差分；仅差异流自顶向下传播）→ 可选的成对双曲锚点注意力（完整空间查询、每尺度 8 组 `K/P+/P-`、固定温度 0.16、FP32 几何与中心化证据残余）→ 每尺度 `[M;D]` 128→64 融合 → DCR。旧双库检索、读回、`L_orth`/`L_sep`、plain/detail 分支不在当前树。
@@ -73,7 +120,7 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 ## 上一轮主线：CASA-DualStream / Run1（已完成，2026-12-18）
 
-- 设计：[CASA-DualStream_Run1_models改造设计.md](docs/temporary/CASA-DualStream_Run1_models改造设计.md)（实现结果见 §13）；模型说明：[models/README.md](models/README.md)。
+- 设计：[CASA-DualStream_Run1_models改造设计.md](docs/temporary/过去的想法和快照/CASA-DualStream_Run1_models改造设计.md)（实现结果见 §13）；模型说明：[models/README.md](models/README.md)。
 - 模型：`DualStream` = 对称/反对称分解 `T,Δ` → Δ 跨尺度传播 → 双流双库（448 原型，欧氏值 + 双曲几何 logits）→ 每尺度 `Conv1x1([M';Δ'])` → DCR；消融 `--module {dualstream,encoder}`、`--decoder {dcr,plain}`。
 - 四臂 × 两数据集（SYSU-CD-256、LEVIR-CD-256，seed 2334，val 选模，`independent_test=true`，主阈值 0.5）共 8 个任务全部完成，协议 `casa_dualstream_run1_v1`，脚本在 [train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)，结果目录 `outputs/CASA-DualStream/Run1/<ARM>/<DATASET>/`。
 
@@ -297,16 +344,17 @@ Run4 是正向结果（普通版前三库略高于双曲版），Run5 数值稳�
 
 | 设置 | 值 |
 |---|---|
-| 输入 / batch / seed | RGB 256×256 / 32 / 2333（Run1 为 2334/2335 两 seed） |
+| 输入 / batch / seed | RGB 256×256 / 32 / 2334（Run3、Run2；attention_seed 2334） |
 | 初始化 | MobileNetV2 预训练；每项全新初始化；各组共同路径初值一致 |
 | 读取与归一化 | A/B 各自 BGR→RGB，保持时相顺序；除 255；ImageNet 均值 (.485,.456,.406)、标准差 (.229,.224,.225) |
 | resize / mask | 图像双线性、标签最近邻；标签 gray ≥ 128 |
-| 裁剪 / 翻转 / 旋转 | 训练 0.5 概率四边各裁 0–8 px 再恢复 256；水平/垂直各 0.5；0/90/180/270 均匀；A/B/标签同步 |
+| 裁剪 / 翻转 / 旋转 | Run3 裁剪三选一：小目标中心裁剪 0.25 / 放大随机裁剪 0.45 / 不裁剪 0.30；水平/垂直翻转各 0.5；0/90/180/270 均匀；A/B/标签同步；val/test 不裁剪 |
+| 光度增强 | Run3 光度三选一：两期共享 0.50（亮度±0.20、对比度±0.20、饱和度±0.15、gamma 0.8–1.2）/ 两期独立 0.30（亮度±0.10、对比度±0.10、gamma 0.9–1.1）/ 无 0.20；亮度/对比度/饱和度为加性区间，gamma 为乘法区间，执行顺序 gamma→亮度→对比度→饱和度，详见 `models/dataset/casa_transforms.py` |
 | 时相交换 | 训练 0.5 概率交换 A/B，标签保持空间对应 |
-| 优化器 | Adam，lr 5e-4，betas (.9,.99)，eps 1e-8 |
-| Weight decay | context 卷积/线性 weight 解耦衰减 1e-4，其他 context 为 0；网络其余为 Adam 耦合 L2 1e-4 |
+| 优化器 | Run3：AdamW，lr 5e-4，betas (.9,.99)，eps 1e-8（Run2 及更早为 Adam+L2） |
+| Weight decay | Run3：encoder/body 与 attention 的 Conv/Linear 投影 0.01，attention 无衰减组为 0；其余历史设置见 Run2/Run1 节 |
 | 学习率 / 预算 | 前 200 步 warmup，之后 poly^0.9；40K 步按完整 epoch 上取整 |
-| 主 / 辅助损失 | 四级 BCEWithLogits + sigmoid Dice 等权求和；0.1 raw guide BCE（四尺度面积标签）；检索 BCE 默认 0 |
+| 主 / 辅助损失 | 四级 BCEWithLogits + soft Dice 等权求和；Run3 注意力臂另加 guide BCE 0.1 与 evidence BCE+soft Dice 0.1；历史 Run2 无 evidence、无检索损失 |
 | 精度 | FP32、AMP 关闭；cuDNN TF32 开、matmul TF32 关、benchmark 开 |
 | 评估 / 选模 | 每 epoch 在 `--selection-split` 指定划分评估，第一级 F1 最高选 best（同值更新） |
 | 最终结果 | 折叠 best 后 test 复测，主阈值 0.5；val 选模记 `independent_test=true` |
@@ -330,11 +378,11 @@ Run4 是正向结果（普通版前三库略高于双曲版），Run5 数值稳�
 | CASA-Pyramid Run1 | TAR 后 128KV 跨尺度检索；结构初验，四库收益不一致 | [记录](docs/experiments/CASA-Pyramid/Run1/README.md) |
 | 早期 CASA / CASA-WDMF | 模块、优化与几何经验保留在各轮冻结 TXT | [快照](docs/temporary/) · [指标表](docs/experiment_metrics.xlsx) |
 
-指标表收录历史正式记录（Run11 时点 299 条）；历史冻结 TXT 使用对应运行源码，current TXT 使用工作源码。结构图由 `outputs/pptx/build_*.py` 生成、成图放 `docs/`。
+指标表当前含 564 条正式数据记录（含 Run3 8 条）；历史冻结 TXT 使用对应运行源码，current TXT 使用工作源码。结构图由 `outputs/pptx/build_*.py` 生成、成图放 `docs/`。
 
 ## 已知限制
 
-- 多数双曲对照是单 seed 或两 seed；Run11 为单 seed 且 test 选模后同集复测，跨轮只比同轮配对差。
+- 多数双曲对照是单 seed 或两 seed；Run3 为单 seed、val 选模；Run11 为单 seed 且 test 选模后同集复测，跨轮只比同轮配对差。Run3 的 SYSU 提升与 LEVIR 小幅回落均未做多 seed/显著性检验；WHU/CDD 未进行 Run3 端到端训练。
 - 每区域每类一个原型可能合并不同外观；空间中心化可能削弱大面积同类变化需要的共享信息。
 - 模块收益按同轮配对评价，边界、内部召回与总体 F1 分开报告；SYSU 后期选模损失上升（过拟合）在多个轮次出现。
 - Run7 的 `83.016` 是弱控制臂（81.392）下的配对增益，不能与历史上 83.37（Run3 `ARM_C`）直接比。

@@ -1,9 +1,11 @@
-"""Hyperbolic paired-prototype attention for DualStream-Run2.
+"""Hyperbolic paired-prototype attention for DualStream-Run3 (GHPA-R3).
 
 Complete spatial queries (M) attend over eight learnable change/no-change
 prototype pairs (K, P+, P-) per scale.  Distances are Lorentz inner products
-with fixed curvature -1 and fixed temperature 0.16.  The evidence map is a
-convex combination of pairwise distance contrasts in [-1, 1].
+with fixed curvature -1 and fixed temperature 0.16.  Run3 adds per-scale
+learnable projection scales (A2), equal-radius prototype anchors, per-scale
+evidence affine calibration, and direct evidence supervision.  The returned
+evidence values are calibrated evidence logits.
 """
 import math
 
@@ -51,6 +53,14 @@ class HyperbolicPairedAttention(nn.Module):
         self.proj_d = nn.Conv2d(channels, dim, 1, bias=False)
         self.anchors = nn.Parameter(torch.empty(scales, groups, 3, dim))
         nn.init.normal_(self.anchors, mean=0.0, std=math.sqrt(init_variance))
+        # A log-radius keeps the learned radius strictly positive and makes
+        # the initial radius exp(0) = 1 match the equal-radius Run3 design.
+        self.anchor_log_radius = nn.Parameter(torch.zeros(scales))
+        self.evidence_log_scale = nn.Parameter(
+            torch.full((scales,), math.log(2.0)))
+        self.evidence_bias = nn.Parameter(torch.zeros(scales))
+        self.proj_log_scale = nn.Parameter(
+            torch.full((scales, 2), math.log(0.25)))
         self.guide = nn.Conv2d(channels, 1, 1)
         self.last_diag = {}
 
@@ -59,8 +69,9 @@ class HyperbolicPairedAttention(nn.Module):
             m_hat = self.norm_m[index](m_list[index])
             d_hat = self.norm_d[index](d_list[index])
             # Geometry is evaluated at full float32 precision.
-            u = self.proj_m(m_hat.float()) / 4.0
-            v = self.proj_d(d_hat.float()).abs() / 4.0
+            scale = torch.exp(self.proj_log_scale[index].float())
+            u = self.proj_m(m_hat.float()) * scale[0]
+            v = self.proj_d(d_hat.float()).abs() * scale[1]
             yield index, m_hat, d_hat, u, v
 
     def forward(self, m_list, d_list, return_aux=True):
@@ -76,7 +87,11 @@ class HyperbolicPairedAttention(nn.Module):
 
             q = lorentz_lift(u.flatten(2).transpose(1, 2))  # B, N, D+1
             x = lorentz_lift(v.flatten(2).transpose(1, 2))   # B, N, D+1
-            anchors = lorentz_lift(self.anchors[index].float())  # G, 3, D+1
+            raw_anchors = self.anchors[index].float()
+            directions = raw_anchors / raw_anchors.norm(
+                dim=-1, keepdim=True).clamp_min(1e-8)
+            radius = torch.exp(self.anchor_log_radius[index].float())
+            anchors = lorentz_lift(directions * radius)  # G, 3, D+1
             keys = anchors[:, 0]                             # G, D+1
             positive = anchors[:, 1]
             negative = anchors[:, 2]
@@ -94,7 +109,10 @@ class HyperbolicPairedAttention(nn.Module):
                         - torch.einsum("bnd,gd->bng", x[..., 1:], negative[:, 1:]))
             contrast = (xp_minus - xp_plus) / (xp_minus + xp_plus).clamp_min(1e-6)
             value = (attention * contrast).sum(dim=-1)
-            evidence.append(value.view(batch, 1, height, width))
+            evidence_logit = (
+                torch.exp(self.evidence_log_scale[index].float()) * value
+                + self.evidence_bias[index].float())
+            evidence.append(evidence_logit.view(batch, 1, height, width))
 
             if return_aux and self.guide is not None:
                 guide_logits.append(self.guide(d_hat.abs()))
@@ -106,8 +124,10 @@ class HyperbolicPairedAttention(nn.Module):
                     diag_abs.append(float(evidence[-1].abs().mean()))
 
         auxiliary = {}
-        if return_aux and guide_logits:
-            auxiliary["guide_logits"] = tuple(guide_logits)
+        if return_aux:
+            auxiliary["evidence_logits"] = tuple(evidence)
+            if guide_logits:
+                auxiliary["guide_logits"] = tuple(guide_logits)
         if self.collect_diag:
             self.last_diag = {
                 "attention_entropy": tuple(diag_entropy),

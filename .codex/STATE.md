@@ -696,3 +696,19 @@ P2 最小确认（2026-12-15 11:05 启动，按用户指令仅用 GPU 1；12:05 
 
 - 按 `models_RepH/docs/temporary/RepH/RepH_v8_MidpointTAR_结论.md` §5 修复本地代码/仿真/训练脚本（见该文档 §5.6）：校准合并 Q95（`tools/calibrate_midtar.py`，每库 train 前 1024 对），`train_CASA.py` 尺度字段校验/`--protocol` 统一 v8 协议/精度实际后端/互斥前移，`tools/diagnose_midtar.py` 重建与错误分桶/梯度拆分/全量模式，新增 `tools/deploy_check_midtar.py` 独立 S0，仿真 S2–S5 判据与失败退出，Run8 目录 staging 清单/续训重试/非零退出/按种子配对汇表绘图（`run_one.sh` LF、`upload.py` 内容寻址 runtime、`pipeline.py`、`collect_p1/p2.py`、`make_table.py`、`plot_p1/p2.py`、`measure_gpu.py`、`run8_common.py`、`test_run8_scripts.py`）。
 - 本地验证：`pytest models_RepH/Code/tests -q` 118 passed；`run_all.py` S1–S5 全过（S2 42/S3 591/S4 76/S5 16 行，failed=0）；Run8 unittest 7 项通过。未连接服务器、未改主线 `models/`、未启动 D0/S0/P1/P2；真实尺度与 F1 结论仍待服务器侧放行后执行。
+
+## 2026-12-19 Run3 首次预检后的 runtime 重建（bootstrap 原因）
+- 20:28 首次 bootstrap/preflight 后继续修正：models/model/layers/hyperbolic_attention.py 锚点半径改为 log 参数化；models/test_CASA.py/models/test_data_pipeline.py、Run3 validate.py/prepare.py/un_one.py/pipeline.py/README 等修正；casa_transforms.py 增强报告区分 small/fallback/empty；train_CASA.py 补齐增强报告与 --resume 显式报错。同时发现旧远端 runtime 的 README/版本与当前源树不一致，且 prepare.py 旧逻辑会覆盖 bootstrap 的 manifest。
+- 已修正 prepare.py：对已 staged runtime 重算清单并保留 bootstrap 写入的 runtime_manifest.json，不再覆盖；本地 fallback 复制 models+Run3 脚本并使用与 bootstrap 相同的 protocol/base_commit/files/count schema。
+- 2026-12-19 20:50 本地重跑 models/test_CASA.py、models/test_data_pipeline.py、Run3 validate.py、prepare.py --fold-device cpu 全部通过；并发按 Run2 实测峰值配置为 DUAL_SLOTS=3（预留 ALL 10500 / WO_ATTN 10000 / WO_MCCD 10500 / BASE 9500 MiB，GPU1 预算 31583 MiB）。
+- 因此归档远端 Run3 旧预检（20:28）到 Run3/archive/preflight_20261219_2028/ 并重新 bootstrap/preflight；仅使用 GPU1，不触碰 GPU0 外部任务。
+## 2026-12-19 Run3 重新预检并启动 GPU1 三槽训练
+- 20:50 本地重跑通过：models/test_CASA.py、models/test_data_pipeline.py、Run3 validate.py、prepare.py --fold-device cpu；部署折叠一致性 ALL/WO_ATTN/WO_MCCD/BASE 最大差 2.384e-7/2.980e-7/2.831e-7/5.960e-8；本地 fallback manifest 与 bootstrap 同 schema（protocol/base_commit/files/count，28 文件完整 SHA-256）。
+- 20:51 旧远端 Run3 预检产物归档到 /home/yqwang/outputs/CASA-CD/CASA-DualStream/Run3/archive/preflight_20261219_2028/；重新 bootstrap.py：runtime 28 文件、bundle 122083 bytes、base_commit 31a7df5；20:52 远端 prepare.py --fold-device cuda 通过（仅 GPU1；readiness passed=true；slots=3；预留 ALL 10500 / WO_ATTN 10000 / WO_MCCD 10500 / BASE 9500 MiB；预检折叠最大差 4.172e-7、二值差 0；smoke 四臂通过）。
+- 20:52:55 在 GPU1 启动 pipeline.py（3 槽）；当前 active：ALL/LEVIR-CD-256、ALL/SYSU-CD-256、WO_ATTN/LEVIR-CD-256；GPU1 实测进程显存约 9.00–9.64 GiB/任务，GPU1 总占用约 28.3/32.6 GiB、利用率有负载；step/loss 正常推进，AUG-BRANCH 报告已按实际分支记录（small/fallback/empty/zoom/none）。仅使用 GPU1，GPU0 的无关外部进程未触碰。Run3 尚无正式 TEST RESULTS/指标，结束后按项目流程归档。
+
+## 2026-12-20 Run3 8/8 完成、GFLOPs 实测与归档
+- 服务器训练 2026-12-19 22:50:38 启动 → 2026-12-20 09:45:41 完成，GPU1 三槽并行，8/8 成功 failed=[]，总 10h55m；每任务仅 1 个完整 TEST RESULTS 块，部署折叠最大差 1.311e-6、二值差 0；`selection_split=val`、`independent_test=true`、test 主阈值 0.5。
+- 正式 F1（LEVIR / SYSU）：ALL 90.35 / 82.30，WO_ATTN 90.25 / 82.26，WO_MCCD 90.43 / 80.48，BASE 90.16 / 81.16。SYSU ALL 最高，ALL−WO_ATTN +0.039、ALL−WO_MCCD +1.821、ALL−BASE +1.145 pp；LEVIR ALL 90.35 低于 Run2 ALL 90.59，未过预设门槛；单 seed 无显著性与 WHU/CDD 端到端结果。
+- 部署 GFLOPs（fvcore 支持算子口径、1 MAC=1 FLOP、服务器 GPU1）：ALL 0.9566、WO_ATTN 0.9423、WO_MCCD 0.9640、BASE 0.8781。训练/部署参数：ALL 与 WO_MCCD 1.993124/1.955480、WO_ATTN 1.988943/1.951364、BASE 1.953740/1.916161。
+- 归档：xlsx 565 行（564 条正式数据，含 Run3 8 行与 FLOPs 回填）；Run3 TXT 快照（14 个源码文件 + 564 行指标）已更新；根 README、models/README、train_scripts/CASA-DualStream/Run3/README、Run3 方案 §7/§8、AGENTS.md §0 已同步；本轮代码/文档/快照提交并推送 GitHub。
