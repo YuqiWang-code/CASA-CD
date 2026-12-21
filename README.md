@@ -1,6 +1,6 @@
 # CASA-CD
 
-普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前主线是 CASA-DualStream / Run4**（协议 `casa_dualstream_run4_v1`：按能量半径归一化的 MCCD-GP 分组残差传播与 3×3 depthwise 对齐、GHPA-R4 稳定测地内容分数/等半径双曲锚点/局部能量正负证据展开、AdamW、SYSU EMA、分库深监督与互斥增强；`--arm {ALL,WO_ATTN,WO_MCCD,BASE}`）。`models/` 只保留 Run4 工作树；Run4 四臂 × LEVIR/SYSU 共 8 个任务已于 2026-12-21 09:46（UTC+8）在服务器 GPU1 全部完成（seed 2334，`selection_split=val`、`independent_test=true`，test 主阈值 0.5）：**LEVIR 四臂 F1 90.66%–90.82%（ALL 名义最高 90.82%，极差 0.16 pp），SYSU WO_ATTN 名义最高 81.29%、ALL 80.51%（ALL−WO_ATTN −0.777 pp、ALL−BASE −0.613 pp）；ALL 经 val 选择的 0.75 外部证据系数校准后的 test F1 为 80.82%，仍低于 WO_ATTN/BASE，本轮不支持 Run4 结构在 SYSU 有正收益。** 上一轮主线 Run3（`casa_dualstream_run3_v1`，8/8 完成并归档）见下文；Run2（`casa_dualstream_run2_v1`）、Run1（`casa_dualstream_run1_v1`）均为历史归档。
+普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前 `models/` 工作树已更新为 CASA-DualStream / Run5**（协议 `casa_dualstream_run5_v1`：四臂 `ALL/R4_SUP/TIED/WO_ATTN`，均保留 MCCD-GP 与 DCR；Run5 联合双曲注意力、两库 EMA/SYSU 前景裁剪等已实现并通过本地单测/审计/CPU 预检，**尚未上传服务器、尚未正式训练、无 Run5 指标**；见 [Run5 方案](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md) 与 [Run5 README](train_scripts/CASA-DualStream/Run5/README.md)）。**最近完成的正式主线为 Run4**（协议 `casa_dualstream_run4_v1`，代码与快照保存在 git 历史及归档中；按能量半径归一化的 MCCD-GP 分组残差传播与 3×3 depthwise 对齐、GHPA-R4 稳定测地内容分数/等半径双曲锚点/局部能量正负证据展开、AdamW、SYSU EMA、分库深监督与互斥增强；`--arm {ALL,WO_ATTN,WO_MCCD,BASE}`）。Run4 四臂 × LEVIR/SYSU 共 8 个任务已于 2026-12-21 09:46（UTC+8）在服务器 GPU1 全部完成（seed 2334，`selection_split=val`、`independent_test=true`，test 主阈值 0.5）：**LEVIR 四臂 F1 90.66%–90.82%（ALL 名义最高 90.82%，极差 0.16 pp），SYSU WO_ATTN 名义最高 81.29%、ALL 80.51%（ALL−WO_ATTN −0.777 pp、ALL−BASE −0.613 pp）；ALL 经 val 选择的 0.75 外部证据系数校准后的 test F1 为 80.82%，仍低于 WO_ATTN/BASE，本轮不支持 Run4 结构在 SYSU 有正收益。** 更早主线 Run3（`casa_dualstream_run3_v1`，8/8 完成并归档）见下文；Run2（`casa_dualstream_run2_v1`）、Run1（`casa_dualstream_run1_v1`）均为历史归档。
 
 CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)，其 `train_scripts/`、`tools/` 目录仅作归档，不能对当前 `models/` 直接运行（模型需从 `392f2db` 取回）。
 
@@ -16,8 +16,8 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 | 内容 | 位置 |
 |---|---|
-| 主线模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前仅保留 Run4 工作树，见 [models/README.md](models/README.md) 与 [Run4 方案](docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)） |
-| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run4/](train_scripts/CASA-DualStream/Run4/)（当前）、[train_scripts/CASA-DualStream/Run3/](train_scripts/CASA-DualStream/Run3/)（上一轮归档）、[train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（历史归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
+| 当前模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前仅保留 Run5 工作树，见 [models/README.md](models/README.md) 与 [Run5 方案](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)；尚未上机训练） |
+| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run5/](train_scripts/CASA-DualStream/Run5/)（当前待训练）、[train_scripts/CASA-DualStream/Run4/](train_scripts/CASA-DualStream/Run4/)（最近完成归档）、[train_scripts/CASA-DualStream/Run3/](train_scripts/CASA-DualStream/Run3/)、[train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（历史归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
 | 服务器与环境 | [.codex/STATE.md](.codex/STATE.md)、[.codex/SERVER.md](.codex/SERVER.md)、`.codex/status.py` |
 | 指标、曲线、冻结源码 | `outputs/<tag>/<Run>/`，[指标表](docs/experiment_metrics.xlsx)、[TXT 快照](docs/temporary/) |
 | 下载 / 汇表 / 导出工具 | [tools/](tools/) |
@@ -25,7 +25,7 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 代码仓库 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器 RSML-3。工作约定见 [AGENTS.md](AGENTS.md)。
 
-## 当前主线：CASA-DualStream / Run4（已完成，2026-12-21）
+## 最近完成主线：CASA-DualStream / Run4（已完成，2026-12-21；当前工作树已切到 Run5）
 
 - 设计与实现边界见 [DualStream_Run4_四库分析与重构方案.md](docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)（§10 为正式结果与结论）；源码说明见 [models/README.md](models/README.md)，完整指标/模型快照归档为 [Run4 TXT 快照](docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt) 与 [docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)。实验脚本与运行说明在 [train_scripts/CASA-DualStream/Run4/](train_scripts/CASA-DualStream/Run4/)。
 - 模型：MobileNetV2 四尺度特征 → MCCD-GP 能量半径归一化门控残差传播（S2/S3 两个独立 32 通道 RMSNorm 组后乘局部半径；S4 使用联合半径；`WO_MCCD` 退化为普通均值/差分与普通传播且注意力半径恒为 1）→ 可关闭的 GHPA-R4（`G(H)=0.5·acosh(H)²` 稳定测地内容分数、等半径锚点与每尺度可学投影尺度、正负证据分离输出 `e=0.75e0+0.25(2δ−1)T`、四尺度等权证据残差，模型默认只算当前证据、仅 `ALL` 校准评估显式计算对照）→ `DualStreamFusion` → DCR。`BASE` 仅 `EncoderFusion` + DCR；`WO_ATTN` 关闭注意力并移除 guide/evidence 辅助损失。

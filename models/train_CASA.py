@@ -1,15 +1,17 @@
-"""Training script for CASA-DualStream Run4.
+"""Training script for CASA-DualStream Run5.
 
-Four clean arms are selected with ``--arm``:
-  ALL     : MCCD-GP energy decomposition + GHPA-R4 + fusion + DCR
-  WO_ATTN : MCCD-GP energy decomposition + fusion + DCR (attention disabled)
-  WO_MCCD : plain decomposition + GHPA-R4 + fusion + DCR (MCCD disabled)
-  BASE    : encoder concat fusion + DCR (no DualStream)
+Four arms are selected with ``--arm``:
+  WO_ATTN : MCCD-GP decomposition + fusion + DCR (no attention or guide)
+  R4_SUP  : MCCD-GP + Run4 GHPA-R4 paired attention + fusion + DCR
+  TIED    : MCCD-GP + Run5 joint attention with tied prototype radius + fusion + DCR
+  ALL     : MCCD-GP + Run5 joint attention with free prototype coordinates + fusion + DCR
 
-Run4 keeps the Run3 DCR decoder and multi-scale main head.  The training
-recipe is dataset-specific: the data augmentation, encoder learning-rate
-multiplier, deep-supervision weights and SYSU-only EMA are all resolved from
-the dataset directory name and recorded in the manifest.
+Run5 keeps the shared MobileNetV2 encoder, MCCD-GP decomposition and
+difference propagation, DualStreamFusion and DCR decoder.  The training recipe
+uses AdamW, EMA on both datasets, dataset-specific encoder learning-rate
+multipliers and deep-supervision weights, and the Run5 augmentation table.
+The independent evidence classifier/calibration path from Run4 is removed;
+the fused primary output and raw z0 head are both supervised directly.
 """
 import argparse
 import copy
@@ -32,13 +34,16 @@ from model.casa_net import ARMS, CASANet
 from model.metric_tool import ConfuseMatrixMeter
 from operating_point import ThresholdCounts
 
-PROTOCOL = "casa_dualstream_run4_v1"
+PROTOCOL = "casa_dualstream_run5_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
-EVIDENCE_OBJECTIVE = "four_scale_energy_evidence_bce_dice"
+SEGMENTATION_OBJECTIVE = "primary_fused_08_z0_02_bce_dice_plus_deep_scales"
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 BASE_LR = 5e-4
 EMA_DECAY = 0.997
 EMA_START_STEP = 200
+FUSED_PRIMARY_FRACTION = 0.8
+RAW_PRIMARY_FRACTION = 0.2
+THRESHOLD_GRID = dict(start=0.10, stop=0.70, step=0.005, points=121)
 MEAN = [0.485, 0.456, 0.406] * 2
 STD = [0.229, 0.224, 0.225] * 2
 
@@ -61,7 +66,8 @@ ENCODER_LR_MULT = {
     "SYSU-CD-256": 0.25,
     "LEVIR-CD-256": 1.0,
 }
-MAIN_DS_WEIGHT_KEYS = ("z1_primary", "z2", "z3", "z4")
+MAIN_DS_WEIGHT_KEYS_FUSED = ("z1_fused", "z0_raw", "z2", "z3", "z4")
+MAIN_DS_WEIGHT_KEYS_PLAIN = ("z0", "z2", "z3", "z4")
 CROP_BRANCH_KEYS = transforms.CROP_BRANCH_KEYS
 PHOTO_BRANCH_KEYS = transforms.PHOTO_BRANCH_KEYS
 
@@ -71,59 +77,68 @@ def resolve_dataset_name(root):
     name = Path(root).name
     if name not in DATA_PROTOCOL:
         raise ValueError(
-            f"unsupported dataset for Run4: {name!r}; "
+            f"unsupported dataset for Run5: {name!r}; "
             f"expected one of {tuple(DATA_PROTOCOL)}")
     return name
 
 
-def loss_function(outputs, target, weights=None):
-    """Deep supervision over four scales: weighted BCE + (1 - Dice) per scale."""
+def binary_segmentation_loss(logits, target):
+    """BCEWithLogits + (1 - soft Dice), computed at label resolution."""
+    probability = logits.sigmoid()
+    intersection = (probability * target).sum()
+    dice = (2 * intersection + 1e-5) / (
+        probability.sum() + target.sum() + 1e-5)
+    return F.binary_cross_entropy_with_logits(logits, target) + 1 - dice
+
+
+def loss_function(outputs, target, weights=None, z0=None):
+    """Run5 deep-supervision segmentation loss.
+
+    For attention arms, the highest-resolution weight ``w1`` is split
+    0.8/0.2 between the fused output ``z1`` and the raw primary head ``z0``:
+        w1 * (0.8 B(z1, Y) + 0.2 B(z0, Y)) + sum_{s=2..4} w_s B(z_s, Y).
+    For WO_ATTN, ``z0`` is not passed and the loss is the original single
+    ``w1 B(z0, Y)`` term so it reduces exactly to four-scale supervision.
+    """
     if weights is None:
         weights = (1.0, 1.0, 1.0, 1.0)
     weights = tuple(float(value) for value in weights)
-    if len(weights) != len(outputs):
+    if len(weights) != len(outputs) or len(weights) != 4:
         raise ValueError("deep-supervision weights must match four outputs")
-    loss = target.new_zeros(())
-    for logits, weight in zip(outputs, weights):
-        output = logits.sigmoid()
-        intersection = (output * target).sum()
-        dice = (2 * intersection + 1e-5) / (output.sum() + target.sum() + 1e-5)
-        loss = loss + weight * (
-            F.binary_cross_entropy_with_logits(logits, target) + 1 - dice)
-    return loss
+    if z0 is None:
+        total = weights[0] * binary_segmentation_loss(outputs[0], target)
+    else:
+        total = weights[0] * (
+            FUSED_PRIMARY_FRACTION * binary_segmentation_loss(outputs[0], target)
+            + RAW_PRIMARY_FRACTION * binary_segmentation_loss(z0, target))
+    for logits, weight in zip(outputs[1:], weights[1:]):
+        total = total + weight * binary_segmentation_loss(logits, target)
+    return total
 
 
 def guide_loss(logits, target):
+    """Sum of area-downsampled BCE over the four training guide scales."""
+    if not logits:
+        return target.new_zeros(())
     return sum(F.binary_cross_entropy_with_logits(
         z, F.adaptive_avg_pool2d(target, z.shape[-2:])) for z in logits)
 
 
-def evidence_loss(logits, target):
-    """Four-scale evidence BCE + soft Dice on area-downsampled labels."""
-    if not logits:
-        return target.new_zeros(())
-    total = target.new_zeros(())
-    for z in logits:
-        y = F.adaptive_avg_pool2d(target, z.shape[-2:])
-        probability = z.sigmoid()
-        intersection = (probability * y).sum()
-        dice = (2 * intersection + 1e-5) / (
-            probability.sum() + y.sum() + 1e-5)
-        total = total + F.binary_cross_entropy_with_logits(z, y) + 1 - dice
-    return total / len(logits)
+def training_losses(outputs, auxiliary, target, weights, guide_weight=0.1):
+    """Return (total, segmentation, raw_guide).
 
-
-def training_losses(outputs, auxiliary, target, weights, ds_weights=None):
-    primary = loss_function(outputs, target, ds_weights)
-    auxiliary_loss = outputs[0].new_zeros(())
-    if "guide_logits" in auxiliary:
-        auxiliary_loss = auxiliary_loss + weights.get(
-            "guide", 0.0) * guide_loss(auxiliary["guide_logits"], target)
-    if "evidence_logits" in auxiliary:
-        auxiliary_loss = auxiliary_loss + weights.get(
-            "evidence", 0.0) * evidence_loss(
-                auxiliary["evidence_logits"], target)
-    return primary + auxiliary_loss, primary, auxiliary_loss
+    ``total = segmentation + guide_weight * raw_guide``.  Attention arms add
+    0.8/0.2 supervision on z1/z0 and the guide term; WO_ATTN has neither
+    ``z0`` nor ``guide_logits`` in its auxiliary mapping.  There is no
+    independent evidence-classification loss in Run5.
+    """
+    z0 = auxiliary.get("z0") if auxiliary else None
+    segmentation = loss_function(outputs, target, weights, z0=z0)
+    guide = (guide_loss(auxiliary["guide_logits"], target)
+             if auxiliary and "guide_logits" in auxiliary
+             else target.new_zeros(()))
+    total = segmentation + float(guide_weight) * guide
+    return total, segmentation, guide
 
 
 def learning_rate(base, step, total):
@@ -320,7 +335,7 @@ def _validated_counts(source, keys, name, samples):
 
 def write_augmentation_report(path, counts, samples, dataset_name):
     if dataset_name not in DATA_PROTOCOL:
-        raise ValueError(f"unsupported dataset for Run4 report: {dataset_name!r}")
+        raise ValueError(f"unsupported dataset for Run5 report: {dataset_name!r}")
     samples = int(samples)
     if samples < 0:
         raise ValueError("augmentation sample count must be non-negative")
@@ -387,7 +402,7 @@ def write_augmentation_report(path, counts, samples, dataset_name):
 
 def read_augmentation_report(path, dataset_name):
     if dataset_name not in DATA_PROTOCOL:
-        raise ValueError(f"unsupported dataset for Run4 report: {dataset_name!r}")
+        raise ValueError(f"unsupported dataset for Run5 report: {dataset_name!r}")
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("protocol") != PROTOCOL:
         raise RuntimeError("augmentation report protocol differs from current run")
@@ -513,224 +528,153 @@ def read_checkpoint_elapsed(checkpoint):
     return elapsed
 
 
-def calibration_decision_path(output_dir, dataset_name):
-    """Canonical ALL validation-selection record for one dataset."""
-    return Path(output_dir).resolve().parents[1] / "ALL" / dataset_name / (
-        "calibration_decision.json")
-
-
-def write_calibration_decision(path, decision):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(decision, indent=2), encoding="utf-8")
-    tmp.replace(path)
-
-
-def load_all_calibration_decision(path, dataset_name, seed):
-    """Load ALL's completed val calibration decision for WO_MCCD inheritance."""
-    path = Path(path)
-    if not path.is_file():
-        raise RuntimeError(f"WO_MCCD requires completed ALL calibration decision: {path}")
-    try:
-        decision = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise RuntimeError(
-            f"invalid ALL calibration decision {path}: {error}") from error
-    if not isinstance(decision, dict):
-        raise RuntimeError(f"invalid ALL calibration decision {path}: not a mapping")
-    try:
-        if decision.get("protocol") != PROTOCOL:
-            raise ValueError("protocol mismatch")
-        if decision.get("dataset_name") != dataset_name:
-            raise ValueError("dataset mismatch")
-        if decision.get("arm") != "ALL":
-            raise ValueError("source arm must be ALL")
-        source_seed = int(decision["seed"])
-        if source_seed != int(seed):
-            raise ValueError("seed mismatch")
-        if decision.get("split") != "val":
-            raise ValueError("calibration split must be val")
-        scale = float(decision["external_scale"])
-        if min(abs(scale - 0.75), abs(scale - 1.0)) > 1e-9:
-            raise ValueError("external_scale must be 0.75 or 1.0")
-        scale = 0.75 if abs(scale - 0.75) <= 1e-9 else 1.0
-        primary_f1 = float(decision["primary_val_f1"])
-        candidate_f1 = float(decision["candidate_val_f1"])
-        if not math.isfinite(primary_f1) or not math.isfinite(candidate_f1):
-            raise ValueError("non-finite validation F1")
-        strictly_better = decision["strictly_better"]
-        if not isinstance(strictly_better, bool):
-            raise TypeError("strictly_better must be boolean")
-        if strictly_better != (candidate_f1 > primary_f1):
-            raise ValueError("strictly_better is inconsistent with validation F1")
-        if (scale == 0.75) != strictly_better:
-            raise ValueError("external_scale is inconsistent with strictly_better")
-        if abs(float(decision["coefficient_primary"]) - 1.0) > 1e-9:
-            raise ValueError("primary coefficient must be 1.0")
-        if abs(float(decision["coefficient_candidate"]) - 0.75) > 1e-9:
-            raise ValueError("candidate coefficient must be 0.75")
-    except (KeyError, TypeError, ValueError) as error:
-        raise RuntimeError(
-            f"invalid ALL calibration decision {path}: {error}") from error
-    normalized = dict(decision)
-    normalized["external_scale"] = scale
-    normalized["primary_val_f1"] = primary_f1
-    normalized["candidate_val_f1"] = candidate_f1
-    return normalized
-
-
 def build_module_config(arm):
-    """Describe the implemented Run4 module wiring for manifests and docs."""
-    uses_mccd = arm in ("ALL", "WO_ATTN")
-    uses_attention = arm in ("ALL", "WO_MCCD")
-    uses_dualstream = arm != "BASE"
-    if not uses_dualstream:
-        return dict(
-            enabled=False,
-            mccd_enabled=False,
-            decomposition_s1_s4="not applicable: BASE uses encoder fusion",
-            decomposition_s2_s3="not applicable: BASE uses encoder fusion",
-            coefficients="not applicable: BASE uses encoder fusion",
-            energy="not applicable: BASE uses encoder fusion",
-            difference_propagation="not applicable: BASE uses encoder fusion",
-            decomposition_params=0,
-            propagation_params=None,
-            fusion="not applicable: BASE uses EncoderFusion(60416 params)",
-            attention=None,
-        )
-    if uses_mccd:
-        decomposition_s1_s4 = (
+    """Describe the implemented Run5 module wiring for manifests and docs."""
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm: {arm!r}")
+    uses_attention = arm != "WO_ATTN"
+    uses_joint = arm in ("TIED", "ALL")
+    common = dict(
+        enabled=True,
+        mccd_enabled=True,
+        decomposition_s1_s4=(
             "S1/S4 plain projections; S1 M/D local RMSNorm (no radius); "
             "S4 M local and D4 = r * RMSNorm(proj_d(d)) using the combined "
-            "energy radius r; S2/S3 grouped MCCD")
-        decomposition_s2_s3 = (
+            "energy radius r; S2/S3 grouped MCCD"),
+        decomposition_s2_s3=(
             "MCCD grouped 2x32: M=N_m([W_C C; W_R R]); "
             "D_local=[r_d*N_sign(W_d d), r_p*N_mag(W_p p)] with two independent "
             "32-ch RMSNorm groups; each group reuses one 32-ch half of the "
             "64-ch difference RMSNorm gain and multiplies its own radius; "
-            "content norm is a single 64-ch RMSNorm")
-        coefficients = (
+            "content norm is a single 64-ch RMSNorm"),
+        coefficients=(
             "m=(a+b)/2, d=a-b, p=|a|-|b|, "
-            "C=sgn(m)relu(|m|-|d|/2), R=m-C")
-        energy = (
+            "C=sgn(m)relu(|m|-|d|/2), R=m-C"),
+        energy=(
             "S=mean_c(a^2+b^2); group radii "
             "r_d=sqrt(2/C)*||d||/sqrt(S+1e-6), "
             "r_p=sqrt(2/C)*||p||/sqrt(S+1e-6) for S2/S3 local difference groups; "
             "shared attention radius "
             "r=sqrt((||d||^2+||p||^2)/(C*(S+1e-6))) for S2/S3/S4; "
-            "S4 local D4 uses the same r; S1 attention radius 1.0")
-        difference_propagation = (
+            "S4 local D4 uses the same r; S1 attention radius 1.0"),
+        difference_propagation=(
             "for S3/S2/S1: T_s = D_s_local + sigmoid(theta_s)*DWConv3x3_s("
             "Up_bilinear(D_{s+1})); D_s = r_s*RMSNorm_s(T_s) for S2/S3 and "
             "D_1 = RMSNorm_1(T_1) (RMSNorm applied before multiplying by r_s); "
-            "S4 local only; M local only; gates init 0.25/0.45/0.80")
-    else:
-        decomposition_s1_s4 = (
-            "S1-S4 plain mean/difference projections with RMSNorm; no energy "
-            "radii; M/D local outputs (MCCD disabled)")
-        decomposition_s2_s3 = (
-            "plain mean/difference projection + RMSNorm; no grouped MCCD "
-            "(MCCD disabled)")
-        coefficients = "MCCD disabled; plain m=(a+b)/2, d=a-b"
-        energy = "MCCD disabled: no energy radii; attention radius 1.0 at every scale"
-        difference_propagation = (
-            "for S3/S2/S1: T_s = D_s_local + sigmoid(theta_s)*DWConv3x3_s("
-            "Up_bilinear(D_{s+1})); D_s = RMSNorm_s(T_s); S4 local only; "
-            "M local only; gates init 0.25/0.45/0.80; attention radius 1.0")
-    return dict(
-        enabled=True,
-        mccd_enabled=uses_mccd,
-        decomposition_s1_s4=decomposition_s1_s4,
-        decomposition_s2_s3=decomposition_s2_s3,
-        coefficients=coefficients,
-        energy=energy,
-        difference_propagation=difference_propagation,
+            "S4 local only; M local only; gates init 0.25/0.45/0.80; "
+            "MCCD-GP always enabled for Run5"),
         decomposition_params=62851,
         propagation_params=dict(gates=3, norms=192, alignment=1728),
         fusion="per-scale Conv2d(128,64,1,bias=False); params=32768",
-        attention=dict(
+        decoder=dict(name="DCR", only_decoder=True, deploy_foldable=True),
+    )
+    if not uses_attention:
+        common.update(
+            attention=None,
+            evidence_objective=None,
+            guide_objective=None,
+            objective=dict(
+                segmentation="four-scale BCE+Dice with weight "
+                            "(z0, z2, z3, z4) on WO_ATTN",
+                evidence="removed: no attention evidence path",
+                guide="removed: no guide head on WO_ATTN",
+            ),
+        )
+        return common
+    if arm == "R4_SUP":
+        attention = dict(
+            type="HyperbolicPairedAttention",
+            name="GHPA-R4 paired",
             channels=64, dim=16, groups=8, scales=4, temperature=0.16,
             share_projections_across_scales=True, projection_bias=False,
             norms="8x RMSNorm(64) (M and D per scale)",
             anchor_shape=[4, 8, 3, 16],
             anchor_init="N(0, 1/16) (variance 1/16; std 0.25)",
-            anchor_radius="rho_s=exp(anchor_log_radius_s), init rho=1.0; "
-                          "directions normalized before lift",
+            anchor_radius="one shared learned log-radius per scale "
+                          "(anchor_log_radius), init rho=1.0; directions "
+                          "normalized before lift",
             query_scale="v=|W_D(D)|*exp(proj_log_scale[1])*r_att; "
                         "u=W_M(M)*exp(proj_log_scale[0])",
             projection_log_scale=dict(shape=[4, 2], init=0.25),
             content="A_k=0.5*acosh(1+max(H(Q,K)-1,0))^2; "
                     "x<1e-4 uses x-x^2/6; logits=-A_k/0.16",
             contrast="(H^- - H^+)/(H^- + H^+)",
-            affine="v_g=exp(gamma_s)*contrast_g+bias_s (per group)",
+            affine="v_g=exp(evidence_log_scale_s)*contrast_g+evidence_bias_s",
             evidence="V+=sum_g pi_g [v_g]+, V-=sum_g pi_g [-v_g]+, "
                      "e0=V+-V-, T=V++V-, delta=r_att^2/2, "
                      "e=0.75*e0+0.25*(2*delta-1)*T",
             evidence_average="equal mean of four bilinear-upsampled scales",
             fusion="z=z0+mean_s(Up(e_s)); no centering, no detach",
-            evidence_objective=EVIDENCE_OBJECTIVE,
-            guide_objective=GUIDE_OBJECTIVE,
-            guide_input="abs(norm_d(D))",
-            guide_removed_in_deploy=True,
-            trainable_params=4181,
-            deploy_params_without_guide=4116,
-        ) if uses_attention else None,
+            guide_input="abs(norm_d(D))", guide_removed_in_deploy=True,
+            trainable_params=4181, deploy_params_without_guide=4116,
+            tied_radius=False, retrieval="paired R4 geometry",
+        )
+    elif arm == "TIED":
+        attention = dict(
+            type="HyperbolicJointAttention",
+            name="GHPA-Run5 joint tied radius",
+            channels=64, dim=16, groups=8, scales=4,
+            share_projections_across_scales=True, projection_bias=False,
+            norms="8x RMSNorm(64) (M and D per scale)",
+            prototype_shape=[4, 8, 3, 16],
+            content_keys="free spatial coordinates shape [4,8,16]; "
+                         "normalized to unit direction at initialization",
+            difference_prototypes="free directions normalized each forward; "
+                                  "positive and negative share one log-radius "
+                                  "per (scale, group) shape [4,8], init 0",
+            prototype_init="N(0, 1/16) normalized at initialization",
+            query_scale="v=|W_D(D)|*exp(proj_log_scale[1])*r_att; "
+                        "u=W_M(M)*exp(proj_log_scale[0])",
+            projection_log_scale=dict(shape=[4, 2], init=0.25),
+            matching="m_g=H(Q,K_g), h_g^±=H(X,P_g^±), "
+                     "m,h clamped to at least 1",
+            normalized_readout="Z=1+sum_g(1/(m_g h_g^+)+1/(m_g h_g^-)); "
+                               "e_s=4*sum_g(1/(m_g h_g^+)-1/(m_g h_g^-))/Z",
+            evidence_values=dict(positive=4.0, negative=-4.0, neutral=0.0),
+            evidence_average="equal mean of four bilinear-upsampled scales",
+            fusion="z=z0+mean_s(Up(e_s)); no centering, no detach",
+            guide_input="abs(norm_d(D))", guide_removed_in_deploy=True,
+            trainable_params=4201, deploy_params_without_guide=4136,
+            tied_radius=True, retrieval="17-way joint softmax equivalent",
+        )
+    else:  # ALL
+        attention = dict(
+            type="HyperbolicJointAttention",
+            name="GHPA-Run5 joint free coordinates",
+            channels=64, dim=16, groups=8, scales=4,
+            share_projections_across_scales=True, projection_bias=False,
+            norms="8x RMSNorm(64) (M and D per scale)",
+            prototype_shape=[4, 8, 3, 16],
+            prototypes="all positive/negative/negative spatial coordinates "
+                       "free shape [4,8,3,16]; directions and radii optimized "
+                       "jointly",
+            prototype_init="N(0, 1/16) normalized at initialization",
+            query_scale="v=|W_D(D)|*exp(proj_log_scale[1])*r_att; "
+                        "u=W_M(M)*exp(proj_log_scale[0])",
+            projection_log_scale=dict(shape=[4, 2], init=0.25),
+            matching="m_g=H(Q,K_g), h_g^±=H(X,P_g^±), "
+                     "m,h clamped to at least 1",
+            normalized_readout="Z=1+sum_g(1/(m_g h_g^+)+1/(m_g h_g^-)); "
+                               "e_s=4*sum_g(1/(m_g h_g^+)-1/(m_g h_g^-))/Z",
+            evidence_values=dict(positive=4.0, negative=-4.0, neutral=0.0),
+            evidence_average="equal mean of four bilinear-upsampled scales",
+            fusion="z=z0+mean_s(Up(e_s)); no centering, no detach",
+            guide_input="abs(norm_d(D))", guide_removed_in_deploy=True,
+            trainable_params=4169, deploy_params_without_guide=4104,
+            tied_radius=False, retrieval="17-way joint softmax equivalent",
+        )
+    common.update(
+        attention=attention,
+        evidence_objective=None,
+        guide_objective=GUIDE_OBJECTIVE,
+        objective=dict(
+            segmentation="w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+sum_{s=2..4} w_s*B(z_s,Y), "
+                         "where B=BCEWithLogits+1-Dice",
+            guide="0.1 * sum_s BCE(guide_s, avgpool(Y))",
+            evidence="removed: no independent evidence-classifier loss",
+        ),
     )
-
-
-def build_all_calibration(dataset_name, seed, variant_scores):
-    """ALL's one-time val calibration record and portable decision file."""
-    variant_names = ("primary", "primary_075", "control",
-                     "control_075", "net")
-    primary_val_f1 = float(variant_scores["primary"]["F1"])
-    calibrated_val_f1 = float(variant_scores["primary_075"]["F1"])
-    strictly_better = bool(calibrated_val_f1 > primary_val_f1)
-    external_scale = 0.75 if strictly_better else 1.0
-    rule = ("choose external 0.75 only if val F1 strictly greater than "
-            "coefficient 1.0; training always uses coefficient 1.0")
-    record = dict(
-        split="val", coefficient_primary=1.0,
-        coefficient_candidate=0.75, external_scale=external_scale,
-        strictly_better=strictly_better,
-        primary_val_f1=primary_val_f1,
-        candidate_val_f1=calibrated_val_f1,
-        variant_f1={name: float(variant_scores[name]["F1"])
-                    for name in variant_names},
-        variant_metrics=variant_scores,
-        strategy="ALL selected internally on val",
-        rule=rule,
-    )
-    decision = dict(
-        protocol=PROTOCOL, dataset_name=dataset_name, seed=int(seed),
-        arm="ALL", split="val",
-        coefficient_primary=1.0, coefficient_candidate=0.75,
-        external_scale=external_scale, strictly_better=strictly_better,
-        primary_val_f1=primary_val_f1,
-        candidate_val_f1=calibrated_val_f1,
-        variant_f1=record["variant_f1"],
-        strategy=record["strategy"],
-        rule=rule,
-    )
-    return record, decision
-
-
-def inherited_calibration_record(decision, path):
-    """WO_MCCD record: copy ALL's external scale without local reselection."""
-    return dict(
-        split="val",
-        coefficient_primary=float(decision["coefficient_primary"]),
-        coefficient_candidate=float(decision["coefficient_candidate"]),
-        external_scale=float(decision["external_scale"]),
-        strictly_better=bool(decision["strictly_better"]),
-        primary_val_f1=float(decision["primary_val_f1"]),
-        candidate_val_f1=float(decision["candidate_val_f1"]),
-        variant_f1=None, variant_metrics=None,
-        source_arm="ALL", source_decision=str(path),
-        strategy="inherited from same-dataset ALL validation decision",
-        rule="WO_MCCD inherits ALL's external_scale for the same dataset "
-             "and seed; no local primary_075/primary comparison",
-    )
+    return common
 
 
 class BranchTrackedDataset(Dataset):
@@ -763,7 +707,7 @@ def make_loader(root, split, batch_size=32, workers=1, seed=2333,
     if dataset_name is None:
         dataset_name = resolve_dataset_name(root)
     if dataset_name not in DATA_PROTOCOL:
-        raise ValueError(f"unsupported dataset for Run4 loader: {dataset_name!r}")
+        raise ValueError(f"unsupported dataset for Run5 loader: {dataset_name!r}")
     operations = [transforms.Scale(256, 256)]
     crop_branch = photo_branch = None
     if split == "train":
@@ -796,23 +740,6 @@ def make_loader(root, split, batch_size=32, workers=1, seed=2333,
         collate_fn=branch_collate if track_branches else None)
 
 
-def evidence_variant_logits(logits, auxiliary, name):
-    if name == "primary":
-        return logits[0]
-    if "z0" not in auxiliary or "evidence_mean" not in auxiliary:
-        raise KeyError(f"evidence variant {name!r} requires an attention arm")
-    z0 = auxiliary["z0"]
-    if name == "primary_075":
-        return z0 + 0.75 * auxiliary["evidence_mean"]
-    if name == "control":
-        return z0 + auxiliary["evidence_control_mean"]
-    if name == "control_075":
-        return z0 + 0.75 * auxiliary["evidence_control_mean"]
-    if name == "net":
-        return z0 + auxiliary["evidence_net_mean"]
-    raise ValueError(f"unknown evidence variant: {name!r}")
-
-
 @torch.no_grad()
 def evaluate(model, loader, device, operating_point=None, per_image=False,
              loss_weights=None):
@@ -821,10 +748,11 @@ def evaluate(model, loader, device, operating_point=None, per_image=False,
     losses, rows = [], []
     for image, target in loader:
         image, target = image.to(device).float(), target.to(device).float()
-        logits, _ = model(image[:, :3], image[:, 3:], return_aux=True)
+        logits, auxiliary = model(image[:, :3], image[:, 3:], return_aux=True)
         if not all(torch.isfinite(x).all() for x in logits):
             raise FloatingPointError("non-finite evaluation prediction")
-        losses.append(float(loss_function(logits, target, loss_weights)))
+        losses.append(float(loss_function(
+            logits, target, loss_weights, z0=auxiliary.get("z0"))))
         prediction = logits[0] > 0
         meter.update_cm(pr=prediction.long().cpu().numpy(), gt=target.cpu().numpy())
         if operating_point is not None:
@@ -841,76 +769,31 @@ def evaluate(model, loader, device, operating_point=None, per_image=False,
 
 
 @torch.no_grad()
-def evaluate_variants(model, loader, device, variants):
-    """Evaluate multiple evidence combinations from a single forward pass."""
+def evaluate_test_once(model, loader, device, loss_weights=None,
+                       operating_point=None):
+    """Single test pass at the fixed threshold 0.5; no calibration path."""
     model.eval()
-    meters = {name: ConfuseMatrixMeter(n_class=2) for name in variants}
-    for image, target in loader:
-        image, target = image.to(device).float(), target.to(device).float()
-        logits, auxiliary = model(
-            image[:, :3], image[:, 3:], return_aux=True, return_controls=True)
-        if not all(torch.isfinite(x).all() for x in logits):
-            raise FloatingPointError("non-finite variant prediction")
-        target_np = target.cpu().numpy()
-        for name in variants:
-            z = evidence_variant_logits(logits, auxiliary, name)
-            if not torch.isfinite(z).all():
-                raise FloatingPointError(f"non-finite evidence variant: {name}")
-            prediction = (z > 0).long().cpu().numpy()
-            meters[name].update_cm(pr=prediction, gt=target_np)
-    return {name: meter.get_scores() for name, meter in meters.items()}
-
-
-@torch.no_grad()
-def evaluate_test_once(model, loader, device, external_scale=None,
-                       loss_weights=None, operating_point=None):
-    """One test pass for primary and calibrated evidence (same forward)."""
-    model.eval()
-    primary_meter = ConfuseMatrixMeter(n_class=2)
-    calibrated_meter = (ConfuseMatrixMeter(n_class=2)
-                        if external_scale is not None else None)
-    losses, rows, calibrated_rows = [], [], []
+    meter = ConfuseMatrixMeter(n_class=2)
+    losses, rows = [], []
     for image, target in loader:
         image, target = image.to(device).float(), target.to(device).float()
         logits, auxiliary = model(image[:, :3], image[:, 3:], return_aux=True)
         if not all(torch.isfinite(x).all() for x in logits):
             raise FloatingPointError("non-finite test prediction")
-        losses.append(float(loss_function(logits, target, loss_weights)))
-        primary = logits[0]
-        primary_prediction = primary > 0
-        primary_meter.update_cm(
-            pr=primary_prediction.long().cpu().numpy(), gt=target.cpu().numpy())
+        losses.append(float(loss_function(
+            logits, target, loss_weights, z0=auxiliary.get("z0"))))
+        prediction = logits[0] > 0
+        meter.update_cm(pr=prediction.long().cpu().numpy(), gt=target.cpu().numpy())
         if operating_point is not None:
-            operating_point.update(
-                primary.sigmoid().cpu().numpy(), target.cpu().numpy())
-        if calibrated_meter is not None:
-            calibrated = (auxiliary["z0"]
-                          + float(external_scale) * auxiliary["evidence_mean"])
-            if not torch.isfinite(calibrated).all():
-                raise FloatingPointError("non-finite calibrated test prediction")
-            calibrated_prediction = calibrated > 0
-            calibrated_meter.update_cm(
-                pr=calibrated_prediction.long().cpu().numpy(),
-                gt=target.cpu().numpy())
-        predicted = primary_prediction.cpu().numpy().astype(bool)
+            operating_point.update(logits[0].sigmoid().cpu().numpy(), target.cpu().numpy())
+        predicted = prediction.cpu().numpy().astype(bool)
         truth = target.cpu().numpy().astype(bool)
         for offset in range(predicted.shape[0]):
             hit, real = predicted[offset, 0], truth[offset, 0]
-            row = (len(rows), int((hit & real).sum()),
-                   int((hit & ~real).sum()), int((~hit & real).sum()))
-            rows.append(row)
-            if calibrated_meter is not None:
-                cal_hit = calibrated_prediction[offset, 0].cpu().numpy().astype(bool)
-                real_row = truth[offset, 0]
-                calibrated_rows.append(
-                    (row[0], int((cal_hit & real_row).sum()),
-                     int((cal_hit & ~real_row).sum()),
-                     int((~cal_hit & real_row).sum())))
+            rows.append((len(rows), int((hit & real).sum()),
+                         int((hit & ~real).sum()), int((~hit & real).sum())))
     loss = sum(losses) / max(len(losses), 1)
-    primary_score = primary_meter.get_scores()
-    calibrated_score = (calibrated_meter.get_scores()
-                        if calibrated_meter is not None else None)
-    return loss, primary_score, calibrated_score, rows, calibrated_rows
+    return loss, meter.get_scores(), rows
 
 
 def build_parser():
@@ -928,13 +811,12 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=2333)
     parser.add_argument("--attention-seed", type=int, default=2333)
     parser.add_argument("--guide-weight", type=float, default=0.1)
-    parser.add_argument("--evidence-weight", type=float, default=0.1)
     parser.add_argument("--deep-supervision-weights", type=float, nargs=4,
                         default=None,
                         help="z1/z2/z3/z4 weights; default per dataset recipe")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--use-ema", dest="use_ema", action="store_true",
-                       default=None, help="enable EMA (default: SYSU only)")
+                       default=None, help="enable EMA (default: enabled)")
     group.add_argument("--no-use-ema", dest="use_ema", action="store_false")
     parser.set_defaults(use_ema=None)
     parser.add_argument("--ema-decay", type=float, default=EMA_DECAY)
@@ -950,8 +832,6 @@ def main():
     dataset_config = DATA_PROTOCOL[dataset_name]
     if args.guide_weight <= 0:
         raise SystemExit("guide weight must be positive")
-    if args.evidence_weight < 0:
-        raise SystemExit("evidence weight must be non-negative")
     encoder_lr_mult = (ENCODER_LR_MULT[dataset_name]
                        if args.encoder_lr_mult is None
                        else float(args.encoder_lr_mult))
@@ -964,7 +844,7 @@ def main():
         raise SystemExit("deep-supervision weights must be four non-negative numbers")
     if abs(sum(ds_weights) - 4.0) > 1e-9:
         raise SystemExit("deep-supervision weights must sum to 4.0")
-    use_ema = (dataset_name == "SYSU-CD-256") if args.use_ema is None else bool(args.use_ema)
+    use_ema = True if args.use_ema is None else bool(args.use_ema)
     ema_decay = float(args.ema_decay)
     if not (0.0 < ema_decay < 1.0):
         raise SystemExit("EMA decay must be in (0, 1)")
@@ -1004,18 +884,26 @@ def main():
     augmentation_report = None
 
     arm = args.arm
-    uses_mccd = arm in ("ALL", "WO_ATTN")
-    uses_attention = arm in ("ALL", "WO_MCCD")
-    uses_dualstream = arm != "BASE"
+    uses_attention = arm != "WO_ATTN"
+    uses_joint = arm in ("TIED", "ALL")
+    tied_radius = arm == "TIED"
+    active_guide_weight = args.guide_weight if uses_attention else 0.0
+    ds_keys = (MAIN_DS_WEIGHT_KEYS_FUSED if uses_attention
+               else MAIN_DS_WEIGHT_KEYS_PLAIN)
+    supervision_split = (
+        dict(fused_primary=float(FUSED_PRIMARY_FRACTION * ds_weights[0]),
+             raw_z0=float(RAW_PRIMARY_FRACTION * ds_weights[0]),
+             z2=float(ds_weights[1]), z3=float(ds_weights[2]),
+             z4=float(ds_weights[3]))
+        if uses_attention else
+        dict(primary=float(ds_weights[0]), z2=float(ds_weights[1]),
+             z3=float(ds_weights[2]), z4=float(ds_weights[3])))
 
     model = CASANet(
         args.pretrained, arm=arm, attention_seed=args.attention_seed,
     ).to(device)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     optimizer = make_optimizer(model, encoder_lr_mult=encoder_lr_mult)
-    active_weights = dict(
-        guide=args.guide_weight if uses_attention else 0.0,
-        evidence=args.evidence_weight if uses_attention else 0.0)
     config = dict(
         protocol=PROTOCOL, dataset_name=dataset_name, arm=arm,
         seed=args.seed, attention_seed=args.attention_seed,
@@ -1023,20 +911,20 @@ def main():
         num_workers=args.num_workers,
         encoder_lr_mult=encoder_lr_mult,
         selection_split=args.selection_split,
-        guide_weight=args.guide_weight, evidence_weight=args.evidence_weight,
+        guide_weight=args.guide_weight,
+        active_guide_weight=active_guide_weight,
         deep_supervision_weights=list(ds_weights),
+        supervision_split=supervision_split,
         use_ema=use_ema, ema_decay=ema_decay,
         dataset=str(args.dataset_root), pretrained=args.pretrained,
     )
-    module_config = dict(
-        arm=arm,
-        encoder="MobileNetV2; four scales 24/32/96/320 at 64/32/16/8",
-        dualstream=build_module_config(arm),
-        base_fusion=(
-            dict(type="per-scale Conv2d(2c,64,1,bias=False)", params=60416)
-            if arm == "BASE" else None),
-        decoder=dict(name="DCR", only_decoder=True, deploy_foldable=True),
-    )
+    module_config = build_module_config(arm)
+    ema_manifest = (
+        dict(enabled=True, decay=ema_decay, start_step=EMA_START_STEP,
+             applied_to="all floating parameters and buffers; integer buffers copy",
+             selection="compare online and EMA each epoch on val F1@0.5; "
+                       "tie prefers online, then later same-kind epoch")
+        if use_ema else dict(enabled=False, selection="online only"))
     manifest = dict(
         config=config, actual_steps=actual_steps, epochs=epochs,
         train_batches=len(train_loader), batch_size=args.batch_size,
@@ -1057,21 +945,22 @@ def main():
         selection_split=args.selection_split,
         independent_test=args.selection_split == "val",
         evaluation_starts_at_epoch=0, evaluation_split=args.selection_split,
-        calibration_split="val", test_primary_threshold=0.5,
+        test_primary_threshold=0.5,
+        external_evidence_coefficient=1.0,
+        validation_threshold_grid=dict(THRESHOLD_GRID),
         preprocessing=dataset_config, label_threshold=128, deep_supervision=4,
         deep_supervision_weights=list(ds_weights),
-        deep_supervision_keys=list(MAIN_DS_WEIGHT_KEYS),
-        deep_supervision_objective="BCE + (1 - soft Dice) per scale, target hard label",
+        deep_supervision_keys=list(ds_keys),
+        supervision_split=supervision_split,
+        deep_supervision_objective=SEGMENTATION_OBJECTIVE,
         guide_objective=GUIDE_OBJECTIVE if uses_attention else None,
-        evidence_objective=EVIDENCE_OBJECTIVE if uses_attention else None,
-        auxiliary_weights=active_weights,
-        ema=dict(enabled=use_ema, decay=ema_decay, start_step=EMA_START_STEP,
-                 applied_to="all floating parameters and buffers; integer buffers copy") if use_ema else dict(enabled=False),
-        calibration=dict(
-            candidate_external_scale=0.75, primary_coefficient=1.0,
-            selection="ALL selects on val once; WO_MCCD inherits the same-dataset "
-                      "ALL decision; test primary coefficient always 1.0, calibrated "
-                      "result from the same forward"),
+        guide_weight=active_guide_weight,
+        evidence_objective=None,
+        loss=dict(segmentation=SEGMENTATION_OBJECTIVE,
+                  guide_weight=active_guide_weight),
+        ema=ema_manifest,
+        calibration="removed in Run5: no external evidence coefficient or "
+                    "evidence-dependent test path",
         module_config=module_config,
         deploy_policy=DEPLOY_POLICY, deploy_tolerance=2e-4,
         source_files=source_files(), dataset=str(args.dataset_root),
@@ -1110,40 +999,56 @@ def main():
         best_weights = checkpoint["best_weights"]
         print(f"[RESUME] epoch={start_epoch} step={step} best_f1={best_f1:.6f}", flush=True)
     else:
+        arch = dict(
+            arch="CASA-DualStream", protocol=PROTOCOL,
+            dataset_name=dataset_name, arm=arm,
+            use_mccd=True, use_attention=uses_attention,
+            use_joint_attention=uses_joint, tied_radius=tied_radius,
+            decoder="dcr", dim=64, propagation="MCCD-GP-R4",
+            attention=(
+                "GHPA-R4-paired" if arm == "R4_SUP" else
+                "GHPA-Run5-joint-tied" if arm == "TIED" else
+                "GHPA-Run5-joint-all" if arm == "ALL" else None),
+            attention_seed=args.attention_seed,
+            selection_split=args.selection_split,
+            deep_supervision_weights=list(ds_weights),
+            supervision_split=supervision_split,
+            guide_weight=active_guide_weight,
+            use_ema=use_ema, ema_decay=ema_decay if use_ema else None,
+        )
         for parent in (args.output_dir, args.checkpoint_dir):
             (parent / "run_manifest.json").write_text(
                 json.dumps(manifest, indent=2), encoding="utf-8")
-            (parent / "arch.json").write_text(json.dumps(dict(
-                arch="CASA-DualStream", protocol=PROTOCOL,
-                dataset_name=dataset_name, arm=arm,
-                use_mccd=uses_mccd, use_attention=uses_attention,
-                use_dualstream=uses_dualstream, decoder="dcr", dim=64,
-                propagation="MCCD-GP-R4" if uses_mccd else (
-                    "plain-run3" if uses_dualstream else None),
-                attention="GHPA-R4" if uses_attention else None,
-                attention_seed=args.attention_seed,
-                selection_split=args.selection_split,
-                deep_supervision_weights=list(ds_weights),
-                use_ema=use_ema, ema_decay=ema_decay if use_ema else None,
-            ), indent=2), encoding="utf-8")
+            (parent / "arch.json").write_text(
+                json.dumps(arch, indent=2), encoding="utf-8")
 
     evaluation_manifest = dict(
         protocol=PROTOCOL, dataset_name=dataset_name,
         deploy_verification=DEPLOY_POLICY, tolerance=2e-4,
         source_files=manifest["source_files"],
         selection_split=args.selection_split,
-        independent_test=args.selection_split == "val", calibration_split="val",
+        independent_test=args.selection_split == "val",
+        test_primary_threshold=0.5,
+        external_evidence_coefficient=1.0,
         deep_supervision_weights=list(ds_weights),
+        deep_supervision_keys=list(ds_keys),
+        supervision_split=supervision_split,
+        guide_weight=active_guide_weight,
+        validation_threshold_grid=dict(THRESHOLD_GRID),
         ema=manifest["ema"],
-        test_backend="training settings restored after fold verification")
+        test_backend="training settings restored after fold verification; "
+                     "no calibration or evidence-dependent path")
     (args.output_dir / "evaluation_manifest.json").write_text(
         json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
     print(f"[PROTOCOL-VERSION] {PROTOCOL}", flush=True)
     print(f"[DATASET] {dataset_name}", flush=True)
     print(f"[AUGMENTATION-CONFIG] {json.dumps(dataset_config)}", flush=True)
     print(f"[GUIDE-OBJECTIVE] {GUIDE_OBJECTIVE if uses_attention else 'none'}", flush=True)
-    print(f"[EVIDENCE-OBJECTIVE] {EVIDENCE_OBJECTIVE if uses_attention else 'none'}", flush=True)
+    print(f"[SEGMENTATION-OBJECTIVE] {SEGMENTATION_OBJECTIVE}", flush=True)
+    print(f"[SUPERVISION-SPLIT] {json.dumps(supervision_split)}", flush=True)
     print(f"[DEEP-SUPERVISION-WEIGHTS] {list(ds_weights)}", flush=True)
+    print(f"[GUIDE-WEIGHT] {active_guide_weight}", flush=True)
+    print(f"[EVIDENCE-OBJECTIVE] none", flush=True)
     print(f"[EMA] enabled={use_ema} decay={ema_decay} start_step={EMA_START_STEP}", flush=True)
     print(f"[CONFIG] {json.dumps(manifest)}", flush=True)
     print(f"[TOTAL-PARAMS] {params:.6f} M", flush=True)
@@ -1153,8 +1058,7 @@ def main():
     torch.cuda.reset_peak_memory_stats() if device.type == "cuda" else None
     for epoch in range(start_epoch, epochs):
         model.train()
-        epoch_loss, main_sum, auxiliary_sum, tick = 0.0, 0.0, 0.0, time.time()
-        guide_sum, evidence_sum = 0.0, 0.0
+        epoch_loss, segmentation_sum, guide_sum, tick = 0.0, 0.0, 0.0, time.time()
         for (image, target, crop_tags, photo_tags,
              crop_before, crop_after) in train_loader:
             augmentation_counts["samples"] += len(crop_tags)
@@ -1173,8 +1077,9 @@ def main():
             outputs, auxiliary = model(image[:, :3], image[:, 3:], return_aux=True)
             if not all(torch.isfinite(x).all() for x in outputs):
                 raise FloatingPointError(f"non-finite prediction at step {step}")
-            loss, main_loss, auxiliary_loss = training_losses(
-                outputs, auxiliary, target, active_weights, ds_weights)
+            loss, segmentation_loss, guide_loss_value = training_losses(
+                outputs, auxiliary, target, ds_weights,
+                guide_weight=active_guide_weight)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}")
             loss.backward()
@@ -1188,22 +1093,18 @@ def main():
                 elif step > EMA_START_STEP:
                     ema.update(model)
             epoch_loss += float(loss.detach())
-            main_sum += float(main_loss.detach())
-            auxiliary_sum += float(auxiliary_loss.detach())
-            if "guide_logits" in auxiliary:
-                guide_sum += float(guide_loss(auxiliary["guide_logits"], target).detach())
-            if "evidence_logits" in auxiliary:
-                evidence_sum += float(evidence_loss(
-                    auxiliary["evidence_logits"], target).detach())
+            segmentation_sum += float(segmentation_loss.detach())
+            guide_sum += float(guide_loss_value.detach())
             if step % 100 == 0:
                 print(f"[TRAIN] step={step}/{actual_steps} loss={float(loss.detach()):.5f} "
+                      f"seg={float(segmentation_loss.detach()):.5f} "
+                      f"guide={float(guide_loss_value.detach()):.5f} "
                       f"lr={lr:.8f} encoder_lr={lr * encoder_lr_mult:.8f}", flush=True)
         batches = len(train_loader)
         print(f"[TRAIN-EPOCH] epoch={epoch} loss={epoch_loss / batches:.6f} "
-              f"main={main_sum / batches:.6f} auxiliary={auxiliary_sum / batches:.6f} "
+              f"segmentation={segmentation_sum / batches:.6f} "
               f"guide={guide_sum / batches:.6f} "
-              f"evidence={evidence_sum / batches:.6f} lr={lr:.8f} "
-              f"encoder_lr={lr * encoder_lr_mult:.8f}", flush=True)
+              f"lr={lr:.8f} encoder_lr={lr * encoder_lr_mult:.8f}", flush=True)
         augmentation_report = write_augmentation_report(
             augmentation_path, augmentation_counts,
             augmentation_counts["samples"], dataset_name)
@@ -1273,32 +1174,6 @@ def main():
     model.load_state_dict(best_weights)
     _, last_val_score, _ = evaluate(
         model, val_loader, device, loss_weights=ds_weights)
-    if arm == "ALL":
-        variant_names = ("primary", "primary_075", "control",
-                         "control_075", "net")
-        variant_scores = evaluate_variants(
-            model, val_loader, device, variant_names)
-        calibration_record, decision = build_all_calibration(
-            dataset_name, args.seed, variant_scores)
-        external_scale = calibration_record["external_scale"]
-        decision_path = calibration_decision_path(args.output_dir, dataset_name)
-        write_calibration_decision(decision_path, decision)
-        calibration_record["source_decision"] = str(decision_path)
-        print(f"[EVIDENCE-CALIBRATION] {json.dumps(calibration_record)}", flush=True)
-    elif arm == "WO_MCCD":
-        decision_path = calibration_decision_path(args.output_dir, dataset_name)
-        decision = load_all_calibration_decision(
-            decision_path, dataset_name, args.seed)
-        external_scale = float(decision["external_scale"])
-        calibration_record = inherited_calibration_record(
-            decision, decision_path)
-        print(f"[EVIDENCE-CALIBRATION-INHERIT] {json.dumps(calibration_record)}",
-              flush=True)
-    else:
-        external_scale = None
-        calibration_record = dict(
-            split="val", external_scale=None, coefficient_primary=1.0,
-            note="no attention evidence; only primary output is calibrated")
     image, _ = next(iter(val_loader))
     image = image[:1].to(device).float()
     deploy, deployment = verify_deployment(model, image)
@@ -1306,15 +1181,12 @@ def main():
     (args.output_dir / "deploy_check.json").write_text(
         json.dumps(deployment, indent=2), encoding="utf-8")
     operating_point = ThresholdCounts()
-    evaluate(deploy, val_loader, device, operating_point=operating_point,
-             loss_weights=ds_weights)
-    calibration = operating_point.summary()
-    threshold = calibration["best"]["threshold"]
-    secondary = ThresholdCounts([threshold])
-    (test_loss, score, calibrated_score, per_image_rows,
-     per_image_rows_calibrated) = evaluate_test_once(
-        deploy, test_loader, device, external_scale=external_scale,
-        loss_weights=ds_weights, operating_point=secondary)
+    deploy_val_loss, deploy_val_score, _ = evaluate(
+        deploy, val_loader, device, operating_point=operating_point,
+        loss_weights=ds_weights)
+    validation_curve = operating_point.summary()
+    test_loss, score, per_image_rows = evaluate_test_once(
+        deploy, test_loader, device, loss_weights=ds_weights)
     table = np.asarray(per_image_rows, dtype=np.int64)
     list_path = Path(args.dataset_root) / "list" / "test.txt"
     list_lines = list_path.read_text(encoding="utf-8").splitlines() if list_path.is_file() else []
@@ -1326,71 +1198,73 @@ def main():
         list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
         protocol=PROTOCOL, seed=args.seed, arm=arm,
         selection_split=args.selection_split,
-        external_scale=(float(external_scale) if external_scale is not None else -1.0),
-        calibrated_present=bool(per_image_rows_calibrated))
-    if per_image_rows_calibrated:
-        calibrated_table = np.asarray(per_image_rows_calibrated, dtype=np.int64)
-        save_payload.update(
-            index_calibrated=calibrated_table[:, 0],
-            tp_calibrated=calibrated_table[:, 1],
-            fp_calibrated=calibrated_table[:, 2],
-            fn_calibrated=calibrated_table[:, 3])
+        external_evidence_coefficient=1.0)
     np.savez(args.output_dir / "per_image_cm.npz", **save_payload)
     print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
           f"(list {len(list_lines)} entries)", flush=True)
     (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
-        selection_split=args.selection_split, calibration_split="val",
+        protocol=PROTOCOL, dataset_name=dataset_name, arm=arm,
+        selection_split=args.selection_split, test_primary_threshold=0.5,
+        external_evidence_coefficient=1.0,
         best_epoch=best_epoch, best_selection_source=best_kind,
-        external_scale=external_scale, evidence_calibration=calibration_record,
-        validation=calibration,
-        test_calibrated=secondary.curve()[0]), indent=2), encoding="utf-8")
+        best_selection_f1=best_f1,
+        validation=validation_curve,
+        validation_loss=deploy_val_loss, validation_metrics=deploy_val_score,
+        test=dict(threshold=0.5, loss=test_loss, metrics=score),
+    ), indent=2), encoding="utf-8")
     evaluation_manifest.update(dict(
-        best_selection_source=best_kind, external_scale=external_scale,
-        evidence_calibration=calibration_record))
+        best_selection_source=best_kind, best_epoch=best_epoch,
+        best_selection_f1=best_f1,
+        external_evidence_coefficient=1.0,
+        validation_workpoint=dict(best=validation_curve["best"],
+                                  default=validation_curve["default"],
+                                  points=len(validation_curve["curve"])),
+    ))
     (args.output_dir / "evaluation_manifest.json").write_text(
         json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
     deploy_params = sum(p.numel() for p in deploy.parameters()) / 1e6
     elapsed_seconds = previous_elapsed + time.time() - started
     result = dict(
         protocol=PROTOCOL, dataset_name=dataset_name, arm=arm,
-        mccd=uses_mccd, attention=uses_attention,
-        dualstream=uses_dualstream, decoder="dcr",
-        module="dualstream" if uses_dualstream else "encoder",
-        evidence_weight=args.evidence_weight,
+        mccd=True, attention=uses_attention, joint_attention=uses_joint,
+        tied_radius=tied_radius, dualstream=True, decoder="dcr",
+        module="dualstream", guide_weight=active_guide_weight,
         deep_supervision_weights=list(ds_weights),
-        best_selection_source=best_kind,
-        metrics=score, calibrated_metrics=calibrated_score,
-        best_epoch=best_epoch, selection_split=args.selection_split,
-        independent_test=args.selection_split == "val", best_selection_f1=best_f1,
-        last_val_f1=last_val_score["F1"], calibration_split="val",
-        test_threshold=0.5, test_calibrated=secondary.curve()[0],
-        external_scale=external_scale,
-        evidence_calibration=calibration_record,
-        optimizer_steps=step, test_loss=test_loss, total_params_m=params,
-        deploy_params_m=deploy_params, elapsed_seconds=elapsed_seconds,
+        deep_supervision_keys=list(ds_keys),
+        supervision_split=supervision_split,
+        best_selection_source=best_kind, best_epoch=best_epoch,
+        selection_split=args.selection_split,
+        independent_test=args.selection_split == "val",
+        best_selection_f1=best_f1, last_val_f1=last_val_score["F1"],
+        test_primary_threshold=0.5, external_evidence_coefficient=1.0,
+        metrics=score, optimizer_steps=step, test_loss=test_loss,
+        total_params_m=params, deploy_params_m=deploy_params,
+        elapsed_seconds=elapsed_seconds,
         deploy_verification=DEPLOY_POLICY, deploy_max_diff=difference,
         deploy_binary_disagreement=disagreement,
-        ema=manifest["ema"],
-        augmentation=augmentation_report,
+        validation_workpoint=dict(
+            best=validation_curve["best"],
+            default=validation_curve["default"],
+            points=len(validation_curve["curve"]),
+            grid=dict(THRESHOLD_GRID)),
+        ema=manifest["ema"], augmentation=augmentation_report,
     )
     (args.output_dir / "result.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8")
     peak_memory = torch.cuda.max_memory_allocated() / 1024 ** 2 if device.type == "cuda" else 0.0
+    print(f"[VAL-WORKPOINT] default={json.dumps(validation_curve['default'])} "
+          f"best={json.dumps(validation_curve['best'])}", flush=True)
     print("=== TEST RESULTS ===", flush=True)
-    print(f"[MODE] casa_dualstream_run4_{arm}", flush=True)
+    print(f"[MODE] casa_dualstream_run5_{arm}", flush=True)
     print(f"[DATASET] {dataset_name}", flush=True)
     print(f"[TOTAL-PARAMS] {deploy_params:.6f} M", flush=True)
     print(f"[TRAINABLE-PARAMS] {params:.6f} M", flush=True)
     print(f"Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | "
           f"OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | "
           f"Kappa={score['Kappa']:.6f}", flush=True)
-    if calibrated_score is not None:
-        print(f"[CALIBRATED-TEST] {json.dumps(calibrated_score)}", flush=True)
     print(f"[SELECTION-SOURCE] {best_kind}", flush=True)
-    print(f"[EVIDENCE-CALIBRATION] scale={external_scale} "
-          f"val_primary_f1={calibration_record.get('primary_val_f1')} "
-          f"val_candidate_f1={calibration_record.get('candidate_val_f1')}", flush=True)
     print(f"[BEST-EPOCH] {best_epoch}", flush=True)
+    print(f"[EXTERNAL-EVIDENCE-COEFFICIENT] 1.0", flush=True)
     print(f"[DEPLOY-CHECK] maxdiff={difference:.3e} "
           f"binary_disagreement={disagreement}", flush=True)
     print(f"[TIME-SCOPE] complete_run", flush=True)

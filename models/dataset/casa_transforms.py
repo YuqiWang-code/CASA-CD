@@ -6,13 +6,13 @@ import numpy as np
 import torch
 
 
-# Run4 training-augmentation configuration.  Common settings live in
+# Run5 training-augmentation configuration.  Common settings live in
 # AUGMENTATION_DEFAULTS; only the two spatial crop branches differ by dataset
 # and live in DATASET_AUGMENTATION.  All transform constructors and the
 # training manifest take their values from get_augmentation_config(), which
 # merges these two tables (single source of truth).
 AUGMENTATION_DEFAULTS = {
-    "augmentation_version": "run4_v1",
+    "augmentation_version": "run5_v1",
     "crop_branch": "mutually_exclusive",
     "photometric_branch": "mutually_exclusive",
     "photometric_shared_p": 0.50,
@@ -40,17 +40,19 @@ AUGMENTATION_DEFAULTS = {
 
 DATASET_AUGMENTATION = {
     "SYSU-CD-256": {
-        "target_crop_p": 0.00,
-        "zoom_crop_p": 0.35,
-        "original_crop_p": 0.65,
-        "target_window": None,
+        "target_crop_p": 0.25,
+        "zoom_crop_p": 0.40,
+        "original_crop_p": 0.35,
+        "target_kind": "foreground_point",
+        "target_window": [144, 200],
         "target_area": None,
-        "zoom_scale": [0.85, 1.00],
+        "zoom_scale": [0.80, 1.00],
     },
     "LEVIR-CD-256": {
         "target_crop_p": 0.25,
         "zoom_crop_p": 0.30,
         "original_crop_p": 0.45,
+        "target_kind": "target_object",
         "target_window": [192, 224],
         "target_area": [256, 1023],
         "zoom_scale": [0.90, 1.00],
@@ -63,10 +65,10 @@ PHOTO_BRANCH_KEYS = ("shared", "independent", "none")
 
 
 def get_augmentation_config(dataset_name):
-    """Return the merged Run4 augmentation configuration for one dataset."""
+    """Return the merged Run5 augmentation configuration for one dataset."""
     if dataset_name not in DATASET_AUGMENTATION:
         raise ValueError(
-            f"unknown dataset for Run4 augmentation: {dataset_name!r}; "
+            f"unknown dataset for Run5 augmentation: {dataset_name!r}; "
             f"expected one of {DATASET_NAMES}")
     config = copy.deepcopy(AUGMENTATION_DEFAULTS)
     config.update(copy.deepcopy(DATASET_AUGMENTATION[dataset_name]))
@@ -352,6 +354,62 @@ class TargetObjectCrop(object):
         return [image_out, label_out]
 
 
+class ForegroundPointCrop(object):
+    """Aug-5 (Run5 SYSU): crop a window around one uniformly sampled foreground pixel.
+
+    One changed pixel is drawn uniformly from all foreground pixels, so a
+    component is selected with probability proportional to its area.  The
+    square window length is drawn uniformly from ``[min_window, max_window]``
+    and the window offset may deviate by up to ``floor(L / 8)`` pixels on each
+    axis while the sampled pixel remains inside the window.  Empty masks return
+    the original image unchanged and are counted as ``empty``; there is no
+    fallback to another branch.
+    """
+
+    def __init__(self, output_size=256, min_window=144, max_window=200):
+        self.output_size = int(output_size)
+        self.min_window = int(min_window)
+        self.max_window = int(max_window)
+        self.last = {}
+
+    def __call__(self, image, label):
+        height, width = image.shape[:2]
+        mask = (np.asarray(label) >= 128).astype(np.uint8)
+        flat_indices = np.flatnonzero(mask.reshape(-1))
+        if flat_indices.size == 0:
+            self.last = {"branch": "empty"}
+            return [image, label]
+        if self.min_window > self.max_window:
+            raise ValueError("invalid foreground-crop window bounds")
+        low_window = max(1, min(self.min_window, height, width))
+        high_window = max(low_window, min(self.max_window, height, width))
+        window = random.randint(low_window, high_window)
+        sampled_index = int(flat_indices[random.randrange(flat_indices.size)])
+        y, x = divmod(sampled_index, width)
+        jitter = window // 8
+        jitter_x = random.randint(-jitter, jitter)
+        jitter_y = random.randint(-jitter, jitter)
+        left = min(max(x - window // 2 + jitter_x, 0), width - window)
+        top = min(max(y - window // 2 + jitter_y, 0), height - window)
+        img_crop = image[top:top + window, left:left + window]
+        label_crop = label[top:top + window, left:left + window]
+        image_out = cv2.resize(
+            img_crop, (self.output_size, self.output_size),
+            interpolation=cv2.INTER_LINEAR)
+        label_out = cv2.resize(
+            label_crop, (self.output_size, self.output_size),
+            interpolation=cv2.INTER_NEAREST)
+        self.last = {
+            "branch": "hit", "window": window, "top": top, "left": left,
+            "point_x": x, "point_y": y,
+            "point_inside": bool(left <= x < left + window
+                                 and top <= y < top + window),
+            "component_area": int(flat_indices.size),
+            "jitter_x": jitter_x, "jitter_y": jitter_y,
+        }
+        return [image_out, label_out]
+
+
 class CropBranch(object):
     """Mutually exclusive crop branch: target crop / zoom / original."""
 
@@ -371,11 +429,21 @@ class CropBranch(object):
         self.target = None
         if self.target_probability > 0:
             window = config["target_window"]
-            area = config["target_area"]
-            if window is None or area is None:
-                raise ValueError("target crop probability requires window/area")
-            self.target = TargetObjectCrop(
-                output_size, window[0], window[1], area[0], area[1])
+            if window is None:
+                raise ValueError("target crop probability requires window bounds")
+            target_kind = config.get("target_kind", "target_object")
+            if target_kind == "foreground_point":
+                self.target = ForegroundPointCrop(
+                    output_size, window[0], window[1])
+            elif target_kind == "target_object":
+                area = config["target_area"]
+                if area is None:
+                    raise ValueError(
+                        "target crop probability requires window/area")
+                self.target = TargetObjectCrop(
+                    output_size, window[0], window[1], area[0], area[1])
+            else:
+                raise ValueError(f"unknown target crop kind: {target_kind!r}")
         self.zoom = ZoomRandomCrop(
             output_size, config["zoom_scale"][0], config["zoom_scale"][1])
         self.counts = {key: 0 for key in CROP_BRANCH_KEYS}

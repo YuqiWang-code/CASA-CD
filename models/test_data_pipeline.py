@@ -1,4 +1,4 @@
-"""Data pipeline tests for the clean CASA-DualStream Run4 tree.
+"""Data pipeline tests for the clean CASA-DualStream Run5 tree.
 
 Run from the repository root with:
 
@@ -159,6 +159,7 @@ def test_crop_augmentations():
     original_uniform = random.uniform
     original_randint = random.randint
     original_choice = random.choice
+    original_randrange = random.randrange
     try:
         # Aug-3: dataset-configured scale is mandatory and deterministic.
         try:
@@ -181,6 +182,37 @@ def test_crop_augmentations():
         assert zoom.last["crop_size"] == 205
         assert zoom.last["scale"] == 0.8
         assert zoom.last["top"] == 0 and zoom.last["left"] == 0
+
+        # Run5 SYSU foreground-point crop: draw one changed pixel uniformly,
+        # then a window in [144, 200] with offset jitter up to floor(L/8).
+        random.randint = lambda low, high: low
+        random.randrange = lambda stop: stop - 1
+        foreground = T.ForegroundPointCrop()
+        foreground_hit = foreground(image, label)
+        # Last foreground pixel in row-major order is (119, 119).
+        assert foreground.last["branch"] == "hit"
+        assert foreground.last["window"] == 144
+        assert foreground.last["point_x"] == 119
+        assert foreground.last["point_y"] == 119
+        assert foreground.last["jitter_x"] == -18
+        assert foreground.last["jitter_y"] == -18
+        assert foreground.last["top"] == 29 and foreground.last["left"] == 29
+        assert foreground.last["point_inside"] is True
+        assert foreground.last["component_area"] == 464
+        manual_img = cv2.resize(
+            image[29:173, 29:173], (256, 256),
+            interpolation=cv2.INTER_LINEAR)
+        manual_label = cv2.resize(
+            label[29:173, 29:173], (256, 256),
+            interpolation=cv2.INTER_NEAREST)
+        assert foreground_hit[0].shape == (256, 256, 6)
+        assert np.array_equal(foreground_hit[0], manual_img)
+        assert np.array_equal(foreground_hit[1], manual_label)
+        assert (foreground_hit[1] > 0).any()
+        empty_label = np.zeros((256, 256), dtype=np.uint8)
+        unchanged = foreground(image, empty_label)
+        assert unchanged[0] is image and unchanged[1] is empty_label
+        assert foreground.last == {"branch": "empty"}
 
         # Aug-4: deterministic LEVIR window and eligible component selection.
         random.randint = lambda low, high: low
@@ -219,7 +251,8 @@ def test_crop_augmentations():
         assert unchanged[0] is image and unchanged[1] is tiny_label
         assert tiny.last == {"branch": "no_candidate", "window": 192}
 
-        # Dataset recipes: LEVIR has target/zoom/original, SYSU has no target.
+        # Dataset recipes: both datasets have target/zoom/original, with
+        # dataset-specific probability and crop definitions.
         levir = T.CropBranch("LEVIR-CD-256")
         sysu = T.CropBranch("SYSU-CD-256")
         levir_cfg = T.get_augmentation_config("LEVIR-CD-256")
@@ -227,9 +260,15 @@ def test_crop_augmentations():
         assert levir.target_probability == levir_cfg["target_crop_p"] == 0.25
         assert levir.zoom_probability == levir_cfg["zoom_crop_p"] == 0.30
         assert levir.original_probability == levir_cfg["original_crop_p"] == 0.45
-        assert sysu.target is None and sysu.target_probability == 0.0
-        assert sysu.zoom_probability == sysu_cfg["zoom_crop_p"] == 0.35
-        assert sysu.original_probability == sysu_cfg["original_crop_p"] == 0.65
+        assert isinstance(levir.target, T.TargetObjectCrop)
+        assert levir.target.min_window == 192 and levir.target.max_window == 224
+        assert levir.target.min_area == 256 and levir.target.max_area == 1023
+        assert sysu.target_probability == sysu_cfg["target_crop_p"] == 0.25
+        assert sysu.zoom_probability == sysu_cfg["zoom_crop_p"] == 0.40
+        assert sysu.original_probability == sysu_cfg["original_crop_p"] == 0.35
+        assert isinstance(sysu.target, T.ForegroundPointCrop)
+        assert sysu.target.min_window == 144 and sysu.target.max_window == 200
+        assert sysu.zoom.scale_min == 0.80 and sysu.zoom.scale_max == 1.0
 
         # CropBranch: mutually exclusive branches and exact outcome accounting.
         class StubCrop(object):
@@ -302,6 +341,7 @@ def test_crop_augmentations():
         random.uniform = original_uniform
         random.randint = original_randint
         random.choice = original_choice
+        random.randrange = original_randrange
 
     # Cross-check that the configured branch probabilities are respected.
     for dataset_name in T.DATASET_NAMES:
@@ -382,15 +422,25 @@ def test_protocol_defaults_and_report():
     defaults = T.AUGMENTATION_DEFAULTS
     for dataset_name in T.DATASET_NAMES:
         config = T.get_augmentation_config(dataset_name)
-        assert DATA_PROTOCOL[dataset_name]["augmentation_version"] == "run4_v1"
+        assert DATA_PROTOCOL[dataset_name]["augmentation_version"] == "run5_v1"
         for key, value in defaults.items():
             assert config[key] == value, (dataset_name, key)
         assert (config["target_crop_p"] + config["zoom_crop_p"]
                 + config["original_crop_p"]) == 1.0
     assert DATA_PROTOCOL["LEVIR-CD-256"]["target_crop_p"] == 0.25
-    assert DATA_PROTOCOL["SYSU-CD-256"]["target_crop_p"] == 0.0
-    assert DATA_PROTOCOL["SYSU-CD-256"]["zoom_crop_p"] == 0.35
+    assert DATA_PROTOCOL["SYSU-CD-256"]["target_crop_p"] == 0.25
+    assert DATA_PROTOCOL["SYSU-CD-256"]["target_kind"] == "foreground_point"
+    assert DATA_PROTOCOL["SYSU-CD-256"]["target_window"] == [144, 200]
+    assert DATA_PROTOCOL["SYSU-CD-256"]["zoom_crop_p"] == 0.40
+    assert DATA_PROTOCOL["SYSU-CD-256"]["original_crop_p"] == 0.35
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["target_kind"] == "target_object"
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["target_window"] == [192, 224]
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["target_area"] == [256, 1023]
     assert DATA_PROTOCOL["LEVIR-CD-256"]["zoom_crop_p"] == 0.30
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["original_crop_p"] == 0.45
+    assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_shared_p"] == 0.50
+    assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_independent_p"] == 0.30
+    assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_none_p"] == 0.20
     assert T.CROP_BRANCH_KEYS == ("hit", "empty", "no_candidate", "zoom", "original")
     try:
         T.get_augmentation_config("WHU-CD-256")
@@ -485,4 +535,4 @@ if __name__ == "__main__":
     test_crop_augmentations()
     test_raw_dataset_and_loader()
     test_protocol_defaults_and_report()
-    print("CASA-DualStream Run4 data pipeline tests PASS")
+    print("CASA-DualStream Run5 data pipeline tests PASS")
