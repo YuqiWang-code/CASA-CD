@@ -3,7 +3,7 @@
 项目定位与研究原则见 `README.md`。当前任务和服务器状态见 `.codex/STATE.md`，服务器操作见 `.codex/SERVER.md`。完整项目结构、模块接口、运行/复核方法与踩坑见下文交接文档（原 `docs/HANDOVER.md` 已并入本文件并删除）。
 
 - 面向普通 RGB、全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较准确率与推理、可学习参数开销。模块设计须对应可验证的问题，保持完整 Q、压缩 KV，优先简洁且收益可归因的结构。
-- 当前 `models/` 工作树是 CASA-DualStream / Run5（协议 `casa_dualstream_run5_v1`，尚未上传服务器训练；四臂 `ALL/R4_SUP/TIED/WO_ATTN`，均保留 MCCD-GP 与 DCR，注意力为关闭/Run4 GHPA-R4/Run5 17 路联合双曲检索两变体，AdamW、两库 EMA、分库深监督与互斥增强；2026-12-21 复核加固后已通过本地单测、`validate.py` 与 `prepare.py --fold-device cpu`，无正式指标/GFLOPs；方案见 `docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md`，脚本见 `train_scripts/CASA-DualStream/Run5/`）。最近完成正式训练和归档的是 Run4（协议 `casa_dualstream_run4_v1`，2026-12-21 09:46 UTC+8 完成 seed 2334 下 LEVIR/SYSU 8 组，参数/GFLOPs/逐图与汇总指标见 `docs/temporary/CASA-DualStream/Run4/`、`docs/experiment_metrics.xlsx` 和根 `README.md`；Run4 代码已从当前 `models/` 退出，需要时从 git 历史取回）。Run3（`casa_dualstream_run3_v1`）、Run2（`casa_dualstream_run2_v1`）已完成并归档为上一轮主线，Run1（`casa_dualstream_run1_v1`）及更早的 Run7/MinorGoal、CASA-STRAC / CurvedTriOp 已停训或归档，历史材料在 `docs/temporary/`（旧想法与快照归档于 `docs/temporary/过去的想法和快照/`），旧脚本不能对当前 `models/` 直接运行，需要时从 git 历史取回对应模型；MoE 探索线在 `models_MoE/`，RepH/仿真历史归档在 `models_RepH/`。改模型前先确认属于哪一条线、哪一轮，运行中的源码不直接覆盖。
+- 当前 `models/` 工作树是 CASA-DualStream / Run5（协议 `casa_dualstream_run5_v1`，已上传服务器并在物理 GPU1 排队等待外部任务结束，尚未 GPU 预检/训练；四臂 `ALL/R4_SUP/TIED/WO_ATTN`，均保留 MCCD-GP 与 DCR，注意力为关闭/Run4 GHPA-R4/Run5 17 路联合双曲检索两变体，AdamW、两库 EMA、分库深监督与互斥增强；2026-12-21 复核加固后已通过本地单测、`validate.py` 与 `prepare.py --fold-device cpu`，无正式指标/GFLOPs；方案见 `docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md`，脚本见 `train_scripts/CASA-DualStream/Run5/`）。最近完成正式训练和归档的是 Run4（协议 `casa_dualstream_run4_v1`，2026-12-21 09:46 UTC+8 完成 seed 2334 下 LEVIR/SYSU 8 组，参数/GFLOPs/逐图与汇总指标见 `docs/temporary/CASA-DualStream/Run4/`、`docs/experiment_metrics.xlsx` 和根 `README.md`；Run4 代码已从当前 `models/` 退出，需要时从 git 历史取回）。Run3（`casa_dualstream_run3_v1`）、Run2（`casa_dualstream_run2_v1`）已完成并归档为上一轮主线，Run1（`casa_dualstream_run1_v1`）及更早的 Run7/MinorGoal、CASA-STRAC / CurvedTriOp 已停训或归档，历史材料在 `docs/temporary/`（旧想法与快照归档于 `docs/temporary/过去的想法和快照/`），旧脚本不能对当前 `models/` 直接运行，需要时从 git 历史取回对应模型；MoE 探索线在 `models_MoE/`，RepH/仿真历史归档在 `models_RepH/`。改模型前先确认属于哪一条线、哪一轮，运行中的源码不直接覆盖。
 - 每个新臂必须同时给出：训练/部署参数、部署折叠一致性（≤2e-4）、no-op 守卫（改动后的输出必须与对照不同）、被替换层梯度非零，以及 test 侧的 per-image TP/FP/FN。缺任一项不算跑过。
 - 选模口径由 `--selection-split {test,val}` 决定，manifest 记 `selection_split` / `independent_test`。test 选模的结果必须写明"test 参与选模"，不得称独立盲测；跨轮比较只用同一口径，不同口径只作参考。
 - 使用本项目 `tools/` 处理日志下载、指标汇表和源码快照。正式指标只取完整 `TEST RESULTS` 区块；保留全部历史记录，直接比较已有单元格。中断留下的 `.dup-*` 目录没有 TEST 块，汇表时会跳过，不要手工补行。
@@ -19,7 +19,7 @@
 
 # CASA-CD 交接文档（原 `docs/HANDOVER.md`）
 
-> 更新于 2026-12-21，§0 已同步当前 `models/` 工作树为 CASA-DualStream / Run5（本地验证完成、尚未上机）以及 Run4 正式结果归档状态。
+> 更新于 2026-12-21，§0 已同步当前 `models/` 工作树为 CASA-DualStream / Run5（已上传服务器、GPU1 排队中）以及 Run4 正式结果归档状态。
 > `models/` 是仅保留 Run5 的当前工作树（协议 `casa_dualstream_run5_v1`）；最近完成正式训练的是 Run4。远端 `origin/main` 以 `git log -1` 为准。
 > 更细的流水账在 `.codex/STATE.md`，对外叙述在 `README.md`；本文只讲「东西在哪、是干什么的、现在是什么状态、怎么用」。
 > 原 `docs/HANDOVER.md` 已于 2026-12-19 全文并入本文件并删除；以下为交接文档正文。
@@ -30,7 +30,7 @@
 ## 0. 一页速览
 
 - **做什么**：普通 RGB、全监督的遥感二值变化检测，四个库（LEVIR / SYSU / WHU / CDD），项目研究目标 SYSU 84 / LEVIR 92 / WHU 95 / CDD 97.5（项目目标，不是同协议 SOTA）。
-- **当前 `models/` 工作树（Run5，尚未训练）**：`CASA-DualStream / Run5`（协议 `casa_dualstream_run5_v1`）。`models/` 只保留这一版：MobileNetV2 四尺度特征 → MCCD-GP 归一化门控残差传播（四臂均保留）→ 可关闭的双曲注意力（`WO_ATTN` 关闭；`R4_SUP` 为 Run4 GHPA-R4；`TIED`/`ALL` 为 Run5 17 路联合双曲检索，分别使用正负共享/自由空间原型坐标）→ DualStreamFusion → DCR。四臂：`ALL / R4_SUP / TIED / WO_ATTN`，训练/部署参数 `1,993,112/1,955,468`、`1,993,124/1,955,480`、`1,993,144/1,955,500`、`1,988,943/1,951,364`。训练为 AdamW、两库 EMA（decay .997, step 200 起）、分库深监督权重/编码器倍率，主损失拆分 0.8/0.2 + guide 0.1 且无独立 evidence 监督/校准链，另含 SYSU 前景点裁剪和 LEVIR 目标裁剪的互斥增强。2026-12-21 已通过本地单测、Run5 `validate.py` 与 `prepare.py --fold-device cpu`，**未上传服务器、未启动正式训练，Run5 尚无正式指标/GFLOPs**；脚本与路径见 `train_scripts/CASA-DualStream/Run5/`。
+- **当前 `models/` 工作树（Run5，已上传服务器、GPU1 排队、尚未训练）**：`CASA-DualStream / Run5`（协议 `casa_dualstream_run5_v1`）。`models/` 只保留这一版：MobileNetV2 四尺度特征 → MCCD-GP 归一化门控残差传播（四臂均保留）→ 可关闭的双曲注意力（`WO_ATTN` 关闭；`R4_SUP` 为 Run4 GHPA-R4；`TIED`/`ALL` 为 Run5 17 路联合双曲检索，分别使用正负共享/自由空间原型坐标）→ DualStreamFusion → DCR。四臂：`ALL / R4_SUP / TIED / WO_ATTN`，训练/部署参数 `1,993,112/1,955,468`、`1,993,124/1,955,480`、`1,993,144/1,955,500`、`1,988,943/1,951,364`。训练为 AdamW、两库 EMA（decay .997, step 200 起）、分库深监督权重/编码器倍率，主损失拆分 0.8/0.2 + guide 0.1 且无独立 evidence 监督/校准链，另含 SYSU 前景点裁剪和 LEVIR 目标裁剪的互斥增强。2026-12-21 已通过本地单测、Run5 `validate.py` 与 `prepare.py --fold-device cpu`，**已上传服务器（runtime base commit `94a7cc2`，28 文件）并在物理 GPU1 排队等待外部 xymao 任务结束；尚未 GPU 预检、未启动正式训练，Run5 尚无正式指标/GFLOPs**；脚本与路径见 `train_scripts/CASA-DualStream/Run5/`。
 - **最近完成主线（Run4，正式结果仍引用这一轮）**：`CASA-DualStream / Run4`（协议 `casa_dualstream_run4_v1`，完整代码/文档在 git 历史及归档中）。结构为能量半径归一化 MCCD-GP → GHPA-R4 → DualStreamFusion → DCR，四臂 `ALL / WO_ATTN / WO_MCCD / BASE`；正式结果、参数/GFLOPs 见本节下文与 Run4 归档。不要把 Run4 的指标或代码接口当作当前 Run5 `models/` 的状态。
 - **训练与归档状态**：2026-12-21 已完成 seed 2334 下 LEVIR/SYSU × 四臂共 **8 组** Run4 训练与正式归档（`failed=[]`），全部只用服务器物理 GPU1（三槽并行；2026-12-20 22:21 启动 → 2026-12-21 09:46 完成，约 11h25m）。正式指标、参数、GFLOPs 已写入 [Run4 TXT 快照](docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt)、[docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)（572 条数据行）、[Run4 方案](docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md) 和 [根 README](README.md)。Run3 为上一轮归档，Run2/Run1 为历史归档。
 - **成本口径**（部署折叠后 / 训练端可训练参数 / 部署图 GFLOPs）：
@@ -437,7 +437,7 @@ python train_scripts/CASA-DualStream/Run2/collect_results.py
 
 | 版本 | 用途/状态 | 备份位置 |
 |---|---|---|
-| Run5 (`casa_dualstream_run5_v1`) | **当前 `models/` 工作树**，本地验证通过、尚未上机/训练 | `models/`、`train_scripts/CASA-DualStream/Run5/`、`docs/temporary/CASA-DualStream/Run5/` |
+| Run5 (`casa_dualstream_run5_v1`) | **当前 `models/` 工作树**，已上传服务器并在 GPU1 排队等待，尚未 GPU 预检/训练 | `models/`、`train_scripts/CASA-DualStream/Run5/`、`docs/temporary/CASA-DualStream/Run5/` |
 | Run4 (`casa_dualstream_run4_v1`) | 最近完成正式主线，8/8 完成并归档；代码在 git 历史 | `train_scripts/CASA-DualStream/Run4/`、`docs/temporary/CASA-DualStream/Run4/`、`outputs/CASA-DualStream/Run4/`、git 历史含提交记录 |
 | Run3 (`casa_dualstream_run3_v1`) | 上一轮主线，8/8 完成并归档 | `train_scripts/CASA-DualStream/Run3/`、`docs/temporary/CASA-DualStream/Run3/`、git 历史含提交记录 |
 | Run2 (`casa_dualstream_run2_v1`) | 上一轮主线，8/8 完成；被 Run3 取代并保留归档 | `train_scripts/CASA-DualStream/Run2/`、`docs/temporary/CASA-DualStream/Run2/`、`outputs/.../Run2/` |

@@ -739,3 +739,10 @@ P2 最小确认（2026-12-15 11:05 启动，按用户指令仅用 GPU 1；12:05 
 - 新增/更新测试：`models/test_CASA.py` 的 `test_track_best_selection_and_resume_report_validation`（同轨/跨轨 best、同分更晚 epoch、旧格式恢复、坏数据、winner 不一致、报告匹配/不匹配）；`models/test_data_pipeline.py` 已有报告 writer/reader 回归；`validate.py` 增加编号映射断言。`models/test_CASA.py`、`models/test_data_pipeline.py`、`Run5/validate.py` 全部通过；四臂折叠最大差 `WO_ATTN/R4_SUP/TIED` 2.384e-7、`ALL` 2.980e-7，二值差 0；guard/gradient/EMA 全部通过。
 - 重建本地 `outputs/CASA-DualStream/Run5/runtime` 并重跑 `prepare.py --fold-device cpu` 通过（28 文件、四臂 smoke、fold 2.384e-7–2.980e-7）。另以临时副本测试 staged runtime：正常核对通过，篡改文件/额外文件/协议错误均被拒绝。
 - 文档已同步：`train_scripts/CASA-DualStream/Run5/README.md`、`models/README.md`、Run5 方案 §6/§7.1、根 `README.md` 顶部与 `AGENTS.md` §0；仍**未上传服务器、未 GPU 预检、未启动 Run5 训练**，无 Run5 正式指标/GFLOPs。
+
+## 2026-12-21 Run5 上传服务器与 GPU1 排队等待 xymao
+
+- 本地 `git status` clean 后执行 `python train_scripts/CASA-DualStream/Run5/bootstrap.py`：远端探测 `torch 2.14.0+cu132`、CUDA 13.2、RTX 5090；打包上传 runtime（base commit `94a7cc2`，28 文件，bundle 165,869 bytes），远端配置自查 `8 jobs`、`GPUS=(1,)`、`ARM_ORDER=(WO_ATTN,R4_SUP,TIED,ALL)`；输出根 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5`，checkpoint 目录 `/share_datasets/yqwang/checkpoints/CASA-CD/CASA-DualStream/Run5`。上传时远端尚无 `readiness.json`。
+- 服务器当前 $18:14–18:20$ GPU0 为 bqwang 外部任务（PID 3365163，约 25.5GB，不动）；GPU1 为 xymao 外部实验 `python3 -u workspace/DMRF-UNet_v2_aug.py`（PID 1878242，已运行约 15,500 秒，占用约 30.4GB / 32.6GB，仅剩约 1.6–2.1GB），不触碰其进程。
+- 已上传输出根脚本 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/wait_and_start.sh`（本地副本 `outputs/CASA-DualStream/Run5/wait_and_start.sh`，git 忽略），由 `launch_remote.py` 后台启动，等待器 PID `295273`，日志 `wait_start.log`：每 30 秒检查 GPU1；仅当 GPU1 无计算进程且 `memory.free >= 30000 MiB` 时执行 `CUDA_VISIBLE_DEVICES=1 python prepare.py --fold-device cuda`，成功后 `exec python pipeline.py`（`DUAL_SLOTS=3`，仅物理 GPU1，调度器按显存预算尽量并行）。截至 18:20 日志反复显示 `gpu1_free=1648MiB busy=1878242`，等待中；尚未生成远端 `readiness.json`，Run5 训练未开始。
+- 待等待器触发后先查 `wait_start.log`、`readiness.json`、`scheduling.json` 与 `pipeline_status.json`，确认服务器 GPU 预检通过且实际并行符合预期；如预检失败先保留日志定位，不重复启动。

@@ -14,7 +14,7 @@
 
 两库共用前向公式、初始化、注意力常数及损失形式，各自学习权重。训练和部署使用同一个注意力公式。Run5 尚无正式训练 F1。
 
-> **实现状态（2026-12-21）**：Run5 模型与 `train_scripts/CASA-DualStream/Run5/` 11 个脚本已在本地落地，`models/test_CASA.py`、`models/test_data_pipeline.py`、Run5 `validate.py` 与 `prepare.py --fold-device cpu` 全部通过；四臂训练/部署参数、本地部署折叠与监督/增强流程已复核。尚未上传服务器、GPU 预检或正式训练，因此本文件仍只报告方案与实测初值/本地检查，不报告正式 test F1 或部署 GFLOPs。
+> **实现状态（2026-12-21）**：Run5 模型与 `train_scripts/CASA-DualStream/Run5/` 11 个脚本已在本地落地，`models/test_CASA.py`、`models/test_data_pipeline.py`、Run5 `validate.py` 与 `prepare.py --fold-device cpu` 全部通过；四臂训练/部署参数、本地部署折叠与监督/增强流程已复核。已上传服务器（runtime base commit `94a7cc2`）并在物理 GPU1 排队等待 xymao 外部任务结束，等待器将在 GPU1 空闲后运行 `prepare.py --fold-device cuda` 并在通过后启动 `pipeline.py`（仅 GPU1，slots=3）；截至 2026-12-21 18:20 尚未 GPU 预检或正式训练，因此本文件仍只报告方案与实测初值/本地检查，不报告正式 test F1 或部署 GFLOPs。
 
 ## 1　Run4 给出的约束
 

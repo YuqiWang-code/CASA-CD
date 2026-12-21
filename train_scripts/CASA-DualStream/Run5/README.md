@@ -2,7 +2,7 @@
 
 本目录对应 `casa_dualstream_run5_v1`，是 Run5 的本地预检、调度与结果归档入口；模型源码在仓库根 `models/`（当前为 Run5 工作树；协议、四臂、参数量与模块说明见 [models/README.md](../../../models/README.md)）。方案文档见 [Run5 方案](../../../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)，最近已完成的正式实验为 [Run4 归档](../../../docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)。
 
-> **当前状态（2026-12-21）**：Run5 模型与 11 个脚本已实现；按方案复核后补齐严格 FP32 预检折叠、staged runtime 哈希核对、方案编号映射、online/EMA 各自最佳记录与续训校验，本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、本目录 `validate.py` 和 `prepare.py --fold-device cpu` 全部通过。**尚未上传服务器、尚未 GPU 预检、尚未启动正式训练，Run5 尚无正式指标或 GFLOPs**；不要把 Run4 结果写成 Run5 结果，也不要重复启动 Run4。
+> **当前状态（2026-12-21 18:20）**：Run5 模型与 11 个脚本已实现；按方案复核后补齐严格 FP32 预检折叠、staged runtime 哈希核对、方案编号映射、online/EMA 各自最佳记录与续训校验，本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、本目录 `validate.py` 和 `prepare.py --fold-device cpu` 全部通过。已执行 `bootstrap.py` 上传服务器（runtime base commit `94a7cc2`，28 文件指纹）并通过远端环境探测；输出根 `wait_and_start.sh`（等待 GPU1 空闲且无计算进程）已启动（等待器 PID 295273，日志 `wait_start.log`），当前 GPU1 被 xymao 的 `workspace/DMRF-UNet_v2_aug.py` 占用，等待其结束后自动执行服务器 `prepare.py --fold-device cuda`，通过后启动 `pipeline.py`（`DUAL_SLOTS=3`，仅物理 GPU1，能并行则并行）。**截至该时间尚未 GPU 预检、尚未启动正式训练，Run5 尚无正式指标或 GFLOPs**；不要把 Run4 结果写成 Run5 结果，也不要重复启动 Run4 或已在运行的等待器。
 
 ## 四臂与 8 任务矩阵
 
@@ -56,7 +56,7 @@ python train_scripts/CASA-DualStream/Run5/prepare.py --fold-device cpu
 
 2026-12-21 本地结果：四臂训练/部署参数见上表；部署折叠最大差 2.38e-7–2.98e-7（≤2e-4）、二值差 0；no-op 守卫与梯度全部非零；一步 smoke/EMA 通过；双轨 best、checkpoint 续训校验与增强报告/checkpoint 一致性测试通过；staged runtime 28 文件重算校验通过，篡改文件/多余文件/错误协议均按预期拒绝；`prepare.py` 在本地 `outputs/CASA-DualStream/Run5/` 重新生成 `runtime/`（28 文件）、manifest 与 `readiness.json`（passed=true，8 jobs，GPU1，slots=3）。本地 runtime 内包含当前 `models/` 与 11 个 Run5 文件；**不要**在未重跑预检的情况下修改 staged runtime。
 
-## 服务器路径（仅配置，尚未上传/运行）
+## 服务器路径（已上传，GPU1 排队中）
 
 - 输出根：`/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5`
 - 冻结 runtime：`/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/runtime`
@@ -64,4 +64,4 @@ python train_scripts/CASA-DualStream/Run5/prepare.py --fold-device cpu
 - 数据：`/share_datasets/CD/{LEVIR-CD-256,SYSU-CD-256}`
 - 预训练：`/home/yqwang/projects/CASA-CD/pretrained_weight/mobilenet_v2-b0353104.pth`
 
-后续上机步骤（需另行授权/确认）：`bootstrap.py` → 在服务器 GPU1 运行 `runtime/.../Run5/prepare.py --fold-device cuda` → 核对 `readiness.json`/折叠/GPU 空闲后 `launch_remote.py` 启动 `pipeline.py`；不得使用 GPU0 或触碰外部任务。
+已执行：`bootstrap.py`（上传 runtime 并完成远端环境探测，runtime base commit `94a7cc2`，28 文件）；在输出根写入并启动 `wait_and_start.sh`，以 `launch_remote.py` 后台运行、日志为 `wait_start.log`。等待器每 30 秒检查 `nvidia-smi -i 1`：仅当 GPU1 无计算进程且空闲显存 ≥30,000 MiB 时，自动运行 `CUDA_VISIBLE_DEVICES=1 python prepare.py --fold-device cuda`，成功后 `exec python pipeline.py`；任何一方异常均保留日志供排查。不得使用 GPU0，不得 kill xymao 外部任务，也不要重复启动等待器/`pipeline.py`；若需重新排队，先确认 `wait_and_start.sh`/`pipeline.py` 不在运行并检查 `wait_start.log`、`pipeline_status.json`。

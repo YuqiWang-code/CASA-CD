@@ -2,7 +2,7 @@
 
 本目录只保留当前 Run5 工作树（协议 `casa_dualstream_run5_v1`）：MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ MCCD-GP 归一化门控残差传播（`model/dual_tar.py`）→ 可关闭的双曲注意力（`model/layers/hyperbolic_attention.py`）→ 128→64 融合 → DCR 解码器（`model/str_dcr.py`）。四臂均保留 MCCD 与 DCR；旧 Run1–Run4 的 `BASE`/`EncoderFusion`、校准决策链和独立证据分类损失不在本树，Run4 代码和历史快照保存在 git 历史与 `docs/temporary/`。
 
-方案文档：[Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)；调度脚本与验证命令：[Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。Run5 已通过本地全部单测、`validate.py` 和 `prepare.py --fold-device cpu`，并按方案复核补齐严格 FP32 预检折叠、staged runtime 哈希核对、双轨 best 记录/恢复与报告一致性校验；**尚未上传服务器、尚未预检、尚无正式训练 F1**；最近一轮正式归档结果为 Run4（见 [Run4 TXT 快照](../docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt) 与根 `README.md`）。
+方案文档：[Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)；调度脚本与验证命令：[Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。Run5 已通过本地全部单测、`validate.py` 和 `prepare.py --fold-device cpu`，并按方案复核补齐严格 FP32 预检折叠、staged runtime 哈希核对、双轨 best 记录/恢复与报告一致性校验；**已上传服务器（runtime base commit `94a7cc2`）并在物理 GPU1 排队等待外部任务结束，尚未服务器 GPU 预检、尚无正式训练 F1**；最近一轮正式归档结果为 Run4（见 [Run4 TXT 快照](../docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt) 与根 `README.md`）。
 
 ## 四个消融臂
 
