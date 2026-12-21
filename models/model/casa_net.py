@@ -1,9 +1,9 @@
-"""MobileNetV2 encoder -> DualStream-Run3 -> DCR network.
+"""MobileNetV2 encoder -> DualStream-Run4 -> DCR network.
 
 Four clean ablation arms are supported:
-  ALL      : MCCD decomposition + hyperbolic paired attention + fusion + DCR
-  WO_ATTN  : MCCD decomposition + fusion + DCR (no attention)
-  WO_MCCD  : plain decomposition + hyperbolic paired attention + fusion + DCR
+  ALL      : MCCD-GP decomposition + GHPA-R4 attention + fusion + DCR
+  WO_ATTN  : MCCD-GP decomposition + fusion + DCR (no attention)
+  WO_MCCD  : plain decomposition + GHPA-R4 attention + fusion + DCR
   BASE     : per-scale encoder concat fusion + DCR
 
 Only DCR is retained as the decoder.  There is no plain decoder, detail head,
@@ -81,17 +81,18 @@ class CASANet(nn.Module):
         self.decoder = DCRDecoder(dim=64)
         self.head = nn.Conv2d(64, 1, 1)
 
-    def _decode_streams(self, a, b, return_aux):
+    def _decode_streams(self, a, b, return_aux, return_controls=False):
         features_a, features_b = self.encoder(a), self.encoder(b)
         if not self.use_dualstream:
             return (self.encoder_fusion(features_a[1:], features_b[1:]),
                     None, {})
-        m_list, d_list = self.dual_tar(features_a[1:], features_b[1:])
+        m_list, d_list, radii = self.dual_tar(features_a[1:], features_b[1:])
         evidence = None
         auxiliary = {}
         if self.attention is not None:
             evidence, auxiliary = self.attention(
-                m_list, d_list, return_aux=return_aux)
+                m_list, d_list, radii, return_aux=return_aux,
+                return_controls=return_controls)
         enhanced = self.fuse(m_list, d_list)
         return enhanced, evidence, auxiliary
 
@@ -101,24 +102,39 @@ class CASANet(nn.Module):
 
     @staticmethod
     def _fuse_evidence(z0, evidence_logits, size):
-        """Direct equal-weight residual fusion of calibrated evidence logits."""
-        maps = [CASANet._resize(evidence, size)
-                for evidence in evidence_logits]
-        average = torch.stack(maps, dim=0).mean(dim=0).float()
-        return z0.float() + average
+        """Direct equal-weight residual fusion of final evidence logits."""
+        return z0.float() + CASANet._mean_maps(evidence_logits, size)
 
-    def forward(self, a, b, return_aux=False):
+    @staticmethod
+    def _mean_maps(maps, size):
+        resized = [CASANet._resize(item.float(), size) for item in maps]
+        return torch.stack(resized, dim=0).mean(dim=0).float()
+
+    def forward(self, a, b, return_aux=False, return_controls=False):
         """Return four probabilities, or raw logits and optional auxiliary data."""
-        enhanced, evidence, auxiliary = self._decode_streams(a, b, return_aux)
+        enhanced, evidence, auxiliary = self._decode_streams(
+            a, b, return_aux, return_controls=return_controls)
         pyramid = self.decoder.forward_pyramid(enhanced)
-        coarse = self.head(pyramid[0])
-        primary = self._resize(coarse, a.shape[-2:])
+        z0 = self._resize(self.head(pyramid[0]), a.shape[-2:])
+        primary = z0
+        evidence_mean = None
         if evidence is not None:
-            primary = self._fuse_evidence(primary, evidence, a.shape[-2:])
+            evidence_mean = self._mean_maps(evidence, a.shape[-2:])
+            primary = z0.float() + evidence_mean
         logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
                              for feature in pyramid[1:]))
         if return_aux:
-            return logits, dict(auxiliary)
+            extra = dict(auxiliary)
+            if evidence is not None:
+                extra["z0"] = z0
+                extra["evidence_mean"] = evidence_mean
+                if "evidence_control_logits" in auxiliary:
+                    extra["evidence_control_mean"] = self._mean_maps(
+                        auxiliary["evidence_control_logits"], a.shape[-2:])
+                if "evidence_net_logits" in auxiliary:
+                    extra["evidence_net_mean"] = self._mean_maps(
+                        auxiliary["evidence_net_logits"], a.shape[-2:])
+            return logits, extra
         return tuple(logit.sigmoid() for logit in logits)
 
     def predict(self, a, b):

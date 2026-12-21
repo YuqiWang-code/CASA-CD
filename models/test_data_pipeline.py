@@ -1,4 +1,4 @@
-"""Data pipeline tests for the clean CASA-DualStream tree.
+"""Data pipeline tests for the clean CASA-DualStream Run4 tree.
 
 Run from the repository root with:
 
@@ -17,7 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dataset import casa_transforms as T
 from dataset.dataset import Dataset, read_list
-from train_CASA import DATA_PROTOCOL, MEAN, STD, make_loader, write_augmentation_report
+from train_CASA import (
+    DATA_PROTOCOL,
+    MEAN,
+    STD,
+    make_loader,
+    read_augmentation_report,
+    write_augmentation_report,
+)
 
 
 def _raw_pair(height=32, width=40, seed=0):
@@ -146,17 +153,23 @@ def test_crop_augmentations():
     rng = np.random.default_rng(3)
     image = rng.integers(0, 256, (256, 256, 6), dtype=np.uint8)
     label = np.zeros((256, 256), dtype=np.uint8)
-    label[10:12, 10:12] = 255        # area 4: small changed object
-    label[100:140, 100:140] = 255    # area 1600: large changed object
+    label[100:120, 100:120] = 255       # eligible component, area 400
+    label[10:18, 10:18] = 255           # ineligible small component, area 64
 
     original_uniform = random.uniform
     original_randint = random.randint
-    original_choices = random.choices
+    original_choice = random.choice
     try:
-        # Aug-3: deterministic 0.8 scale, top-left crop, 205 -> 256 resize.
+        # Aug-3: dataset-configured scale is mandatory and deterministic.
+        try:
+            T.ZoomRandomCrop()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("ZoomRandomCrop accepted missing scale bounds")
         random.uniform = lambda low, high: 0.8
         random.randint = lambda low, high: low
-        zoom = T.ZoomRandomCrop()
+        zoom = T.ZoomRandomCrop(output_size=256, scale_min=0.8, scale_max=0.8)
         zoomed = zoom(image, label)
         expected = cv2.resize(
             image[:205, :205], (256, 256), interpolation=cv2.INTER_LINEAR)
@@ -166,103 +179,146 @@ def test_crop_augmentations():
         assert np.array_equal(zoomed[0], expected)
         assert np.array_equal(zoomed[1], expected_label)
         assert zoom.last["crop_size"] == 205
+        assert zoom.last["scale"] == 0.8
+        assert zoom.last["top"] == 0 and zoom.last["left"] == 0
 
-        # Aug-4: deterministic selection of the small component and window.
+        # Aug-4: deterministic LEVIR window and eligible component selection.
         random.randint = lambda low, high: low
-        random.choices = lambda pool, weights, k: [min(
-            pool, key=lambda item: item["area"])]
-        small = T.SmallObjectCenterCrop()
-        cropped = small(image, label)
-        assert cropped[0].shape == (256, 256, 6)
-        assert cropped[1].shape == (256, 256)
-        assert set(np.unique(cropped[1])).issubset({0, 255})
-        assert small.last["branch"] == "small"
-        assert small.last["component_area"] == 4
-        assert small.last["window"] == 128
-        assert (cropped[1] > 0).any()
+        random.choice = lambda pool: pool[0]
+        target = T.TargetObjectCrop(
+            output_size=256, min_window=192, max_window=224,
+            min_area=256, max_area=1023)
+        hit = target(image, label)
+        assert hit[0].shape == (256, 256, 6)
+        assert hit[1].shape == (256, 256)
+        assert set(np.unique(hit[1])).issubset({0, 255})
+        assert target.last["branch"] == "hit"
+        assert target.last["component_area"] == 400
+        assert target.last["window"] == 192
+        assert target.last["top"] == 0 and target.last["left"] == 0
+        assert (hit[1] > 0).any()
 
-        # Fallback when no 1..32px component exists.
-        large_only = np.zeros((256, 256), dtype=np.uint8)
-        large_only[80:120, 80:120] = 255
-        fallback = T.SmallObjectCenterCrop()
-        fallback(image, large_only)
-        assert fallback.last["branch"] == "fallback"
-        assert fallback.last["component_area"] == 1600
-
-        # Empty mask: identity, not resized.
+        # Empty mask is an identity branch, not a resize.
         empty_label = np.zeros((256, 256), dtype=np.uint8)
-        empty = T.SmallObjectCenterCrop()
+        empty = T.TargetObjectCrop()
         unchanged = empty(image, empty_label)
         assert unchanged[0] is image and unchanged[1] is empty_label
         assert empty.last == {"branch": "empty"}
-    finally:
-        random.uniform = original_uniform
-        random.randint = original_randint
-        random.choices = original_choices
 
-    # Mutually exclusive branch selection (exactly one of the branch classes).
-    crop = T.CropBranch()
-    crop.small = lambda img, lab: [img, lab]
-    crop.zoom = lambda img, lab: [img, lab]
-    photo = T.PhotoBranch()
-    photo.shared = lambda img, lab: [img, lab]
-    photo.independent = lambda img, lab: [img, lab]
-    original_random = random.random
-    try:
-        for value in (0.10, 0.30, 0.80):
-            random.random = lambda value=value: value
-            crop(image, label)
-        assert crop.counts == {
-            "small": 1, "fallback": 0, "empty": 0, "zoom": 1, "none": 1}
-        # The Aug-4 draw must report the actual small-object outcome rather
-        # than collapsing fallback/empty into "small".
-        class StubSmall(object):
-            def __init__(self, branch):
-                self.last = {"branch": branch}
+        # No eligible component (only a large area or too-small area) is identity.
+        no_candidate_label = np.zeros((256, 256), dtype=np.uint8)
+        no_candidate_label[80:120, 80:120] = 255  # area 1600 > 1023
+        no_candidate = T.TargetObjectCrop()
+        unchanged = no_candidate(image, no_candidate_label)
+        assert unchanged[0] is image and unchanged[1] is no_candidate_label
+        assert no_candidate.last == {"branch": "no_candidate", "window": 192}
+        tiny_label = np.zeros((256, 256), dtype=np.uint8)
+        tiny_label[10:18, 10:18] = 255
+        tiny = T.TargetObjectCrop()
+        unchanged = tiny(image, tiny_label)
+        assert unchanged[0] is image and unchanged[1] is tiny_label
+        assert tiny.last == {"branch": "no_candidate", "window": 192}
+
+        # Dataset recipes: LEVIR has target/zoom/original, SYSU has no target.
+        levir = T.CropBranch("LEVIR-CD-256")
+        sysu = T.CropBranch("SYSU-CD-256")
+        levir_cfg = T.get_augmentation_config("LEVIR-CD-256")
+        sysu_cfg = T.get_augmentation_config("SYSU-CD-256")
+        assert levir.target_probability == levir_cfg["target_crop_p"] == 0.25
+        assert levir.zoom_probability == levir_cfg["zoom_crop_p"] == 0.30
+        assert levir.original_probability == levir_cfg["original_crop_p"] == 0.45
+        assert sysu.target is None and sysu.target_probability == 0.0
+        assert sysu.zoom_probability == sysu_cfg["zoom_crop_p"] == 0.35
+        assert sysu.original_probability == sysu_cfg["original_crop_p"] == 0.65
+
+        # CropBranch: mutually exclusive branches and exact outcome accounting.
+        class StubCrop(object):
+            def __init__(self, detail=None):
+                self.last = detail if detail is not None else {}
 
             def __call__(self, img, lab):
                 return [img, lab]
 
-        crop = T.CropBranch()
-        crop.zoom = lambda img, lab: [img, lab]
-        random.random = lambda: 0.10
-        for branch in ("fallback", "empty"):
-            crop.small = StubSmall(branch)
-            crop(image, label)
-        crop.small = StubSmall("small")
-        crop(image, label)
-        assert crop.counts == {
-            "small": 1, "fallback": 1, "empty": 1, "zoom": 0, "none": 0}
-        crop = T.CropBranch()
-        crop.small = lambda img, lab: [img, lab]
-        crop.zoom = lambda img, lab: [img, lab]
-        for value in (0.10, 0.60, 0.90):
-            random.random = lambda value=value: value
-            photo(image, label)
-        assert photo.counts == {"shared": 1, "independent": 1, "none": 1}
-    finally:
-        random.random = original_random
+        crop = T.CropBranch("LEVIR-CD-256")
+        crop.target = StubCrop({"branch": "hit", "window": 192})
+        crop.zoom = StubCrop({"scale": 0.9})
+        original_random = random.random
+        try:
+            for value in (0.10, 0.40, 0.80):
+                random.random = lambda value=value: value
+                crop(image, label)
+            assert crop.counts == {
+                "hit": 1, "empty": 0, "no_candidate": 0, "zoom": 1, "original": 1}
+            assert crop.last_branch == "original"
+            for outcome in ("empty", "no_candidate"):
+                crop.target = StubCrop({"branch": outcome})
+                random.random = lambda: 0.10
+                crop(image, label)
+            assert crop.counts["empty"] == 1
+            assert crop.counts["no_candidate"] == 1
+            assert crop.counts["hit"] == 1
+            assert crop.last_branch == "no_candidate"
+            # Foreground fractions are recorded before/after the chosen branch.
+            crop.target = StubCrop({"branch": "hit"})
+            original_random = random.random
+            random.random = lambda: 0.10
+            empty_label = np.zeros((256, 256), dtype=np.uint8)
+            crop(image, empty_label)
+            assert crop.last_before_fg == 0.0 and crop.last_after_fg == 0.0
+            labeled = np.zeros((256, 256), dtype=np.uint8)
+            labeled[:128, :] = 255
+            crop(image, labeled)
+            assert crop.last_before_fg == 0.5 and crop.last_after_fg == 0.5
+        finally:
+            random.random = original_random
 
-    for probabilities in ((0.6, 0.5), (-0.1, 0.2)):
+        # PhotoBranch: same three-way exclusivity and statistics.
+        class StubPhoto(object):
+            def __call__(self, img, lab):
+                return [img, lab]
+
+        photo = T.PhotoBranch()
+        photo.shared = StubPhoto()
+        photo.independent = StubPhoto()
+        original_random = random.random
         try:
-            T.CropBranch(small_probability=probabilities[0],
-                         zoom_probability=probabilities[1])
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("invalid crop probabilities accepted")
-        try:
-            T.PhotoBranch(shared_probability=probabilities[0],
-                          independent_probability=probabilities[1])
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("invalid photometric probabilities accepted")
+            for value in (0.10, 0.60, 0.90):
+                random.random = lambda value=value: value
+                photo(image, label)
+            assert photo.counts == {"shared": 1, "independent": 1, "none": 1}
+            assert photo.last_branch == "none"
+        finally:
+            random.random = original_random
+
+        for probabilities in ((0.6, 0.5), (-0.1, 0.2)):
+            try:
+                T.PhotoBranch(shared_probability=probabilities[0],
+                              independent_probability=probabilities[1])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid photometric probabilities accepted")
+    finally:
+        random.uniform = original_uniform
+        random.randint = original_randint
+        random.choice = original_choice
+
+    # Cross-check that the configured branch probabilities are respected.
+    for dataset_name in T.DATASET_NAMES:
+        cfg = T.get_augmentation_config(dataset_name)
+        crop = T.CropBranch(dataset_name)
+        assert abs(crop.target_probability + crop.zoom_probability
+                   + crop.original_probability - 1.0) < 1e-9
+        assert crop.zoom_probability == cfg["zoom_crop_p"]
+        photo = T.PhotoBranch()
+        assert abs(photo.shared_probability + photo.independent_probability
+                   + T.AUGMENTATION_DEFAULTS["photometric_none_p"] - 1.0) < 1e-9
 
 
 def test_raw_dataset_and_loader():
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+        root = Path(tmp) / "LEVIR-CD-256"
+        root.mkdir()
         names = ["a.png", "b.png", "c.png"]
         _write_fixture(root, names)
         (root / "list").mkdir()
@@ -305,55 +361,122 @@ def test_raw_dataset_and_loader():
 
         tracked_loader = make_loader(
             root, "train", batch_size=2, workers=0, seed=12, track_branches=True)
-        tracked_images, tracked_labels, crop_tags, photo_tags = next(iter(tracked_loader))
+        (tracked_images, tracked_labels, crop_tags, photo_tags,
+         before_fg, after_fg) = next(iter(tracked_loader))
         assert tracked_images.shape == (2, 6, 256, 256)
         assert tracked_labels.shape == (2, 1, 256, 256)
-        assert set(crop_tags).issubset({"small", "fallback", "empty", "zoom", "none"})
-        assert set(photo_tags).issubset({"shared", "independent", "none"})
+        assert set(crop_tags).issubset(T.CROP_BRANCH_KEYS)
+        assert set(photo_tags).issubset(T.PHOTO_BRANCH_KEYS)
+        assert before_fg.shape == (2,) and after_fg.shape == (2,)
+        assert torch.isfinite(before_fg).all() and torch.isfinite(after_fg).all()
+        try:
+            make_loader(root, "val", batch_size=2, workers=0,
+                        seed=12, track_branches=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("tracking branches on val split was accepted")
 
 
 def test_protocol_defaults_and_report():
     defaults = T.AUGMENTATION_DEFAULTS
-    for key, value in defaults.items():
-        assert DATA_PROTOCOL[key] == value, key
-    assert DATA_PROTOCOL["augmentation_version"] == "run3_v1"
-    assert DATA_PROTOCOL["crop_branch"] == "mutually_exclusive"
-    assert DATA_PROTOCOL["photometric_branch"] == "mutually_exclusive"
+    for dataset_name in T.DATASET_NAMES:
+        config = T.get_augmentation_config(dataset_name)
+        assert DATA_PROTOCOL[dataset_name]["augmentation_version"] == "run4_v1"
+        for key, value in defaults.items():
+            assert config[key] == value, (dataset_name, key)
+        assert (config["target_crop_p"] + config["zoom_crop_p"]
+                + config["original_crop_p"]) == 1.0
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["target_crop_p"] == 0.25
+    assert DATA_PROTOCOL["SYSU-CD-256"]["target_crop_p"] == 0.0
+    assert DATA_PROTOCOL["SYSU-CD-256"]["zoom_crop_p"] == 0.35
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["zoom_crop_p"] == 0.30
+    assert T.CROP_BRANCH_KEYS == ("hit", "empty", "no_candidate", "zoom", "original")
+    try:
+        T.get_augmentation_config("WHU-CD-256")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown dataset accepted by augmentation config")
+    try:
+        T.CropBranch("WHU-CD-256")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown dataset accepted by CropBranch")
 
-    crop = T.CropBranch()
-    assert crop.small_probability == defaults["small_object_crop_p"]
-    assert crop.zoom_probability == defaults["zoom_crop_p"]
-    photo = T.PhotoBranch()
-    assert photo.shared_probability == defaults["photometric_shared_p"]
-    assert photo.independent_probability == defaults["photometric_independent_p"]
-
+    common = dict(
+        crop_before_by_branch={"hit": 2.0, "empty": 1.0, "no_candidate": 0.0,
+                               "zoom": 1.0, "original": 2.0},
+        crop_after_by_branch={"hit": 2.5, "empty": 1.0, "no_candidate": 0.0,
+                              "zoom": 1.5, "original": 2.0},
+    )
+    counts = {
+        "crop": {"hit": 2, "empty": 1, "no_candidate": 0, "zoom": 1, "original": 2},
+        "photo": {"shared": 3, "independent": 2, "none": 1},
+        "crop_before_sum": 6.0,
+        "crop_after_sum": 7.0,
+        **common,
+    }
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "augmentation_report.json"
-        counts = {
-            "crop": {"small": 2, "fallback": 1, "empty": 2, "zoom": 2, "none": 3},
-            "photo": {"shared": 5, "independent": 3, "none": 2},
-        }
-        report = write_augmentation_report(path, counts, 10)
-        assert report["counted_samples"] == 10
+        report = write_augmentation_report(path, counts, 6, "LEVIR-CD-256")
+        assert report["counted_samples"] == 6
+        assert report["dataset"] == "LEVIR-CD-256"
         assert report["scope"] == "cumulative"
-        assert report["configured"] == defaults
+        assert report["configured"] == T.get_augmentation_config("LEVIR-CD-256")
         assert report["crop_counts"] == counts["crop"]
         assert report["photo_counts"] == counts["photo"]
-        assert report["crop_ratios"]["small"] == 0.2
-        assert report["crop_ratios"]["fallback"] == 0.1
-        assert report["crop_ratios"]["empty"] == 0.2
-        assert report["photo_ratios"]["none"] == 0.2
-        assert report["totals"] == {"crop": 10, "photo": 10}
+        assert report["crop_ratios"]["hit"] == 2 / 6
+        assert report["crop_ratios"]["no_candidate"] == 0.0
+        assert report["photo_ratios"]["none"] == 1 / 6
+        assert report["crop_foreground"]["before_sum"] == 6.0
+        assert report["crop_foreground"]["after_sum"] == 7.0
+        assert report["crop_foreground"]["before_ratio"] == 1.0
+        assert report["crop_foreground"]["after_ratio"] == 7.0 / 6.0
+        assert report["crop_foreground"]["before_by_branch"]["hit"] == 1.0
+        assert report["crop_foreground"]["after_by_branch"]["hit"] == 1.25
+        assert report["crop_foreground"]["before_by_branch"]["no_candidate"] == 0.0
+        assert report["crop_foreground"]["before_by_branch_sum"]["hit"] == 2.0
+        assert report["totals"] == {"crop": 6, "photo": 6}
         assert path.is_file()
+
+        restored = read_augmentation_report(path, "LEVIR-CD-256")
+        assert restored["samples"] == 6
+        assert dict(restored["crop"]) == counts["crop"]
+        assert dict(restored["photo"]) == counts["photo"]
+        assert restored["crop_before_sum"] == 6.0
+        assert restored["crop_after_sum"] == 7.0
+        assert restored["crop_before_by_branch"]["hit"] == 2.0
         try:
-            write_augmentation_report(
-                path, {"crop": {"small": 2, "fallback": 1, "empty": 2,
-                                "zoom": 2, "none": 2},
-                       "photo": counts["photo"]}, 10)
+            read_augmentation_report(path, "SYSU-CD-256")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("dataset-mismatched report was accepted")
+
+        bad = dict(counts)
+        bad["crop"] = dict(counts["crop"], empty=0)
+        try:
+            write_augmentation_report(path, bad, 6, "LEVIR-CD-256")
         except ValueError:
             pass
         else:
             raise AssertionError("mismatched augmentation counts accepted")
+        bad = dict(counts)
+        bad["crop_before_sum"] = 5.0
+        try:
+            write_augmentation_report(path, bad, 6, "LEVIR-CD-256")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mismatched foreground sum accepted")
+        try:
+            write_augmentation_report(path, counts, 6, "WHU-CD-256")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unknown dataset accepted by report writer")
 
 
 if __name__ == "__main__":
@@ -362,4 +485,4 @@ if __name__ == "__main__":
     test_crop_augmentations()
     test_raw_dataset_and_loader()
     test_protocol_defaults_and_report()
-    print("CASA-DualStream Run3 data pipeline tests PASS")
+    print("CASA-DualStream Run4 data pipeline tests PASS")

@@ -712,3 +712,16 @@ P2 最小确认（2026-12-15 11:05 启动，按用户指令仅用 GPU 1；12:05 
 - 正式 F1（LEVIR / SYSU）：ALL 90.35 / 82.30，WO_ATTN 90.25 / 82.26，WO_MCCD 90.43 / 80.48，BASE 90.16 / 81.16。SYSU ALL 最高，ALL−WO_ATTN +0.039、ALL−WO_MCCD +1.821、ALL−BASE +1.145 pp；LEVIR ALL 90.35 低于 Run2 ALL 90.59，未过预设门槛；单 seed 无显著性与 WHU/CDD 端到端结果。
 - 部署 GFLOPs（fvcore 支持算子口径、1 MAC=1 FLOP、服务器 GPU1）：ALL 0.9566、WO_ATTN 0.9423、WO_MCCD 0.9640、BASE 0.8781。训练/部署参数：ALL 与 WO_MCCD 1.993124/1.955480、WO_ATTN 1.988943/1.951364、BASE 1.953740/1.916161。
 - 归档：xlsx 565 行（564 条正式数据，含 Run3 8 行与 FLOPs 回填）；Run3 TXT 快照（14 个源码文件 + 564 行指标）已更新；根 README、models/README、train_scripts/CASA-DualStream/Run3/README、Run3 方案 §7/§8、AGENTS.md §0 已同步；本轮代码/文档/快照提交并推送 GitHub。
+
+## 2026-12-20 Run4 审核修复、服务器预检与 GPU1 启动
+- 按用户评审意见修复 Run4：`train_CASA.py` 修正部署 `max_diff` 汇总与 `elapsed_seconds` 续训累计；增强计数与 elapsed 从 checkpoint 恢复；`module_config`/README 的 MCCD 公式改为 S2/S3 两个独立 32 通道 RMSNorm 组再乘 `r_d`/`r_p`、S4 使用联合半径；`WO_MCCD` 继承同数据集 `ALL/calibration_decision.json`；`pipeline.py --resume` 识别 exec 后的 `train_CASA.py` 子进程；默认训练前向不再计算 evidence 对照，仅 `evaluate_variants` 显式开启。
+- 本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、Run4 `validate.py`、`prepare.py --fold-device cpu` 全部通过；四臂折叠最大差均 ≤3.0e-7（≤2e-4）。
+- 服务器 `bootstrap.py` 上传 Run4 runtime（base_commit `1d64a27`，28 文件，bundle 159650 bytes）；仅在物理 GPU1 执行 `prepare.py --fold-device cuda` 预检通过（四臂 smoke、折叠 ≤3.3e-7、逐图评估、readiness passed=true）。
+- 2026-12-20 22:21 在 GPU1 启动 `pipeline.py` 三槽训练（预留 ALL 10500 / WO_ATTN 10000 / WO_MCCD 10500 / BASE 9500 MiB）；当前 active：ALL/LEVIR-CD-256、ALL/SYSU-CD-256、WO_ATTN/LEVIR-CD-256；GPU1 约 28.6/32.6 GiB，GPU0 外部任务未触碰；三日志已推进到 step=100 且 loss 正常下降。尚无正式 Run4 指标；训练结束后再按流程收集、测 GFLOPs 与归档。
+
+## 2026-12-21 Run4 8/8 完成、部署 GFLOPs 实测与正式归档
+- 服务器 Run4 于 2026-12-20 22:21 → 2026-12-21 09:46（约 11h25m）在 GPU1 三槽并行完成 8/8（`failed=[]`），所有正式训练日志各含 1 个完整 TEST RESULTS 块；`selection_split=val`、`independent_test=true`、test 主阈值 0.5。GPU0 外部任务全程未触碰。
+- 正式 F1（LEVIR / SYSU）：ALL 90.82 / 80.51，WO_ATTN 90.73 / 81.29，WO_MCCD 90.75 / 80.46，BASE 90.66 / 81.12。SYSU WO_ATTN 最高；ALL 较 WO_ATTN −0.777 pp、较 BASE −0.613 pp、较 WO_MCCD +0.052 pp，本轮不支持 Run4 结构在 SYSU 有正收益。ALL 外部证据校准：LEVIR val 0.912662 vs 0.912559→选择系数 1.0（test 90.82 不变）；SYSU val 0.805118 vs 0.808957→选择 0.75（test ALL 80.82、WO_MCCD 继承后 80.65）。相对 Run3 同名臂 LEVIR +0.32～+0.50 pp，SYSU ALL −1.79、WO_ATTN −0.97 pp；单 seed、跨轮配方混杂，不能单组件归因；WHU/CDD 未做 Run4 端到端训练。
+- 训练/部署参数：ALL 与 WO_MCCD 1.993124M/1.955480M，WO_ATTN 1.988943M/1.951364M，BASE 1.953740M/1.916161M。服务器 `Run4/analysis/flops/run4_deploy_flops.json`（fvcore 0.1.5.post20221221、switch_to_deploy、FP32、batch=1、两期 1x3x256x256、1 MAC=1 FLOP、仅支持算子）部署 GFLOPs：ALL 0.9566、WO_ATTN 0.9423、WO_MCCD 0.9640、BASE 0.8781，与 Run3 同名臂一致；unsupported_count 25/17/23/4。
+- 已下载 8 组结果与评估产物并生成 `comparison.md/json`（85 个产物）；`experiment_metrics.xlsx` 572 条数据行（Run4 8 行，含 Params/Trainable/FLOPs），非空 FLOPs 119 行（Run2 8 行按 0.9535/0.9392/0.9609/0.8781 回填，Run3 与 Run4 各 8 行）；Run4 TXT 快照 14 源码 + 572 指标行、119 非空 FLOPs 与 xlsx 对齐。
+- 已同步根 README（Run3 改上一轮主线 + 新增 Run4 节）、Run4 方案 §10、`models/README.md`、`train_scripts/CASA-DualStream/Run4/README.md`、`AGENTS.md` §0（Run4 当前主线；14 源码快照）和本 STATE；最终提交并推送 GitHub 后工作区保持 clean。Run4 已完成，不重复启动。

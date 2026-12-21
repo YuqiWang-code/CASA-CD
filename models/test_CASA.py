@@ -1,15 +1,18 @@
-"""Unit tests for CASA-DualStream Run3.
+"""Unit tests for CASA-DualStream Run4.
 
 Run from the repository root with:
 
     python models/test_CASA.py
 """
 import copy
+import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,10 +24,12 @@ from model.dual_tar import (
     MultiScaleDualTAR,
     PlainDualDecompositionStage,
     RMSNorm,
+    energy_radii,
     mccd_terms,
 )
 from model.layers.hyperbolic_attention import (
     HyperbolicPairedAttention,
+    geodesic_content_score,
     lorentz_distance,
     lorentz_lift,
 )
@@ -32,15 +37,49 @@ from model.metric_tool import ConfuseMatrixMeter
 from operating_point import ThresholdCounts
 from train_CASA import (
     BASE_LR,
+    DEEP_SUPERVISION_WEIGHTS,
+    ENCODER_LR_MULT,
+    DATA_PROTOCOL,
+    ModelEMA,
     attention_decay_names,
+    build_all_calibration,
+    build_module_config,
+    calibration_decision_path,
+    empty_augmentation_counts,
     evidence_loss,
+    evidence_variant_logits,
     guide_loss,
+    inherited_calibration_record,
+    is_better_candidate,
     learning_rate,
+    load_all_calibration_decision,
+    loss_function,
     make_optimizer,
+    read_checkpoint_elapsed,
+    resolve_dataset_name,
+    restore_augmentation_counts,
+    serialize_augmentation_counts,
     training_losses,
     update_learning_rate,
     verify_deployment,
+    write_calibration_decision,
 )
+
+
+def _reference_group_norm(stage, difference, r_d, r_p):
+    half = stage.half
+    eps = stage.norm_d.eps
+    gain = stage.norm_d.weight.view(1, -1, 1, 1)
+    signed = difference[:, :half]
+    magnitude = difference[:, half:]
+    signed_scale = torch.rsqrt(
+        signed.pow(2).mean(dim=1, keepdim=True) + eps)
+    magnitude_scale = torch.rsqrt(
+        magnitude.pow(2).mean(dim=1, keepdim=True) + eps)
+    return torch.cat((
+        signed * signed_scale * gain[:, :half] * r_d,
+        magnitude * magnitude_scale * gain[:, half:] * r_p,
+    ), dim=1)
 
 
 def test_rms_norm_and_mccd_formula():
@@ -72,14 +111,44 @@ def test_rms_norm_and_mccd_formula():
     assert torch.allclose(swap_c, c)
     assert torch.allclose(swap_r, r)
 
+    r_d, r_p, radius = energy_radii(a, b)
+    channels = a.shape[1]
+    denom = ((a.pow(2).sum(dim=1, keepdim=True)
+              + b.pow(2).sum(dim=1, keepdim=True)) / channels + 1e-6)
+    d_norm = torch.linalg.vector_norm(d, dim=1, keepdim=True)
+    p_norm = torch.linalg.vector_norm(p, dim=1, keepdim=True)
+    factor = math.sqrt(2.0 / channels)
+    expected_rd = factor * d_norm * torch.rsqrt(denom)
+    expected_rp = factor * p_norm * torch.rsqrt(denom)
+    expected_radius = torch.sqrt(
+        (d_norm.square() + p_norm.square()) / (channels * denom))
+    assert torch.allclose(r_d, expected_rd, atol=1e-6)
+    assert torch.allclose(r_p, expected_rp, atol=1e-6)
+    assert torch.allclose(radius, expected_radius, atol=1e-6)
+    assert torch.allclose(radius.square(), 0.5 * (r_d.square() + r_p.square()),
+                          atol=1e-6)
+
+    # Zero input must keep the radii and their gradients finite.
+    zero_a = torch.zeros(1, 3, 2, 2, requires_grad=True)
+    zero_b = torch.zeros(1, 3, 2, 2, requires_grad=True)
+    zr_d, zr_p, zr = energy_radii(zero_a, zero_b)
+    assert torch.isfinite(zr_d).all() and torch.isfinite(zr_p).all()
+    assert torch.isfinite(zr).all()
+    (zr_d.sum() + zr_p.sum() + zr.sum()).backward()
+    assert torch.isfinite(zero_a.grad).all() and torch.isfinite(zero_b.grad).all()
+
     stage = MCCDDecompositionStage(in_channels=2, dim=8)
     content = torch.cat((stage.proj_c(c), stage.proj_r(r)), dim=1)
     difference = torch.cat((stage.proj_d(d), stage.proj_p(p)), dim=1)
-    expected_m, expected_d = stage.norm_m(content), stage.norm_d(difference)
-    actual_m, actual_d = stage(a, b)
+    expected_m = stage.norm_m(content)
+    expected_d = _reference_group_norm(stage, difference, r_d, r_p)
+    actual_m, actual_d, actual_rd, actual_rp, actual_r = stage.forward_detail(a, b)
     assert torch.allclose(actual_m, expected_m, atol=1e-6)
     assert torch.allclose(actual_d, expected_d, atol=1e-6)
-    control_m, control_d = stage.plain_control(a, b)
+    assert torch.allclose(actual_rd, r_d, atol=1e-6)
+    assert torch.allclose(actual_rp, r_p, atol=1e-6)
+    assert torch.allclose(actual_r, radius, atol=1e-6)
+    control_m, control_d, _, _, _ = stage.plain_control_detail(a, b)
     assert not torch.allclose(actual_m, control_m)
     assert not torch.allclose(actual_d, control_d)
 
@@ -94,8 +163,7 @@ def test_dual_tar_modes():
         assert sum(p.numel() for p in module.parameters()) == 62_851
         assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in module.modules())
         gates = torch.sigmoid(module.prop_gate_logits)
-        expected_gates = torch.tensor([0.25, 0.45, 0.80])
-        assert torch.allclose(gates, expected_gates, atol=1e-6)
+        assert torch.allclose(gates, torch.tensor([0.25, 0.45, 0.80]), atol=1e-6)
         check = torch.randn(1, 64, 5, 5)
         for conv in module.align_convs:
             assert conv.groups == 64 and conv.kernel_size == (3, 3)
@@ -105,18 +173,30 @@ def test_dual_tar_modes():
             assert isinstance(stage, MCCDDecompositionStage) == want_mccd
             if not want_mccd:
                 assert isinstance(stage, PlainDualDecompositionStage)
+                assert stage.use_energy == (use_mccd and index == 3)
 
-        m_a, d_a = module(pre, post)
-        m_b, d_b = module(post, pre)
-        assert len(m_a) == len(d_a) == 4
+        m_a, d_a, radii_a = module(pre, post)
+        m_b, d_b, radii_b = module(post, pre)
+        assert len(m_a) == len(d_a) == len(radii_a) == 4
         assert all(m.shape == (2, 64, s, s) for m, s in zip(m_a, sizes))
+        assert all(d.shape == (2, 64, s, s) for d, s in zip(d_a, sizes))
+        assert all(r.shape == (2, 1, s, s) for r, s in zip(radii_a, sizes))
         assert all(torch.allclose(x, y, atol=1e-5, rtol=1e-5)
                    for x, y in zip(m_a, m_b))
         assert all(torch.allclose(x, -y, atol=1e-5, rtol=1e-5)
                    for x, y in zip(d_a, d_b))
+        assert all(torch.allclose(x, y, atol=1e-5, rtol=1e-5)
+                   for x, y in zip(radii_a, radii_b))
+        if use_mccd:
+            assert all(torch.count_nonzero(r) > 0 for r in radii_a[1:])
+            assert all(torch.allclose(r, torch.ones_like(r))
+                       for r in radii_a[:1])
+        else:
+            assert all(torch.allclose(r, torch.ones_like(r)) for r in radii_a)
 
         module.zero_grad(set_to_none=True)
-        loss = sum(x.pow(2).mean() + y.pow(2).mean() for x, y in zip(*(m_a, d_a)))
+        loss = sum(x.pow(2).mean() + y.pow(2).mean() + r.mean()
+                   for x, y, r in zip(m_a, d_a, radii_a))
         loss.backward()
         for stage in module.stages:
             if isinstance(stage, MCCDDecompositionStage):
@@ -139,13 +219,14 @@ def test_dual_tar_modes():
                 assert grad.abs().sum() > 0
 
 
-def _attention_manual(attention, m_list, d_list, index):
+def _attention_manual(attention, m_list, d_list, radii, index):
     m_hat = attention.norm_m[index](m_list[index])
     d_hat = attention.norm_d[index](d_list[index])
+    batch, _, height, width = m_hat.shape
     scale = torch.exp(attention.proj_log_scale[index].float())
+    radius = attention._radius_map(radii, index, batch, height, width, m_hat)
     u = attention.proj_m(m_hat.float()) * scale[0]
-    v = attention.proj_d(d_hat.float()).abs() * scale[1]
-    batch, _, height, width = u.shape
+    v = attention.proj_d(d_hat.float()).abs() * scale[1] * radius
     q = lorentz_lift(u.flatten(2).transpose(1, 2))
     x = lorentz_lift(v.flatten(2).transpose(1, 2))
     raw_anchors = attention.anchors[index].float()
@@ -153,25 +234,31 @@ def _attention_manual(attention, m_list, d_list, index):
         dim=-1, keepdim=True).clamp_min(1e-8)
     anchors = lorentz_lift(
         directions * torch.exp(attention.anchor_log_radius[index].float()))
-
-    keys = anchors[:, 0]
-    positive = anchors[:, 1]
-    negative = anchors[:, 2]
+    keys, positive, negative = anchors[:, 0], anchors[:, 1], anchors[:, 2]
 
     def distance(a, b):
         return (a[..., :1] * b[:, 0].view(1, 1, -1)
                 - torch.einsum("bnd,gd->bng", a[..., 1:], b[:, 1:]))
 
-    logits = -(distance(q, keys) - 1.0) / attention.temperature
+    logits = -geodesic_content_score(distance(q, keys)) / attention.temperature
     alpha = torch.softmax(logits, dim=-1)
-    plus = distance(x, positive)
-    minus = distance(x, negative)
-    contrast = (minus - plus) / (minus + plus)
-    evidence = (alpha * contrast).sum(dim=-1).view(batch, 1, height, width)
-    calibrated = (
-        torch.exp(attention.evidence_log_scale[index].float()) * evidence
-        + attention.evidence_bias[index].float())
-    return calibrated, attention.guide(d_hat.abs())
+    xp_plus = distance(x, positive)
+    xp_minus = distance(x, negative)
+    contrast = (xp_minus - xp_plus) / (xp_minus + xp_plus).clamp_min(1e-6)
+    value = (torch.exp(attention.evidence_log_scale[index].float()) * contrast
+             + attention.evidence_bias[index].float())
+    control = (alpha * value).sum(dim=-1)
+    total = (alpha * value.abs()).sum(dim=-1)
+    radius_flat = radius.reshape(batch, 1, height * width).transpose(1, 2)
+    radius_flat = radius_flat.squeeze(-1)
+    delta = 0.5 * radius_flat.square()
+    coefficient = 2.0 * delta - 1.0
+    final = (0.75 * control + 0.25 * coefficient * total).view(
+        batch, 1, height, width)
+    net = (0.75 * control + 0.25 * coefficient * control.abs()).view(
+        batch, 1, height, width)
+    return (final, control.view(batch, 1, height, width), net,
+            attention.guide(d_hat.abs()))
 
 
 def test_hyperbolic_attention_geometry_and_function():
@@ -181,11 +268,22 @@ def test_hyperbolic_attention_geometry_and_function():
     assert lifted.shape == (2, 5, 4)
     assert torch.allclose(
         lifted[..., 0], torch.sqrt(1.0 + point.pow(2).sum(dim=-1)))
-    assert torch.allclose(lorentz_distance(lifted, lifted), torch.ones(2, 5), atol=1e-5)
+    assert torch.allclose(lorentz_distance(lifted, lifted),
+                          torch.ones(2, 5), atol=1e-5)
     other = lorentz_lift(torch.randn(2, 5, 3))
     assert torch.allclose(lorentz_distance(lifted, other),
                           lorentz_distance(other, lifted), atol=1e-5)
     assert (lorentz_distance(lifted, other) >= 1.0).all()
+
+    near = torch.tensor([1.0, 1.0 + 1e-8, 1.0 + 1e-4],
+                        dtype=torch.float32, requires_grad=True)
+    score = geodesic_content_score(near)
+    assert torch.isfinite(score).all()
+    assert torch.allclose(score[0], torch.tensor(0.0), atol=1e-8)
+    assert torch.allclose(score[1], near[1] - 1.0
+                          - (near[1] - 1.0).square() / 6.0, atol=1e-12)
+    score.sum().backward()
+    assert torch.isfinite(near.grad).all()
 
     torch.manual_seed(3)
     attention = HyperbolicPairedAttention(collect_diag=True)
@@ -213,19 +311,33 @@ def test_hyperbolic_attention_geometry_and_function():
         channels=4, dim=2, groups=2, scales=4, collect_diag=True)
     m = [torch.randn(2, 4, 2, 2) for _ in range(4)]
     d = [torch.randn(2, 4, 2, 2) for _ in range(4)]
-    evidence, auxiliary = small(m, d, return_aux=True)
+    radii = [torch.rand(2, 1, 2, 2) * 1.5 + 0.1 for _ in range(4)]
+    evidence, auxiliary = small(
+        m, d, radii, return_aux=True, return_controls=True)
     assert len(evidence) == 4 and len(auxiliary["guide_logits"]) == 4
     assert len(auxiliary["evidence_logits"]) == 4
+    assert len(auxiliary["evidence_control_logits"]) == 4
+    assert len(auxiliary["evidence_net_logits"]) == 4
     assert all(e.shape == (2, 1, 2, 2) for e in evidence)
     assert all(g.shape == (2, 1, 2, 2) for g in auxiliary["guide_logits"])
     assert all(torch.isfinite(e).all() for e in evidence)
     for index in range(4):
-        expected_e, expected_g = _attention_manual(small, m, d, index)
+        expected_e, expected_control, expected_net, expected_g = (
+            _attention_manual(small, m, d, radii, index))
         assert torch.allclose(evidence[index], expected_e, atol=1e-6)
-        assert torch.allclose(auxiliary["guide_logits"][index], expected_g, atol=1e-6)
+        assert torch.allclose(auxiliary["evidence_control_logits"][index],
+                              expected_control, atol=1e-6)
+        assert torch.allclose(auxiliary["evidence_net_logits"][index],
+                              expected_net, atol=1e-6)
+        assert torch.allclose(auxiliary["guide_logits"][index],
+                              expected_g, atol=1e-6)
 
-    swapped, _ = small(m, [-item for item in d], return_aux=True)
+    swapped, swapped_aux = small(
+        m, [-item for item in d], radii, return_aux=True, return_controls=True)
     assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(evidence, swapped))
+    for key in ("evidence_control_logits", "evidence_net_logits"):
+        assert all(torch.allclose(a, b, atol=1e-6)
+                   for a, b in zip(auxiliary[key], swapped_aux[key]))
     diag = small.diagnostics()
     assert set(diag) == {"attention_entropy", "evidence_abs_mean", "anchors"}
     assert diag["anchors"] == small.anchors.numel()
@@ -238,9 +350,10 @@ def test_hyperbolic_attention_geometry_and_function():
     sizes = (64, 32, 16, 8)
     m = [torch.randn(1, 64, s, s) for s in sizes]
     d = [torch.randn(1, 64, s, s) for s in sizes]
+    full_radii = [torch.rand(1, 1, s, s) * 1.5 + 0.1 for s in sizes]
     target = torch.randint(0, 2, (1, 1, 64, 64)).float()
-    evidence, auxiliary = full(m, d, return_aux=True)
-    loss = sum(e.pow(2).mean() for e in evidence)
+    evidence, auxiliary = full(m, d, full_radii, return_aux=True)
+    loss = sum(e.pow(2).mean() * 4.0 for e in evidence)
     loss = loss + sum(F.binary_cross_entropy_with_logits(
         z, F.adaptive_avg_pool2d(target, z.shape[-2:]))
         for z in auxiliary["guide_logits"])
@@ -252,13 +365,20 @@ def test_hyperbolic_attention_geometry_and_function():
 
     # The guide is training-only and removing it must not change evidence.
     full.zero_grad(set_to_none=True)
+    full.eval()
     with torch.no_grad():
-        reference, _ = full(m, d, return_aux=True)
+        reference, reference_aux = full(m, d, full_radii, return_aux=True)
         deploy = copy.deepcopy(full).eval().switch_to_deploy()
         assert sum(p.numel() for p in deploy.parameters()) == 4_116
         assert deploy.guide is None
-        deployed, auxiliary_deploy = deploy(m, d, return_aux=True)
+        deployed, auxiliary_deploy = deploy(m, d, full_radii, return_aux=True)
         assert "guide_logits" not in auxiliary_deploy
+        assert "evidence_net_logits" not in auxiliary_deploy
+        deployed_controls, auxiliary_controls = deploy(
+            m, d, full_radii, return_aux=True, return_controls=True)
+        assert "evidence_net_logits" in auxiliary_controls
+        assert all(torch.equal(a, b)
+                   for a, b in zip(deployed, deployed_controls))
         assert all(torch.equal(a, b) for a, b in zip(reference, deployed))
         assert deploy.switch_to_deploy() is deploy
         assert sum(p.numel() for p in deploy.parameters()) == 4_116
@@ -323,6 +443,8 @@ def test_model_arms_deploy_guards_and_gradients():
 
         with torch.no_grad():
             logits, auxiliary = model(a, b, return_aux=True)
+            logits_controls, auxiliary_controls = model(
+                a, b, return_aux=True, return_controls=True)
             outputs = model(a, b)
             prediction = model.predict(a, b)
         assert len(logits) == 4 and len(outputs) == 4
@@ -334,10 +456,19 @@ def test_model_arms_deploy_guards_and_gradients():
             assert len(auxiliary["guide_logits"]) == 4
             assert len(auxiliary["evidence_logits"]) == 4
             assert all(g.shape[1] == 1 for g in auxiliary["guide_logits"])
+            assert all(torch.equal(a, b) for a, b in zip(logits, logits_controls))
+            for key in ("z0", "evidence_mean"):
+                assert key in auxiliary, (arm, key)
+                assert auxiliary[key].shape == target.shape
+            for key in ("evidence_control_mean", "evidence_net_mean"):
+                assert key not in auxiliary, (arm, key)
+                assert key in auxiliary_controls, (arm, key)
+                assert auxiliary_controls[key].shape == target.shape
         else:
             assert auxiliary == {}
+            assert auxiliary_controls == {}
 
-        # No-op guards: with identical weights, the added branch must change logits.
+        # No-op guards: with identical weights, adding the module must change logits.
         with torch.no_grad():
             if model.attention is not None:
                 control = copy.deepcopy(model)
@@ -349,9 +480,14 @@ def test_model_arms_deploy_guards_and_gradients():
                 control = copy.deepcopy(model)
                 for stage in control.dual_tar.stages:
                     if isinstance(stage, MCCDDecompositionStage):
-                        stage.forward = stage.plain_control
+                        stage.forward_detail = stage.plain_control_detail
                 changed = control(a, b, return_aux=True)[0][0]
                 assert float((logits[0] - changed).abs().max()) > 1e-4, arm
+                del control
+                control = copy.deepcopy(model)
+                control.dual_tar.stages[3].use_energy = False
+                changed = control(a, b, return_aux=True)[0][0]
+                assert float((logits[0] - changed).abs().max()) > 0.0, arm
                 del control
 
         deploy, report = verify_deployment(model, torch.cat((a, b), 1))
@@ -417,8 +553,11 @@ def test_model_arms_deploy_guards_and_gradients():
                     "dual_tar.stages.1.proj_r.weight",
                     "dual_tar.stages.1.proj_d.weight",
                     "dual_tar.stages.1.proj_p.weight",
+                    "dual_tar.stages.1.norm_d.weight",
+                    "dual_tar.stages.2.proj_c.weight",
                     "dual_tar.stages.2.norm_m.weight",
                     "dual_tar.stages.3.proj_d.weight",
+                    "dual_tar.stages.3.norm_d.weight",
                 ]
             else:
                 required += [
@@ -448,6 +587,8 @@ def test_optimizer_groups_and_loss():
     model = CASANet(None, arm="ALL").train()
     optimizer = make_optimizer(model, encoder_lr_mult=0.5)
     assert isinstance(optimizer, torch.optim.AdamW)
+    assert optimizer.defaults["betas"] == (0.9, 0.99)
+    assert optimizer.defaults["eps"] == 1e-8
     assert [g["group_name"] for g in optimizer.param_groups] == [
         "encoder", "body", "attention_decay", "attention_no_decay"]
     all_ids = [id(p) for g in optimizer.param_groups for p in g["params"]]
@@ -506,6 +647,19 @@ def test_optimizer_groups_and_loss():
         evidence_loss(auxiliary["evidence_logits"], target),
         manual_evidence, atol=1e-6)
 
+    ds_weights = (1.5, 1.0, 1.0, 0.5)
+    with torch.no_grad():
+        total_weighted, main_weighted, _ = training_losses(
+            logits, auxiliary, target, {"guide": 0.0, "evidence": 0.0},
+            ds_weights)
+        manual_main = sum(
+            weight * (F.binary_cross_entropy_with_logits(z, target) + 1 - (
+                (2 * (z.sigmoid() * target).sum() + 1e-5)
+                / (z.sigmoid().sum() + target.sum() + 1e-5)))
+            for z, weight in zip(logits, ds_weights))
+    assert torch.allclose(main_weighted, manual_main, atol=1e-6)
+    assert torch.allclose(total_weighted, manual_main)
+
     base.eval()
     with torch.no_grad():
         logits_base, auxiliary_base = base(a, b, return_aux=True)
@@ -515,6 +669,76 @@ def test_optimizer_groups_and_loss():
             {"guide": 0.0, "evidence": 0.0})
     assert float(auxiliary_base_loss) == 0.0
     assert torch.allclose(total_base, main_base)
+
+
+def test_run4_dataset_recipes_and_training_helpers():
+    assert resolve_dataset_name(Path("/data/LEVIR-CD-256")) == "LEVIR-CD-256"
+    try:
+        resolve_dataset_name(Path("/data/WHU-CD-256"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsupported Run4 dataset accepted")
+    assert DEEP_SUPERVISION_WEIGHTS["SYSU-CD-256"] == [1.0, 1.0, 1.0, 1.0]
+    assert DEEP_SUPERVISION_WEIGHTS["LEVIR-CD-256"] == [1.5, 1.0, 1.0, 0.5]
+    assert ENCODER_LR_MULT["SYSU-CD-256"] == 0.25
+    assert ENCODER_LR_MULT["LEVIR-CD-256"] == 1.0
+    assert DATA_PROTOCOL["SYSU-CD-256"]["augmentation_version"] == "run4_v1"
+    assert DATA_PROTOCOL["LEVIR-CD-256"]["target_crop_p"] == 0.25
+    assert DATA_PROTOCOL["SYSU-CD-256"]["target_crop_p"] == 0.0
+    assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_shared_p"] == 0.5
+
+    assert is_better_candidate(0.9, "ema", 0.9, "online") is False
+    assert is_better_candidate(0.9, "online", 0.9, "ema") is True
+    assert is_better_candidate(0.9, "online", 0.9, "online") is True
+    assert is_better_candidate(0.9, "ema", 0.9, "ema") is True
+    assert is_better_candidate(0.89, "online", 0.9, "ema") is False
+    assert is_better_candidate(0.91, "ema", 0.9, "online") is True
+
+    torch.manual_seed(8)
+    module = nn.Linear(2, 2)
+    module.register_buffer("counter", torch.tensor(3, dtype=torch.long))
+    ema = ModelEMA(module, decay=0.5)
+    old_weight = ema.module.weight.detach().clone()
+    old_bias = ema.module.bias.detach().clone()
+    with torch.no_grad():
+        module.weight.add_(1.0)
+        module.bias.mul_(2.0)
+        module.counter.fill_(7)
+    ema.update(module)
+    assert torch.allclose(ema.module.weight, 0.5 * old_weight + 0.5 * module.weight)
+    assert torch.allclose(ema.module.bias, 0.5 * old_bias + 0.5 * module.bias)
+    assert int(ema.module.counter) == 7
+    state = ema.state_dict()
+    assert "counter" in state and "weight" in state
+    assert all(not parameter.requires_grad for parameter in ema.module.parameters())
+    restored = ModelEMA(module, decay=0.5)
+    restored.load_state_dict(state)
+    assert torch.equal(restored.module.weight, ema.module.weight)
+
+    logits = (torch.ones(1, 1, 2, 2),)
+    auxiliary = {
+        "z0": torch.zeros(1, 1, 2, 2),
+        "evidence_mean": torch.full((1, 1, 2, 2), 2.0),
+        "evidence_control_mean": torch.full((1, 1, 2, 2), 3.0),
+        "evidence_net_mean": torch.full((1, 1, 2, 2), 4.0),
+    }
+    assert torch.equal(evidence_variant_logits(logits, auxiliary, "primary"),
+                       logits[0])
+    assert torch.equal(evidence_variant_logits(logits, auxiliary, "primary_075"),
+                       torch.full((1, 1, 2, 2), 1.5))
+    assert torch.equal(evidence_variant_logits(logits, auxiliary, "control"),
+                       auxiliary["evidence_control_mean"])
+    assert torch.equal(evidence_variant_logits(logits, auxiliary, "control_075"),
+                       torch.full((1, 1, 2, 2), 2.25))
+    assert torch.equal(evidence_variant_logits(logits, auxiliary, "net"),
+                       auxiliary["evidence_net_mean"])
+    try:
+        evidence_variant_logits(logits, auxiliary, "missing")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown evidence variant accepted")
 
 
 def test_metrics_and_operating_point():
@@ -546,6 +770,104 @@ def test_metrics_and_operating_point():
     assert abs(point["recall"] - tp / max(tp + fn, 1)) < 1e-9
 
 
+def test_resume_calibration_and_module_config():
+    counts = empty_augmentation_counts()
+    counts["samples"] = 6
+    counts["crop"].update(hit=2, empty=1, no_candidate=1, zoom=1, original=1)
+    counts["photo"].update(shared=2, independent=2, none=2)
+    counts["crop_before_sum"] = 60.0
+    counts["crop_after_sum"] = 80.0
+    counts["crop_before_by_branch"].update(
+        hit=20.0, empty=10.0, no_candidate=10.0, zoom=10.0, original=10.0)
+    counts["crop_after_by_branch"].update(
+        hit=24.0, empty=12.0, no_candidate=12.0, zoom=16.0, original=16.0)
+    serialized = serialize_augmentation_counts(counts)
+    json.dumps(serialized)
+    assert restore_augmentation_counts(serialized) == counts
+    bad = copy.deepcopy(serialized)
+    bad["samples"] = 7
+    try:
+        restore_augmentation_counts(bad)
+    except RuntimeError as error:
+        assert "invalid augmentation_counts in checkpoint" in str(error)
+    else:
+        raise AssertionError("inconsistent accumulation counts accepted")
+
+    assert read_checkpoint_elapsed({}) == 0.0
+    assert read_checkpoint_elapsed({"elapsed_seconds": 12.5}) == 12.5
+    for value in (-1.0, float("inf"), float("nan"), True):
+        try:
+            read_checkpoint_elapsed({"elapsed_seconds": value})
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"invalid elapsed_seconds accepted: {value!r}")
+
+    variant_scores = {
+        "primary": {"F1": 0.80}, "primary_075": {"F1": 0.81},
+        "control": {"F1": 0.70}, "control_075": {"F1": 0.75},
+        "net": {"F1": 0.72},
+    }
+    record, decision = build_all_calibration(
+        "LEVIR-CD-256", 2334, variant_scores)
+    assert record["external_scale"] == 0.75
+    assert decision["external_scale"] == 0.75
+    assert decision["strictly_better"] is True
+    with tempfile.TemporaryDirectory() as tmp:
+        output_dir = Path(tmp) / "ALL" / "LEVIR-CD-256"
+        path = calibration_decision_path(output_dir, "LEVIR-CD-256")
+        assert path == output_dir / "calibration_decision.json"
+        write_calibration_decision(path, decision)
+        loaded = load_all_calibration_decision(path, "LEVIR-CD-256", 2334)
+        inherited = inherited_calibration_record(loaded, path)
+        assert inherited["external_scale"] == 0.75
+        assert inherited["source_arm"] == "ALL"
+        assert inherited["source_decision"] == str(path)
+        assert inherited["variant_metrics"] is None
+        assert inherited["variant_f1"] is None
+        for args in (("SYSU-CD-256", 2334), ("LEVIR-CD-256", 2335)):
+            try:
+                load_all_calibration_decision(path, *args)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(f"foreign calibration decision accepted: {args}")
+        tie_scores = copy.deepcopy(variant_scores)
+        tie_scores["primary_075"]["F1"] = 0.80
+        tie_record, tie_decision = build_all_calibration(
+            "LEVIR-CD-256", 2334, tie_scores)
+        assert tie_record["external_scale"] == 1.0
+        assert tie_decision["external_scale"] == 1.0
+        assert tie_decision["strictly_better"] is False
+        write_calibration_decision(path, tie_decision)
+        assert load_all_calibration_decision(
+            path, "LEVIR-CD-256", 2334)["external_scale"] == 1.0
+        bad_decision = copy.deepcopy(decision)
+        bad_decision["external_scale"] = 0.9
+        write_calibration_decision(path, bad_decision)
+        try:
+            load_all_calibration_decision(path, "LEVIR-CD-256", 2334)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("malformed calibration decision accepted")
+
+    all_config = build_module_config("ALL")
+    assert all_config["mccd_enabled"] is True
+    assert "two independent 32-ch RMSNorm groups" in all_config["decomposition_s2_s3"]
+    assert "reuses one 32-ch half" in all_config["decomposition_s2_s3"]
+    assert "multiplies its own radius" in all_config["decomposition_s2_s3"]
+    assert "combined energy radius r" in all_config["decomposition_s1_s4"]
+    assert "D_s = r_s*RMSNorm_s(T_s)" in all_config["difference_propagation"]
+    assert "RMSNorm applied before multiplying by r_s" in all_config["difference_propagation"]
+    wo_mccd = build_module_config("WO_MCCD")
+    assert wo_mccd["mccd_enabled"] is False
+    assert "radius 1.0" in wo_mccd["energy"]
+    assert "D_s = RMSNorm_s(T_s)" in wo_mccd["difference_propagation"]
+    base = build_module_config("BASE")
+    assert base["enabled"] is False and base["decomposition_params"] == 0
+
+
 def main():
     test_rms_norm_and_mccd_formula()
     test_dual_tar_modes()
@@ -553,8 +875,10 @@ def main():
     test_direct_evidence_fusion_and_legacy_removed()
     test_model_arms_deploy_guards_and_gradients()
     test_optimizer_groups_and_loss()
+    test_run4_dataset_recipes_and_training_helpers()
+    test_resume_calibration_and_module_config()
     test_metrics_and_operating_point()
-    print("CASA-DualStream Run3 model tests PASS")
+    print("CASA-DualStream Run4 model tests PASS")
 
 
 if __name__ == "__main__":
