@@ -268,6 +268,8 @@ $$
 
 TIED 的内容键和 ALL 一致。差异原型用 $p_g^\pm=\exp(\rho_g)\,\mathrm{normalize}(v_g^\pm)$，每尺度每组共享一个初值为 0 的对数半径，共多 32 个标量。表中按保留这些标量、仅删除 guide 和折叠 DCR 估算。ALL 保留原 1,536 个原型坐标和 8 个投影尺度，移除 4 个共享半径、4 个证据增益和 4 个偏置，比 Run4 少 12 个参数。
 
+**实现编号映射。** 调度器实际 `JOBS` 按 `ARM_ORDER=WO_ATTN/R4_SUP/TIED/ALL` 与每臂 `LEVIR→SYSU` 组织，展示顺序为 `ALL/R4_SUP/TIED/WO_ATTN × LEVIR/SYSU`；两者任务集合相同。`config.PLAN_JOB_IDS` 记录上表编号映射：SYSU `01–04 = WO_ATTN/R4_SUP/TIED/ALL`，LEVIR `05–08 = WO_ATTN/R4_SUP/TIED/ALL`；编号只是展示顺序，不改变数据、训练序列或评价口径。
+
 **比较顺序。** ALL − WO_ATTN 判断整条注意力路径连同 guide 的净价值。ALL − R4_SUP 判断同监督下更换注意力的收益。ALL − TIED 检验正负原型独立半径的增量。TIED − R4_SUP 包含检索、归一化、读出和半径绑定范围的共同变化，不能单独归因于中性项。
 
 **正式口径。** 按 val 全局 F1@0.5 选模，单份模型、单次前向、外部证据系数 1、固定阈值 0.5。保存 `selection_split=val`、`independent_test=true`，只从完整 `TEST RESULTS` 取正式指标，保留 test 逐图 TP/FP/FN。val 另报 0.10–0.70、步长 0.005 的阈值曲线和峰值，作为工作点诊断。test 不参与公式、超参或阈值选择。
@@ -302,6 +304,7 @@ TIED 的内容键和 ALL 一致。差异原型用 $p_g^\pm=\exp(\rho_g)\,\mathrm
 
 - 四臂训练/部署参数：`WO_ATTN` 1,988,943 / 1,951,364；`R4_SUP` 1,993,124 / 1,955,480；`TIED` 1,993,144 / 1,955,500；`ALL` 1,993,112 / 1,955,468，与 §6 表一致。
 - 本地严格 FP32 部署折叠最大误差 2.38e-7–2.98e-7（≤ $2\times10^{-4}$），二值预测差均为 0；MCCD/注意力/S4 能量 no-op 守卫输出差异非零，被替换层梯度非零，AdamW 分组、监督损失、EMA 一步与增强报告/续训计数回归通过。
+- 复核补齐并通过本地测试：`prepare.py` 加载的折叠检查复用训练同源严格 FP32 `verify_deployment`；已有 staged runtime 重算逐文件 SHA-256 并与 `runtime_manifest.json` 的协议/数量/文件集核对，篡改、缺失、多余或协议不符即拒绝；online/EMA 各自最佳 epoch 与 val F1 记录在 `track_bests`（checkpoint、`operating_point.json`、`evaluation_manifest.json`、`result.json`）并在续训时校验；`readiness.json` 的 `independent_test` 随 `SELECTION=="val"` 生成；续训已有 `augmentation_report.json` 与 checkpoint 的增强累计计数交叉核对。
 - `TIED` 与 `ALL` 初始半径相同且前向一致；独立半径的更新与差异尚待正式训练验证。部署 GFLOPs、延迟、显存和正式 F1 尚未测量，上机预检/训练后再回填。
 
 ### 7.2　局限与后续判断

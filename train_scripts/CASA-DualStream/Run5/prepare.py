@@ -1,6 +1,5 @@
 """Run5 preflight: runtime snapshot, CPU audit/tests, one-step smoke, fold checks."""
 import argparse
-import copy
 import hashlib
 import json
 import os
@@ -27,7 +26,9 @@ MODELS = RUNTIME_MODELS if RUNTIME_MODELS.is_dir() else SOURCE_MODELS
 sys.path.insert(0, str(MODELS))
 
 from model.casa_net import CASANet  # noqa: E402
-from train_CASA import ModelEMA, make_optimizer, training_losses  # noqa: E402
+from train_CASA import (  # noqa: E402
+    ModelEMA, make_optimizer, training_losses, verify_deployment,
+)
 
 
 def write(path, value):
@@ -74,8 +75,11 @@ def _fingerprint_runtime():
 
 
 def build_runtime():
-    """Fingerprint the staged runtime; copy the local tree only if unstaged."""
+    """Verify a staged runtime or copy and fingerprint an unstaged tree."""
     manifest_path = C.ROOT / "runtime_manifest.json"
+    if RUNTIME_MODELS.is_dir() and not manifest_path.is_file():
+        raise SystemExit(
+            f"staged runtime is missing {manifest_path}; refusing to trust it")
     if RUNTIME_MODELS.is_dir():
         source, mode = RUNTIME_MODELS, "staged"
     else:
@@ -92,19 +96,37 @@ def build_runtime():
         runtime_scripts.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(C.SCRIPTS, runtime_scripts,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    if mode == "staged" and manifest_path.is_file():
+    if mode == "staged":
         try:
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
             files = existing["files"]
+            recorded_count = existing.get("count")
         except (ValueError, KeyError, TypeError) as error:
             raise SystemExit(
                 f"existing runtime manifest is invalid: {manifest_path}: {error}")
-        if not isinstance(files, dict):
+        if existing.get("protocol") != C.PROTOCOL:
+            raise SystemExit(
+                f"existing runtime manifest protocol differs: "
+                f"{existing.get('protocol')!r} != {C.PROTOCOL!r}")
+        if not isinstance(files, dict) or recorded_count != len(files):
             raise SystemExit(
                 f"existing runtime manifest has invalid files: {manifest_path}")
-        print(f"[PREPARE] runtime staged: preserving runtime_manifest.json "
-              f"({len(files)} files) -> {manifest_path}")
-        return files
+        current = _fingerprint_runtime()
+        if current != files:
+            missing = sorted(set(files) - set(current))
+            extra = sorted(set(current) - set(files))
+            changed = sorted(
+                path for path in set(files) & set(current)
+                if files[path] != current[path])
+            raise SystemExit(
+                "staged runtime does not match runtime_manifest.json: "
+                f"missing={missing[:5]} extra={extra[:5]} "
+                f"changed={changed[:5]} "
+                f"(total missing={len(missing)}, extra={len(extra)}, "
+                f"changed={len(changed)})")
+        print(f"[PREPARE] runtime staged: verified runtime_manifest.json "
+              f"({len(current)} files) -> {manifest_path}")
+        return current
     files = _fingerprint_runtime()
     write(manifest_path, dict(
         protocol=C.PROTOCOL, base_commit=_base_commit(),
@@ -173,22 +195,21 @@ def fold_on_device(device_name):
         torch.manual_seed(C.seed_for(arm))
         model = CASANet(None, arm=arm, attention_seed=C.seed_for(arm)).to(device).eval()
         image = torch.randn(2, 6, 256, 256, device=device)
-        with torch.no_grad():
-            reference = model(image[:, :3], image[:, 3:])
-        folded = copy.deepcopy(model).switch_to_deploy().eval()
-        with torch.no_grad():
-            result = folded(image[:, :3], image[:, 3:])
-        differences = [float((x - y).abs().max()) for x, y in zip(reference, result)]
-        difference = max(differences)
-        assert difference <= 2e-4, (arm, difference)
+        # Reuse the training-time verification path so preflight and the
+        # end-of-training check share strict FP32 settings and report schema.
+        folded, verification = verify_deployment(model, image)
         report[arm] = dict(
-            max_diff=difference, per_scale_max_diff=differences,
+            max_diff=verification["max_diff"],
+            per_scale_max_diff=verification["per_scale_max_diff"],
             deploy_params=count(folded),
-            binary_diff=int(((reference[0] > 0.5) != (result[0] > 0.5)).sum()))
+            binary_diff=verification["binary_disagreement"])
+        assert report[arm]["max_diff"] == max(report[arm]["per_scale_max_diff"])
+        assert report[arm]["max_diff"] <= 2e-4, (arm, report[arm]["max_diff"])
         assert report[arm]["binary_diff"] == 0, (arm, report[arm]["binary_diff"])
-        print(f"[PREPARE] fold {arm} on {device_name}: maxdiff={difference:.3e} "
+        print(f"[PREPARE] fold {arm} on {device_name}: "
+              f"maxdiff={report[arm]['max_diff']:.3e} "
               f"binary={report[arm]['binary_diff']}")
-        del model, folded, image, reference, result
+        del model, folded, image, verification
         if device.type == "cuda":
             torch.cuda.empty_cache()
     return report
@@ -227,7 +248,7 @@ def main():
     write(C.ROOT / "scheduling.json", schedule)
     readiness = dict(
         protocol=C.PROTOCOL, passed=True,
-        selection_split=C.SELECTION, independent_test=True,
+        selection_split=C.SELECTION, independent_test=C.SELECTION == "val",
         arms=list(C.ARM_ORDER), mccd_attention={arm: {
             "mccd": C.ARMS[arm]["mccd"], "attention": C.ARMS[arm]["attention"],
             "joint": C.ARMS[arm]["joint"], "tied": C.ARMS[arm]["tied"],

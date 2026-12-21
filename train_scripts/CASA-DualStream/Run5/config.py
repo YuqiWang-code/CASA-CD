@@ -46,6 +46,18 @@ ARMS = {
 ARM_ORDER = ("WO_ATTN", "R4_SUP", "TIED", "ALL")
 JOBS = tuple((arm, dataset) for arm in ("ALL", "R4_SUP", "TIED", "WO_ATTN")
              for dataset in DATASETS)
+# Plan §6 numbers the same eight runs in a different presentation order.
+PLAN_JOB_IDS = {
+    ("WO_ATTN", "SYSU-CD-256"): "01",
+    ("R4_SUP", "SYSU-CD-256"): "02",
+    ("TIED", "SYSU-CD-256"): "03",
+    ("ALL", "SYSU-CD-256"): "04",
+    ("WO_ATTN", "LEVIR-CD-256"): "05",
+    ("R4_SUP", "LEVIR-CD-256"): "06",
+    ("TIED", "LEVIR-CD-256"): "07",
+    ("ALL", "LEVIR-CD-256"): "08",
+}
+assert set(PLAN_JOB_IDS) == set(JOBS)
 
 # Measured by the local test/validate suite.
 TRAINABLE_PARAMS = {

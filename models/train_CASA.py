@@ -41,6 +41,7 @@ DEPLOY_POLICY = "strict_fp32_fold_v1"
 BASE_LR = 5e-4
 EMA_DECAY = 0.997
 EMA_START_STEP = 200
+SELECTION_TRACKS = ("online", "ema")
 FUSED_PRIMARY_FRACTION = 0.8
 RAW_PRIMARY_FRACTION = 0.2
 THRESHOLD_GRID = dict(start=0.10, stop=0.70, step=0.005, points=121)
@@ -262,6 +263,83 @@ def is_better_candidate(candidate_f1, candidate_kind, best_f1, best_kind):
     if candidate_kind == best_kind:
         return True
     return candidate_kind == "online" and best_kind == "ema"
+
+
+def update_track_best(track_bests, kind, epoch, val_f1):
+    """Record one track's best val F1; equal scores keep the later epoch."""
+    if kind not in SELECTION_TRACKS:
+        raise ValueError(f"unknown selection track: {kind!r}")
+    if isinstance(epoch, bool):
+        raise ValueError("selection epoch must be an integer")
+    epoch = int(epoch)
+    if epoch < 0:
+        raise ValueError("selection epoch must be non-negative")
+    value = float(val_f1)
+    if not math.isfinite(value):
+        raise ValueError("selection val F1 must be finite")
+    current = track_bests.get(kind)
+    should_update = (
+        current is None
+        or value > float(current["val_f1"])
+        or (value == float(current["val_f1"])
+            and epoch > int(current["epoch"])))
+    if should_update:
+        track_bests[kind] = {"epoch": epoch, "val_f1": value}
+    return should_update
+
+
+def restore_track_bests(raw, best_kind, best_epoch, best_f1):
+    """Validate per-track best records from a resumed checkpoint."""
+    if raw is None:
+        if best_kind not in SELECTION_TRACKS or isinstance(best_epoch, bool):
+            raise RuntimeError("checkpoint has invalid best selection")
+        try:
+            epoch = int(best_epoch)
+            value = float(best_f1)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"checkpoint has invalid best selection: {error}") from error
+        if epoch < 0 or not math.isfinite(value):
+            raise RuntimeError("checkpoint has invalid best selection")
+        return {best_kind: {"epoch": epoch, "val_f1": value}}
+    if not isinstance(raw, dict) or not raw:
+        raise RuntimeError("checkpoint track_bests must be a non-empty mapping")
+    restored = {}
+    for kind, record in raw.items():
+        if kind not in SELECTION_TRACKS:
+            raise RuntimeError(f"unknown track in checkpoint: {kind!r}")
+        if (not isinstance(record, dict)
+                or "epoch" not in record or "val_f1" not in record):
+            raise RuntimeError(f"invalid track_bests record: {kind!r}")
+        epoch, value = record["epoch"], record["val_f1"]
+        if isinstance(epoch, bool):
+            raise RuntimeError(f"invalid track_bests values: {kind!r}")
+        try:
+            epoch_int, value_float = int(epoch), float(value)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"invalid track_bests values: {kind!r}: {error}") from error
+        if epoch_int < 0 or not math.isfinite(value_float):
+            raise RuntimeError(f"invalid track_bests values: {kind!r}")
+        restored[kind] = {"epoch": epoch_int, "val_f1": value_float}
+    if best_kind not in SELECTION_TRACKS:
+        raise RuntimeError("checkpoint has invalid best selection kind")
+    if isinstance(best_epoch, bool):
+        raise RuntimeError("checkpoint has invalid best selection epoch")
+    try:
+        winner_epoch, winner_f1 = int(best_epoch), float(best_f1)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(
+            f"checkpoint has invalid best selection: {error}") from error
+    winner = restored.get(best_kind)
+    if (winner_epoch < 0 or not math.isfinite(winner_f1)
+            or winner is None
+            or winner["epoch"] != winner_epoch
+            or not math.isclose(winner["val_f1"], winner_f1,
+                                rel_tol=0.0, abs_tol=1e-12)):
+        raise RuntimeError(
+            "checkpoint best selection does not match track_bests")
+    return restored
 
 
 @contextmanager
@@ -510,6 +588,19 @@ def restore_augmentation_counts(state):
     counts["crop_after_sum"] = after_sum
     counts["crop_before_by_branch"].update(before_by_branch)
     counts["crop_after_by_branch"].update(after_by_branch)
+    return counts
+
+
+def restore_resume_augmentation_counts(checkpoint, report_path, dataset_name):
+    """Restore counts and cross-check an existing cumulative JSON report."""
+    counts = restore_augmentation_counts(checkpoint.get("augmentation_counts"))
+    report_path = Path(report_path)
+    if report_path.is_file():
+        report_counts = read_augmentation_report(report_path, dataset_name)
+        if report_counts != counts:
+            raise RuntimeError(
+                "augmentation report does not match checkpoint "
+                "augmentation_counts")
     return counts
 
 
@@ -923,6 +1014,7 @@ def main():
         dict(enabled=True, decay=ema_decay, start_step=EMA_START_STEP,
              applied_to="all floating parameters and buffers; integer buffers copy",
              selection="compare online and EMA each epoch on val F1@0.5; "
+                       "retain each track's best epoch and val F1; "
                        "tie prefers online, then later same-kind epoch")
         if use_ema else dict(enabled=False, selection="online only"))
     manifest = dict(
@@ -941,6 +1033,7 @@ def main():
                           for g in optimizer.param_groups],
         selection=(
             f"best {args.selection_split} F1 at threshold 0.5 each epoch; "
+            "retain per-track best online/EMA epoch and val F1; "
             "ties prefer online over EMA, then later same-kind epoch"),
         selection_split=args.selection_split,
         independent_test=args.selection_split == "val",
@@ -970,14 +1063,15 @@ def main():
     ema = None
     start_epoch, step, best_f1, best_epoch, best_weights = 0, 0, -1.0, -1, None
     best_kind = None
+    track_bests = {}
     previous_elapsed = 0.0
     if args.resume:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         if checkpoint["manifest"].get("config") != config:
             raise RuntimeError("checkpoint training configuration differs")
         manifest = checkpoint["manifest"]
-        augmentation_counts = restore_augmentation_counts(
-            checkpoint.get("augmentation_counts"))
+        augmentation_counts = restore_resume_augmentation_counts(
+            checkpoint, augmentation_path, dataset_name)
         previous_elapsed = read_checkpoint_elapsed(checkpoint)
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -997,7 +1091,10 @@ def main():
         best_epoch = checkpoint["best_epoch"]
         best_kind = checkpoint.get("best_kind")
         best_weights = checkpoint["best_weights"]
-        print(f"[RESUME] epoch={start_epoch} step={step} best_f1={best_f1:.6f}", flush=True)
+        track_bests = restore_track_bests(
+            checkpoint.get("track_bests"), best_kind, best_epoch, best_f1)
+        print(f"[RESUME] epoch={start_epoch} step={step} best_f1={best_f1:.6f} "
+              f"track_bests={json.dumps(track_bests)}", flush=True)
     else:
         arch = dict(
             arch="CASA-DualStream", protocol=PROTOCOL,
@@ -1137,9 +1234,10 @@ def main():
             candidates.append(("ema", ema_score))
         best_updated = False
         for kind, candidate_score in candidates:
-            if is_better_candidate(
-                    candidate_score["F1"], kind, best_f1, best_kind):
-                best_f1 = float(candidate_score["F1"])
+            candidate_f1 = float(candidate_score["F1"])
+            update_track_best(track_bests, kind, epoch, candidate_f1)
+            if is_better_candidate(candidate_f1, kind, best_f1, best_kind):
+                best_f1 = candidate_f1
                 best_epoch = epoch
                 best_kind = kind
                 source_model = ema.module if kind == "ema" else model
@@ -1148,13 +1246,15 @@ def main():
         print(f"[SELECTION] epoch={epoch} online_f1={score['F1']:.6f} "
               f"ema_f1={(candidates[1][1]['F1'] if len(candidates) > 1 else None)} "
               f"best_kind={best_kind} best_f1={best_f1:.6f} "
-              f"updated={best_updated}", flush=True)
+              f"updated={best_updated} "
+              f"track_bests={json.dumps(track_bests)}", flush=True)
         save_checkpoint(dict(
             epoch=epoch + 1, step=step, model=model.state_dict(),
             optimizer=optimizer.state_dict(),
             ema=ema.state_dict() if ema is not None else None,
             best_f1=best_f1, best_epoch=best_epoch, best_kind=best_kind,
-            best_weights=best_weights, manifest=manifest,
+            best_weights=best_weights, track_bests=copy.deepcopy(track_bests),
+            manifest=manifest,
             rng_state=rng_state(),
             loader_rng_state=train_loader.generator.get_state(),
             augmentation_counts=serialize_augmentation_counts(augmentation_counts),
@@ -1207,14 +1307,14 @@ def main():
         selection_split=args.selection_split, test_primary_threshold=0.5,
         external_evidence_coefficient=1.0,
         best_epoch=best_epoch, best_selection_source=best_kind,
-        best_selection_f1=best_f1,
+        best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
         validation=validation_curve,
         validation_loss=deploy_val_loss, validation_metrics=deploy_val_score,
         test=dict(threshold=0.5, loss=test_loss, metrics=score),
     ), indent=2), encoding="utf-8")
     evaluation_manifest.update(dict(
         best_selection_source=best_kind, best_epoch=best_epoch,
-        best_selection_f1=best_f1,
+        best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
         external_evidence_coefficient=1.0,
         validation_workpoint=dict(best=validation_curve["best"],
                                   default=validation_curve["default"],
@@ -1235,7 +1335,8 @@ def main():
         best_selection_source=best_kind, best_epoch=best_epoch,
         selection_split=args.selection_split,
         independent_test=args.selection_split == "val",
-        best_selection_f1=best_f1, last_val_f1=last_val_score["F1"],
+        best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
+        last_val_f1=last_val_score["F1"],
         test_primary_threshold=0.5, external_evidence_coefficient=1.0,
         metrics=score, optimizer_steps=step, test_loss=test_loss,
         total_params_m=params, deploy_params_m=deploy_params,

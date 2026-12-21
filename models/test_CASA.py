@@ -52,12 +52,16 @@ from train_CASA import (
     loss_function,
     make_optimizer,
     read_checkpoint_elapsed,
+    restore_resume_augmentation_counts,
+    restore_track_bests,
     resolve_dataset_name,
     restore_augmentation_counts,
     serialize_augmentation_counts,
     training_losses,
+    update_track_best,
     update_learning_rate,
     verify_deployment,
+    write_augmentation_report,
 )
 
 
@@ -953,6 +957,83 @@ def test_metrics_and_operating_point():
     assert abs(point["recall"] - tp / max(tp + fn, 1)) < 1e-9
 
 
+def test_track_best_selection_and_resume_report_validation():
+    tracks = {}
+    assert update_track_best(tracks, "online", 0, 0.80) is True
+    assert update_track_best(tracks, "ema", 0, 0.79) is True
+    assert tracks == {
+        "online": {"epoch": 0, "val_f1": 0.80},
+        "ema": {"epoch": 0, "val_f1": 0.79},
+    }
+    assert update_track_best(tracks, "online", 1, 0.80) is True
+    assert tracks["online"] == {"epoch": 1, "val_f1": 0.80}
+    assert update_track_best(tracks, "online", 1, 0.80) is False
+    assert update_track_best(tracks, "online", 2, 0.75) is False
+    assert update_track_best(tracks, "ema", 2, 0.81) is True
+    assert tracks["ema"] == {"epoch": 2, "val_f1": 0.81}
+    assert is_better_candidate(0.81, "ema", 0.80, "online") is True
+
+    serialized_tracks = json.loads(json.dumps(tracks))
+    assert restore_track_bests(serialized_tracks, "ema", 2, 0.81) == tracks
+    assert restore_track_bests(None, "online", 1, 0.80) == {
+        "online": {"epoch": 1, "val_f1": 0.80}}
+    for bad in (
+        [],
+        {"unknown": {"epoch": 0, "val_f1": 0.8}},
+        {"online": {"epoch": 0}},
+        {"online": {"epoch": 0, "val_f1": float("nan")}},
+        {"online": {"epoch": True, "val_f1": 0.8}},
+    ):
+        try:
+            restore_track_bests(bad, "online", 0, 0.8)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"invalid track_bests accepted: {bad!r}")
+    try:
+        restore_track_bests(serialized_tracks, "online", 9, 0.80)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("mismatched global best accepted")
+    for kind in ("bad", "", None):
+        try:
+            update_track_best(tracks, kind, 0, 0.8)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"unknown selection track accepted: {kind!r}")
+
+    counts = empty_augmentation_counts()
+    counts["samples"] = 4
+    counts["crop"].update(hit=2, original=2)
+    counts["photo"].update(shared=2, none=2)
+    counts["crop_before_sum"] = 10.0
+    counts["crop_after_sum"] = 14.0
+    counts["crop_before_by_branch"].update(hit=7.0, original=3.0)
+    counts["crop_after_by_branch"].update(hit=10.0, original=4.0)
+    serialized_counts = serialize_augmentation_counts(counts)
+    expected_counts = restore_augmentation_counts(serialized_counts)
+    with tempfile.TemporaryDirectory() as tmp:
+        report_path = Path(tmp) / "augmentation_report.json"
+        write_augmentation_report(report_path, counts, 4, "LEVIR-CD-256")
+        checkpoint = {"augmentation_counts": serialized_counts}
+        assert restore_resume_augmentation_counts(
+            checkpoint, report_path, "LEVIR-CD-256") == expected_counts
+        assert restore_resume_augmentation_counts(
+            checkpoint, Path(tmp) / "missing.json", "LEVIR-CD-256") == expected_counts
+        mismatched = serialized_counts
+        mismatched["crop"]["hit"] = 3
+        mismatched["crop"]["original"] = 1
+        try:
+            restore_resume_augmentation_counts(
+                {"augmentation_counts": mismatched}, report_path, "LEVIR-CD-256")
+        except RuntimeError as error:
+            assert "does not match checkpoint" in str(error)
+        else:
+            raise AssertionError("mismatched augmentation report accepted")
+
+
 def main():
     test_rms_norm_and_mccd_formula()
     test_dual_tar_modes()
@@ -963,6 +1044,7 @@ def main():
     test_optimizer_groups_and_loss()
     test_run5_dataset_recipes_and_training_helpers()
     test_metrics_and_operating_point()
+    test_track_best_selection_and_resume_report_validation()
     print("CASA-DualStream Run5 model tests PASS")
 
 

@@ -2,7 +2,7 @@
 
 本目录只保留当前 Run5 工作树（协议 `casa_dualstream_run5_v1`）：MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ MCCD-GP 归一化门控残差传播（`model/dual_tar.py`）→ 可关闭的双曲注意力（`model/layers/hyperbolic_attention.py`）→ 128→64 融合 → DCR 解码器（`model/str_dcr.py`）。四臂均保留 MCCD 与 DCR；旧 Run1–Run4 的 `BASE`/`EncoderFusion`、校准决策链和独立证据分类损失不在本树，Run4 代码和历史快照保存在 git 历史与 `docs/temporary/`。
 
-方案文档：[Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)；调度脚本与验证命令：[Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。Run5 已通过本地全部单测、`validate.py` 和 `prepare.py --fold-device cpu`，**尚未上传服务器、尚未预检、尚无正式训练 F1**；最近一轮正式归档结果为 Run4（见 [Run4 TXT 快照](../docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt) 与根 `README.md`）。
+方案文档：[Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)；调度脚本与验证命令：[Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。Run5 已通过本地全部单测、`validate.py` 和 `prepare.py --fold-device cpu`，并按方案复核补齐严格 FP32 预检折叠、staged runtime 哈希核对、双轨 best 记录/恢复与报告一致性校验；**尚未上传服务器、尚未预检、尚无正式训练 F1**；最近一轮正式归档结果为 Run4（见 [Run4 TXT 快照](../docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt) 与根 `README.md`）。
 
 ## 四个消融臂
 
@@ -13,7 +13,7 @@
 | `R4_SUP` | 同 `ALL` | Run4 GHPA-R4 成对原型注意力 | 1,993,124 | 1,955,480 | 待实测 |
 | `WO_ATTN` | 同 `ALL` | 关闭（无 guide、无证据监督） | 1,988,943 | 1,951,364 | 待实测 |
 
-`ARMS` 顺序为 `("WO_ATTN", "R4_SUP", "TIED", "ALL")`；8 组 = 四臂 × `LEVIR-CD-256` / `SYSU-CD-256`，训练 seed 与 attention seed 均为 2334。四臂参数由本地 CPU 审计实测；部署参数量含 `switch_to_deploy()` 删除 guide 头和 DCR 折叠。
+`ARMS` 顺序为 `("WO_ATTN", "R4_SUP", "TIED", "ALL")`；8 组 = 四臂 × `LEVIR-CD-256` / `SYSU-CD-256`，训练 seed 与 attention seed 均为 2334；调度 `JOBS` 为 `ALL→R4_SUP→TIED→WO_ATTN` × `LEVIR→SYSU`，方案 §6 编号由 `PLAN_JOB_IDS` 映射（SYSU 01–04 = `WO_ATTN/R4_SUP/TIED/ALL`，LEVIR 05–08 同序）。四臂参数由本地 CPU 审计实测；部署参数量含 `switch_to_deploy()` 删除 guide 头和 DCR 折叠。
 
 ## 模块
 
@@ -26,7 +26,7 @@
 | `model/mobilenet_v2.py` | 共享 MobileNetV2 编码器 |
 | `dataset/casa_transforms.py`、`dataset/dataset.py` | 单一来源增强配置、SYSU 前景点裁剪、LEVIR 目标物体裁剪、互斥光度分支、分支统计与 Dataset/loader（`track_branches`） |
 | `model/metric_tool.py`、`operating_point.py` | 混淆矩阵指标与 121 点 val 阈值扫描（0.10–0.70，步长 0.005） |
-| `train_CASA.py` | Run5 训练/验证/test 单次前向、AdamW、EMA、部署验证、manifest、逐图 TP/FP/FN 与 `TEST RESULTS`；无外部证据校准路径 |
+| `train_CASA.py` | Run5 训练/验证/test 单次前向、AdamW、EMA、online/EMA 各自最佳 `track_bests` 与续训校验、增强报告/checkpoint 计数一致性、部署验证、manifest、逐图 TP/FP/FN 与 `TEST RESULTS`；无外部证据校准路径 |
 | `test_CASA.py`、`test_data_pipeline.py` | 结构/数值/梯度/守卫/折叠/EMA/监督与增强/报告/loader 单测 |
 
 ## 结构说明
@@ -59,12 +59,12 @@
 - 协议 `casa_dualstream_run5_v1`，全量官方训练集（SYSU 12,000 张、LEVIR 7,120 张）；batch 32、`drop_last=True`、请求 40,000 步并按整轮上限执行（SYSU 375 批/轮 → 40,125 步；LEVIR 222 批/轮 → 40,182 步）。
 - AdamW `(β1,β2,ε)=(0.9,0.99,1e-8)`，主体基础 lr `5e-4`，200 步线性 warmup 后按 `(1-step/total)^0.9` 多项式衰减；`encoder_lr_mult` 默认 SYSU 0.25、LEVIR 1.0；权重衰减 0.01（encoder/body/attention 的 Conv/Linear 权重），其余 attention 参数权重衰减 0。
 - 主损失：注意力臂为 `w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+Σ_{s=2..4} w_s*B(z_s,Y)`；`WO_ATTN` 为四尺度 `w1*B(z0,Y)+Σ_{s=2..4} w_s*B(z_s,Y)`，其中每个 `B` 是 `BCE + (1-soft Dice)`。`--deep-supervision-weights` 默认 SYSU `[1,1,1,1]`、LEVIR `[1.5,1,1,0.5]`（校验四项非负且和为 4）。注意力臂另加 `0.1×` 四尺度 guide 面积 BCE；总损失 `L=L_seg+0.1*L_guide`。无独立 evidence 分类损失和校准路径。
-- EMA：两库默认开启（`--use-ema/--no-use-ema` 可覆盖），`EMA_DECAY=0.997`，从 step 200 开始；每 epoch 在选模集同时评估 online 与 EMA，按 val F1@0.5 取较高者（同分 online 优先，同类同分后一 epoch 覆盖），保存选中单份模型。
+- EMA：两库默认开启（`--use-ema/--no-use-ema` 可覆盖），`EMA_DECAY=0.997`，从 step 200 开始；每 epoch 在选模集同时评估 online 与 EMA，按 val F1@0.5 取较高者（同分 online 优先，同类同分后一 epoch 覆盖），保存选中单份模型；`track_bests` 分别保留两轨最佳 `{epoch, val_f1}`，写入 checkpoint、`operating_point.json`、`evaluation_manifest.json` 和 `result.json`，续训时校验与全局 best 字段一致。
 - 选模：`--selection-split {test,val}` 默认 `val`，`independent_test = (selection_split=="val")`；test 主阈值固定 0.5 且只跑一次前向。训练结束后另在 val 上生成 `operating_point.json`（0.10–0.70、步长 0.005 共 121 点曲线、峰值与固定 0.5 工作点），不参与选模。完整 `TEST RESULTS` 区块、`per_image_cm.npz`（逐图 TP/FP/FN）、`result.json`、`evaluation_manifest.json`、`run_manifest.json` 均按轮写入。
 - 数据增强单源：`AUGMENTATION_DEFAULTS`（`augmentation_version="run5_v1"`）+ `DATASET_AUGMENTATION`；顺序 `Scale → CropBranch → RandomFlipH → RandomFlipV → RandomRotate90 → RandomExchange → PhotoBranch → Normalize → ToTensor`，val/test 仅 `Scale → Normalize → ToTensor`。
   - 裁剪三选一：SYSU `ForegroundPointCrop` 0.25（前景区均匀抽点、整数窗长 144–200、偏移 ±⌊L/8⌋）/ `ZoomRandomCrop` 0.40（scale 0.80–1.00）/ 原图 0.35；LEVIR `TargetObjectCrop` 0.25（窗 192–224、8 连通域面积 256–1023 均匀抽样）/ zoom 0.30（scale 0.90–1.00）/ 原图 0.45。空 mask/无候选保持原图并分别计数。
   - 光度三选一：SharedPhotometric 0.50（两期共享 gamma→brightness→contrast→saturation，brightness ±0.20、contrast ±0.20、saturation ±0.15、gamma [0.80,1.20]）/ IndependentPhotometric 0.30（每期独立 gamma→brightness→contrast，brightness ±0.10、contrast ±0.10、gamma [0.90,1.10]，无 saturation）/ 无光度 0.20。
-  - 分支统计：`BranchTrackedDataset` 返回 `crop_tags`/`photo_tags` 与裁剪前后前景数；累计计数随 checkpoint 保存/恢复（`augmentation_counts`），`elapsed_seconds` 同样基于 checkpoint 累计；每轮 `[AUG-BRANCH]` 打印并在训练结束后写 `augmentation_report.json`（校验裁剪/光度各分支计数和等于样本数）。
+  - 分支统计：`BranchTrackedDataset` 返回 `crop_tags`/`photo_tags` 与裁剪前后前景数；累计计数随 checkpoint 保存/恢复（`augmentation_counts`），`elapsed_seconds` 同样基于 checkpoint 累计；每轮 `[AUG-BRANCH]` 打印并在训练结束后写 `augmentation_report.json`（校验裁剪/光度各分支计数和等于样本数）；续训时已有报告会与 checkpoint 计数交叉核对。
 
 ## 本地检查
 
@@ -76,4 +76,4 @@ $env:DUAL_ROOT = (Join-Path $PWD 'outputs/CASA-DualStream/Run5')
 python train_scripts/CASA-DualStream/Run5/prepare.py --fold-device cpu
 ```
 
-2026-12-21 本地实测全部通过：四臂参数 1,988,943 / 1,993,124 / 1,993,144 / 1,993,112（部署 1,951,364 / 1,955,480 / 1,955,500 / 1,955,468）；部署折叠最大差 2.38e-7–2.98e-7、二值差 0；no-op 守卫（MCCD/注意力/S4 能量）、被替换层非零梯度、AdamW 分组、EMA 一步和增强报告/续训回归均通过。`prepare.py` 在本地 `outputs/CASA-DualStream/Run5/` 写出 `runtime/`（models + 11 个 Run5 脚本，28 文件）、`runtime_manifest.json`、`readiness.json` 与预检产物。**尚未服务器 bootstrap、GPU 预检或正式训练**；Run5 上下文与脚本说明见 [Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。
+2026-12-21 本地实测全部通过：四臂参数 1,988,943 / 1,993,124 / 1,993,144 / 1,993,112（部署 1,951,364 / 1,955,480 / 1,955,500 / 1,955,468）；部署折叠最大差 2.38e-7–2.98e-7、二值差 0；no-op 守卫（MCCD/注意力/S4 能量）、被替换层非零梯度、AdamW 分组、两轨 best 选择/恢复、增强报告与 checkpoint 一致性、续训/协议回归均通过；`prepare.py` 采用训练同源严格 FP32 `verify_deployment` 做预检折叠，并对 staged runtime 重算 28 文件哈希（篡改/缺/多/协议错误均拒绝）。`prepare.py` 在本地 `outputs/CASA-DualStream/Run5/` 写出 `runtime/`（models + 11 个 Run5 脚本，28 文件）、`runtime_manifest.json`、`readiness.json` 与预检产物。**尚未服务器 bootstrap、GPU 预检或正式训练**；Run5 上下文与脚本说明见 [Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。

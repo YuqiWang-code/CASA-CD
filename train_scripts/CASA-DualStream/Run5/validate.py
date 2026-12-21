@@ -52,6 +52,16 @@ def check_matrix():
     assert tuple(casa_net.ARMS) == C.ARM_ORDER
     assert C.JOBS[0] == ("ALL", "LEVIR-CD-256") and C.JOBS[1] == ("ALL", "SYSU-CD-256")
     assert set(C.JOBS) == set(jobs)
+    assert C.PLAN_JOB_IDS == {
+        ("WO_ATTN", "SYSU-CD-256"): "01",
+        ("R4_SUP", "SYSU-CD-256"): "02",
+        ("TIED", "SYSU-CD-256"): "03",
+        ("ALL", "SYSU-CD-256"): "04",
+        ("WO_ATTN", "LEVIR-CD-256"): "05",
+        ("R4_SUP", "LEVIR-CD-256"): "06",
+        ("TIED", "LEVIR-CD-256"): "07",
+        ("ALL", "LEVIR-CD-256"): "08",
+    }
     expected = {
         "WO_ATTN": (True, True, False, False, False, "none"),
         "R4_SUP": (True, True, True, False, False, "paired"),
