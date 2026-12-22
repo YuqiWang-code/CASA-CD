@@ -12,9 +12,9 @@
 | 训练 | 四级证据另做分类 | 主头和融合输出共同监督，保留面积引导 |
 | 数据 | 官方 train | SYSU 12,000 张、LEVIR 7,120 张全部端到端训练 |
 
-两库共用前向公式、初始化、注意力常数及损失形式，各自学习权重。训练和部署使用同一个注意力公式。Run5 尚无正式训练 F1。
+两库共用前向公式、初始化、注意力常数及损失形式，各自学习权重。训练和部署使用同一个注意力公式。Run5 8 组正式训练已于 2026-12-22 完成（结果与结论见 §8）。
 
-> **实现状态（2026-12-21）**：Run5 模型与 `train_scripts/CASA-DualStream/Run5/` 11 个脚本已在本地落地，`models/test_CASA.py`、`models/test_data_pipeline.py`、Run5 `validate.py` 与 `prepare.py --fold-device cpu` 全部通过；四臂训练/部署参数、本地部署折叠与监督/增强流程已复核。已上传服务器（runtime base commit `94a7cc2`）并在物理 GPU1 排队等待 xymao 外部任务结束，等待器将在 GPU1 空闲后运行 `prepare.py --fold-device cuda` 并在通过后启动 `pipeline.py`（仅 GPU1，slots=3）；截至 2026-12-21 18:20 尚未 GPU 预检或正式训练，因此本文件仍只报告方案与实测初值/本地检查，不报告正式 test F1 或部署 GFLOPs。
+> **实现与训练状态（2026-12-22）**：Run5 模型与 `train_scripts/CASA-DualStream/Run5/` 11 个脚本已实现并上传服务器（runtime base commit `94a7cc2`，28 文件）；GPU1 等待外部任务结束后于 2026-12-21 20:37:15 自动通过服务器 `prepare.py --fold-device cuda` 预检并启动 `pipeline.py`（仅物理 GPU1，slots=3）。8 个任务已于 2026-12-22 08:30:41 全部完成（`pipeline_status.json`：`complete`、`failed=[]`），正式 test 指标、参数与部署 GFLOPs 见 §8；14 个模型源码文件与指标快照见 [models_and_metrics_CASA-DualStream_Run5.txt](models_and_metrics_CASA-DualStream_Run5.txt)。
 
 ## 1　Run4 给出的约束
 
@@ -305,13 +305,60 @@ TIED 的内容键和 ALL 一致。差异原型用 $p_g^\pm=\exp(\rho_g)\,\mathrm
 - 四臂训练/部署参数：`WO_ATTN` 1,988,943 / 1,951,364；`R4_SUP` 1,993,124 / 1,955,480；`TIED` 1,993,144 / 1,955,500；`ALL` 1,993,112 / 1,955,468，与 §6 表一致。
 - 本地严格 FP32 部署折叠最大误差 2.38e-7–2.98e-7（≤ $2\times10^{-4}$），二值预测差均为 0；MCCD/注意力/S4 能量 no-op 守卫输出差异非零，被替换层梯度非零，AdamW 分组、监督损失、EMA 一步与增强报告/续训计数回归通过。
 - 复核补齐并通过本地测试：`prepare.py` 加载的折叠检查复用训练同源严格 FP32 `verify_deployment`；已有 staged runtime 重算逐文件 SHA-256 并与 `runtime_manifest.json` 的协议/数量/文件集核对，篡改、缺失、多余或协议不符即拒绝；online/EMA 各自最佳 epoch 与 val F1 记录在 `track_bests`（checkpoint、`operating_point.json`、`evaluation_manifest.json`、`result.json`）并在续训时校验；`readiness.json` 的 `independent_test` 随 `SELECTION=="val"` 生成；续训已有 `augmentation_report.json` 与 checkpoint 的增强累计计数交叉核对。
-- `TIED` 与 `ALL` 初始半径相同且前向一致；独立半径的更新与差异尚待正式训练验证。部署 GFLOPs、延迟、显存和正式 F1 尚未测量，上机预检/训练后再回填。
+- `TIED` 与 `ALL` 初始半径相同且前向一致；独立半径的更新与差异已随 8 组正式训练检验，结果见 §8。部署 GFLOPs 已在服务器 CPU 按同口径实测（§8.1），延迟/显存未单独测；正式 test F1 见 §8.2。
 
 ### 7.2　局限与后续判断
 
 - **中性项不能识别所有伪变化。** 多组中等匹配累加后仍可能压过中性项。原型若学到相似方向，内容流可能只改变证据总量。按层统计中性权重、非中性组分布和原型间夹角，结合等召回精度判断检索是否有效。
 - **幅度上限有取舍。** LEVIR 旧模型部分有效背景纠正超过新上限。若空图 FP 增加，应先看这些像素的 $z_0$ 是否已高于 $32/9$。若 SYSU 的 $E$ 一直接近初值且与旁路几乎相同，则注意力可能没有学到有价值的修正。两种情形都要结合独立 WO_ATTN 判断。
 - **几何解释有边界。** 自由半径允许强度改变类别偏好，不保证每对原型都会学出不同半径。S1 的局部强度仅来自投影。几何量与正确率没有一一对应关系，四臂也不能单独证明负曲率优于欧氏空间。
-- **证据范围。** Run4 的阈值、原型统计和翻转来自既有权重。Run5 已完成公式级与本地 CPU 实现验证，尚无正式训练或服务器预检；后续八组训练为单 seed，无法给出跨 seed 稳定性，SYSU 83% 和 LEVIR 91% 仍是目标值。
+- **证据范围。** Run4 的阈值、原型统计和翻转来自既有权重。Run5 已完成公式级、本地 CPU、服务器 GPU 预检和 8 组正式训练（§8）；但只有单 seed，无法给出跨 seed 稳定性，SYSU 83% 和 LEVIR 91% 仍是阶段目标值。
 
 资料见 [Run4 正式结果与数据分布](../Run4/DualStream_Run4_四库分析与重构方案.md)、[Run4 逐图与模块复盘](../../../../outputs/CASA-DualStream/Run4/analysis/Run4_两库F1与模块贡献复盘.md)、[SYSU 训练日志](../../../../outputs/CASA-DualStream/Run4/ALL/SYSU-CD-256/train_log.txt)、[LEVIR 训练日志](../../../../outputs/CASA-DualStream/Run4/ALL/LEVIR-CD-256/train_log.txt)。
+
+## 8　正式训练结果与结论（2026-12-22）
+
+协议 `casa_dualstream_run5_v1` 的四臂 × LEVIR/SYSU 共 8 个任务已于 2026-12-22 08:30:41（UTC+8）在服务器物理 GPU1 全部完成（`pipeline_status.json` 为 `complete`、`failed=[]`）。训练在 GPU1 外部任务结束后由等待器自动启动：2026-12-21 20:37:15 服务器预检 `prepare.py --fold-device cuda` 通过并随即启动 `pipeline.py`，三槽并行（调度顺序 `WO_ATTN` 两库先启动，再按槽补入 `R4_SUP/TIED/ALL`），实际墙钟约 11h53m。seed 与 attention seed 均为 2334；`selection_split=val`、`independent_test=true`、test 主阈值 0.5。每任务日志恰好 1 个完整 `TEST RESULTS` 块；正式 test 部署折叠最大绝对差 4.77e-7–1.37e-6（≤2e-4），二值预测差均为 0，逐图 TP/FP/FN 存入各任务 `per_image_cm.npz`。
+
+### 8.1　参数量与部署 GFLOPs
+
+实测训练/部署参数与 §7.1 一致：`ALL` 1,993,112 / 1,955,468；`TIED` 1,993,144 / 1,955,500；`R4_SUP` 1,993,124 / 1,955,480；`WO_ATTN` 1,988,943 / 1,951,364。由 `switch_to_deploy()` 折叠后，在服务器 `casacd` 环境以 CPU 执行 `fvcore 0.1.5.post20221221` 的 `flop_count`（FP32、batch 1、两期各 $1\times3\times256^2$、1 MAC = 1 FLOP；仅统计支持算子；`unsupported_count` 依 ALL/TIED/R4_SUP/WO_ATTN 为 21/22/25/17；JSON 见服务器 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/analysis/flops/run5_deploy_flops.json`，本地镜像为 `outputs/CASA-DualStream/Run5/analysis/flops/run5_deploy_flops.json`）：
+
+| 臂 | 训练参数 | 部署参数 | 部署 GFLOPs（支持算子口径） |
+|---|---:|---:|---:|
+| ALL | 1,993,112 | 1,955,468 | 0.9566 |
+| TIED | 1,993,144 | 1,955,500 | 0.9566 |
+| R4_SUP | 1,993,124 | 1,955,480 | 0.9566 |
+| WO_ATTN | 1,988,943 | 1,951,364 | 0.9423 |
+
+`WO_ATTN` 与 `R4_SUP` 的参数量同 Run4 同名臂；`WO_ATTN` 部署 GFLOPs 0.9423 也与 Run4/Run3 `WO_ATTN` 一致。ALL/TIED/R4_SUP 的 0.9566 相同是因为 fvcore 未计入的双曲/逐元素算子不同（unsupported_count 21/22/25），不能据此判断三者真实算术量完全相等，也不代表延迟；延迟与显存尚未单独测量。
+
+### 8.2　正式 test 指标（主阈值 0.5）
+
+| 臂 | 数据集 | Recall (%) | Precision (%) | OA (%) | F1 (%) | IoU (%) | Kappa (%) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ALL | LEVIR-CD-256 | 90.19 | 91.79 | 99.09 | **90.98** | 83.46 | 90.50 |
+| ALL | SYSU-CD-256 | 80.97 | 82.91 | 91.58 | 81.93 | 69.39 | 76.44 |
+| R4_SUP | LEVIR-CD-256 | 90.28 | 91.57 | 99.08 | 90.92 | 83.36 | 90.44 |
+| R4_SUP | SYSU-CD-256 | 79.62 | 83.54 | 91.50 | 81.53 | 68.83 | 76.01 |
+| TIED | LEVIR-CD-256 | 90.49 | 91.13 | 99.07 | 90.81 | 83.17 | 90.32 |
+| TIED | SYSU-CD-256 | 79.82 | 83.38 | 91.49 | 81.56 | 68.87 | 76.03 |
+| WO_ATTN | LEVIR-CD-256 | 89.69 | 91.85 | 99.07 | 90.76 | 83.08 | 90.27 |
+| WO_ATTN | SYSU-CD-256 | 79.90 | 85.02 | 91.94 | **82.38** | 70.03 | 77.16 |
+
+同轮配对 F1 差值（左 − 右，pp）：LEVIR `ALL−WO_ATTN +0.225`、`ALL−R4_SUP +0.061`、`ALL−TIED +0.174`、`TIED−R4_SUP −0.113`、`R4_SUP−WO_ATTN +0.165`；SYSU `ALL−WO_ATTN −0.446`、`ALL−R4_SUP +0.396`、`ALL−TIED +0.368`、`TIED−R4_SUP +0.028`、`R4_SUP−WO_ATTN −0.842`。完整表见 `outputs/CASA-DualStream/Run5/comparison.md`。
+
+选模来源与最佳 epoch：LEVIR 四臂为 `ALL` EMA(132)、`R4_SUP` EMA(105)、`TIED` online(150)、`WO_ATTN` EMA(142)；SYSU 四臂均为 online：`ALL`(7)、`R4_SUP`(8)、`TIED`(8)、`WO_ATTN`(12)。`operating_point.json` 另保存 val 上 0.10–0.70（步长 0.005，121 点）工作点曲线，不参与选模；Run5 无外部证据校准分支，主表不使用校准系数。
+
+### 8.3　结论
+
+1. **LEVIR：四臂落在 0.225 pp 内，无法区分结构。** `ALL` 90.98%、`R4_SUP` 90.92%、`TIED` 90.81%、`WO_ATTN` 90.76%；最高 `ALL` 仅比关闭整条注意力的 `WO_ATTN` 高 0.225 pp，单 seed 下不能据此声称联合检索或 GHPA-R4 有稳定收益，也未达 §0 的 91% 阶段目标。
+2. **SYSU：本轮不支持联合双曲注意力的净正收益。** `WO_ATTN` 82.38% 最高；`ALL` 81.93%（`ALL−WO_ATTN` −0.446 pp）、`TIED` 81.56%、`R4_SUP` 81.53%（`R4_SUP−WO_ATTN` −0.842 pp）。`ALL` 相对 `TIED` 在两库分别高 0.174/0.368 pp，`TIED−R4_SUP` 为 −0.113/+0.028 pp；但两库均单 seed，SYSU 各注意力臂仍低于关闭注意力的 `WO_ATTN`，不能宣称注意力或自由半径参数化带来可辩护提升；亦未达 83% 阶段目标。
+3. **相对 Run4（跨轮只作参考）**：同名 `ALL` 的 LEVIR 由 90.82 升至 90.98（+0.162 pp）、SYSU 由 80.51 升至 81.93（+1.422 pp）。Run5 同时更换注意力/监督（移除独立证据监督与校准）、两库 EMA、编码器学习率倍率、深监督权重与增强，单轮无同配方单因子对照，不能把变化归因于单个组件。
+4. **代价**：相对 `WO_ATTN`，`ALL` 训练多 4,169 参数、部署多 4,104 参数（+0.21%/+0.21%），部署 GFLOPs 多 0.0143（+1.52%），对应 SYSU F1 −0.446 pp、LEVIR +0.225 pp；`TIED` 相对 `ALL` 训练/部署多 32 参数（1,993,144 vs 1,993,112），来自共享对数半径标量。
+5. **限制**：单 seed、无多 seed 方差/显著性检验；WHU/CDD 未做 Run5 端到端训练；未做训练后的原型几何/注意力权重/半径机制探针，因此结论限于正式 test 指标、参数、GFLOPs、选模、部署折叠与可复现性。
+
+### 8.4　复现与归档
+
+- 本地结果：`outputs/CASA-DualStream/Run5/<ARM>/<DATASET>/`；服务器：`/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/`；权重：`/share_datasets/yqwang/checkpoints/CASA-CD/CASA-DualStream/Run5/`。
+- 汇总、脚本与快照：[Run5 TXT 快照](models_and_metrics_CASA-DualStream_Run5.txt)、[实验矩阵与调度](../../../../train_scripts/CASA-DualStream/Run5/)、[指标表](../../../experiment_metrics.xlsx)、[根 README](../../../../README.md)；部署 GFLOPs JSON 位于服务器与本地 `outputs/CASA-DualStream/Run5/analysis/flops/run5_deploy_flops.json`。

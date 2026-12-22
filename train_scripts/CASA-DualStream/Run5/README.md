@@ -1,8 +1,8 @@
 # CASA-DualStream / Run5 实验脚本
 
-本目录对应 `casa_dualstream_run5_v1`，是 Run5 的本地预检、调度与结果归档入口；模型源码在仓库根 `models/`（当前为 Run5 工作树；协议、四臂、参数量与模块说明见 [models/README.md](../../../models/README.md)）。方案文档见 [Run5 方案](../../../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)，最近已完成的正式实验为 [Run4 归档](../../../docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)。
+本目录对应 `casa_dualstream_run5_v1`，是 Run5 的本地预检、调度与结果归档入口；模型源码在仓库根 `models/`（当前为 Run5 工作树；协议、四臂、参数量与模块说明见 [models/README.md](../../../models/README.md)）。方案文档见 [Run5 方案](../../../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)（§8 为正式结果与结论），正式指标快照见 [Run5 TXT 快照](../../../docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt)，上一轮正式实验为 [Run4 归档](../../../docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)。
 
-> **当前状态（2026-12-21 18:20）**：Run5 模型与 11 个脚本已实现；按方案复核后补齐严格 FP32 预检折叠、staged runtime 哈希核对、方案编号映射、online/EMA 各自最佳记录与续训校验，本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、本目录 `validate.py` 和 `prepare.py --fold-device cpu` 全部通过。已执行 `bootstrap.py` 上传服务器（runtime base commit `94a7cc2`，28 文件指纹）并通过远端环境探测；输出根 `wait_and_start.sh`（等待 GPU1 空闲且无计算进程）已启动（等待器 PID 295273，日志 `wait_start.log`），当前 GPU1 被 xymao 的 `workspace/DMRF-UNet_v2_aug.py` 占用，等待其结束后自动执行服务器 `prepare.py --fold-device cuda`，通过后启动 `pipeline.py`（`DUAL_SLOTS=3`，仅物理 GPU1，能并行则并行）。**截至该时间尚未 GPU 预检、尚未启动正式训练，Run5 尚无正式指标或 GFLOPs**；不要把 Run4 结果写成 Run5 结果，也不要重复启动 Run4 或已在运行的等待器。
+> **当前状态（2026-12-22 08:30）**：Run5 8 个任务已在服务器物理 GPU1 **全部完成并归档**（2026-12-21 20:37:15 预检通过并启动 → 2026-12-22 08:30:41 结束，约 11h53m；`pipeline_status.json` 为 `complete`、`failed=[]`）。正式 test F1（seed 2334，`selection_split=val`、`independent_test=true`、主阈值 0.5）：LEVIR `ALL` 90.98%、`R4_SUP` 90.92%、`TIED` 90.81%、`WO_ATTN` 90.76%；SYSU `WO_ATTN` 82.38%、`ALL` 81.93%、`TIED` 81.56%、`R4_SUP` 81.53%。部署折叠最大差 4.77e-7–1.37e-6（≤2e-4）、二值差均为 0；每任务日志恰有 1 个完整 `TEST RESULTS` 块。结果已下载并写入 `outputs/CASA-DualStream/Run5/`、`comparison.md/json`、`docs/experiment_metrics.xlsx`（580 条数据行）与 Run5 TXT 快照；本地/服务器预检与训练已完成，**不要重复启动已完成队列**。
 
 ## 四臂与 8 任务矩阵
 
@@ -16,8 +16,19 @@ Run5 四臂均保留 MCCD-GP 与 DCR；旧 `BASE`/`EncoderFusion` 和 Run4 `WO_M
 | `ALL` | 17 路联合，每原型自由坐标 | 1,993,112 | 1,955,468 | 完整联合注意力 |
 
 - 8 个任务 = `LEVIR-CD-256`、`SYSU-CD-256` × 四臂；配置顺序 `ARM_ORDER=("WO_ATTN","R4_SUP","TIED","ALL")`，调度任务 `JOBS` 按 `ALL → R4_SUP → TIED → WO_ATTN`、每臂 `LEVIR → SYSU`；方案 §6 展示编号对应的 `PLAN_JOB_IDS` 为 SYSU 01–04 = `WO_ATTN/R4_SUP/TIED/ALL`、LEVIR 05–08 同序；训练 seed 与 attention seed 均为 2334。
-- 仅使用获授权的物理 GPU1；默认 `DUAL_SLOTS=3`、`DUAL_GPUS=1`、`HEADROOM=1024` MiB；显存预留 `WO_ATTN 10000`、`R4_SUP 10500`、`TIED 10500`、`ALL 10500 MiB`（沿用 Run3/Run4 三槽预算，首次上机仍以 `nvidia-smi` 实测为准）。
-- GFLOPs 尚未实测；将来在服务器 `casacd` 环境按与 Run3/Run4 相同口径（`switch_to_deploy()`、FP32、batch 1、两期各 `1×3×256²`、`fvcore` 支持算子）测量后回填 README/方案/快照。
+- 仅使用获授权的物理 GPU1；`DUAL_SLOTS=3`、`DUAL_GPUS=1`、`HEADROOM=1024` MiB；显存预留 `WO_ATTN 10000`、`R4_SUP 10500`、`TIED 10500`、`ALL 10500 MiB`（实际执行即此配置，三槽并行完成）。
+- GFLOPs 已按 Run3/Run4 同口径在服务器 `casacd` 环境实测（`switch_to_deploy()`、CPU、FP32、batch 1、两期各 `1×3×256²`、`fvcore 0.1.5.post20221221` 支持算子，1 MAC = 1 FLOP）：`ALL`/`TIED`/`R4_SUP` 均为 0.9566、`WO_ATTN` 0.9423；`unsupported_count` 分别为 21/22/25/17，记录于服务器与本地 `Run5/analysis/flops/run5_deploy_flops.json`。同值不代表支持算子集合相同或延迟相同。
+
+正式 test 指标（seed 2334，`selection_split=val`，`independent_test=true`，主阈值 0.5；完整表见 [Run5 方案 §8.2](../../../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)）：
+
+| 臂 | LEVIR Recall / Precision | LEVIR F1 | LEVIR IoU / Kappa | SYSU Recall / Precision | SYSU F1 | SYSU IoU / Kappa |
+|---|---:|---:|---:|---:|---:|---:|
+| `ALL` | 90.19 / 91.79 | **90.98** | 83.46 / 90.50 | 80.97 / 82.91 | 81.93 | 69.39 / 76.44 |
+| `R4_SUP` | 90.28 / 91.57 | 90.92 | 83.36 / 90.44 | 79.62 / 83.54 | 81.53 | 68.83 / 76.01 |
+| `TIED` | 90.49 / 91.13 | 90.81 | 83.17 / 90.32 | 79.82 / 83.38 | 81.56 | 68.87 / 76.03 |
+| `WO_ATTN` | 89.69 / 91.85 | 90.76 | 83.08 / 90.27 | 79.90 / 85.02 | **82.38** | 70.03 / 77.16 |
+
+配对 F1 差值（pp）：LEVIR `ALL−WO_ATTN +0.225`、`ALL−R4_SUP +0.061`、`ALL−TIED +0.174`、`TIED−R4_SUP −0.113`、`R4_SUP−WO_ATTN +0.165`；SYSU `ALL−WO_ATTN −0.446`、`ALL−R4_SUP +0.396`、`ALL−TIED +0.368`、`TIED−R4_SUP +0.028`、`R4_SUP−WO_ATTN −0.842`。选模来源/epoch：LEVIR `ALL` EMA(132)、`R4_SUP` EMA(105)、`TIED` online(150)、`WO_ATTN` EMA(142)；SYSU 均为 online：`ALL`(7)、`R4_SUP`(8)、`TIED`(8)、`WO_ATTN`(12)。单 seed、无多 seed 显著性检验；WHU/CDD 未做 Run5 端到端训练；结论见方案 §8.3。
 
 ## 训练、EMA 与选模
 
@@ -37,11 +48,11 @@ Run5 四臂均保留 MCCD-GP 与 DCR；旧 `BASE`/`EncoderFusion` 和 Run4 `WO_M
 | `validate.py` | CPU 审计：协议/8-job 矩阵与 `PLAN_JOB_IDS` 编号映射、新 CLI 且无旧 flag/旧模块、四臂参数、MCCD-GP 62,851 与初始门控、DCR 折叠 ≤2e-4、MCCD/注意力/S4 能量 no-op 守卫、AdamW 四组与权重衰减、Run5 监督损失/guide、替换层非零梯度、EMA/双轨选模、增强应用、恢复/计数/协议回归与 exec 后子进程识别。 |
 | `prepare.py [--fold-device cpu\|cuda]` | 本地/服务器预检：未 staged 时复制当前 models + Run5 脚本并写逐文件 SHA-256 manifest；已有 staged runtime 时重算指纹并与 `runtime_manifest.json` 逐文件核对（协议/数量/缺失/多余/变化任一不符报错，不覆盖已冻结 runtime）；调用 `validate.py` 与两个模型测试；四臂真实一步训练 smoke（含 EMA 一步/有限检查）；调用训练同源的严格 FP32 `verify_deployment` 检查部署折叠；写 `scheduling.json`、`readiness.json`（`independent_test=(SELECTION=="val")`）；将可见 GPU 钉到授权列表。 |
 | `pipeline.py [--dry-run] [--resume]` | GPU1 队列：要求 `readiness.json` passed；按槽位/显存预算调度，优先 `ALL`；写 `pipeline_status.json` 与每任务 `placement.json`；通过 `/proc` 检查 exec 成 `train_CASA.py` 后的存活 Run5 子进程，避免重复启动；按训练日志完整 TEST 块判完成、支持续训/失败重试与 SIGTERM 清理。 |
-| `bootstrap.py` | 打包当前 `models/` 与 Run5 脚本为 `runtime/`/`runtime_bundle.tar.gz`，写逐文件 SHA-256 的 `runtime_manifest.json`/`source_manifest.json` 并上传；远端已有 `readiness.json` 时拒绝覆盖冻结 runtime；执行环境探查与配置自检。尚未执行。 |
+| `bootstrap.py` | 打包当前 `models/` 与 Run5 脚本为 `runtime/`/`runtime_bundle.tar.gz`，写逐文件 SHA-256 的 `runtime_manifest.json`/`source_manifest.json` 并上传；远端已有 `readiness.json` 时拒绝覆盖冻结 runtime；执行环境探查与配置自检。2026-12-21 18:14 已执行：runtime base commit `94a7cc2`、28 文件、bundle 165,869 bytes，远端环境探测 `torch 2.14.0+cu132`。 |
 | `environment.sh` | 激活服务器 `casacd` 环境，设置 `PYTHONPATH`/`LD_LIBRARY_PATH`/`PYTHONUNBUFFERED`，清除外部 `CUDA_VISIBLE_DEVICES`（由启动器固定授权物理卡）。 |
 | `environment_probe.py` | 探测 Python/torch/CUDA 与授权 GPU，写 `environment.json`。 |
 | `compare.py [--root ...]` | 从 8 任务 `train_log.txt` 最后一个完整 `TEST RESULTS` 块与 `result.json` 生成 `comparison.json`/`comparison.md`，含四臂配对差（`ALL−WO_ATTN`、`ALL−R4_SUP`、`ALL−TIED`、`TIED−R4_SUP`、`R4_SUP−WO_ATTN`）。 |
-| `collect_results.py` | 下载 Run5 产物 → `compare.py` → 更新 `docs/experiment_metrics.xlsx` → 生成 Run5 TXT 快照；支持 `--skip-download/--skip-excel/--skip-snapshot`。全量重建 xlsx 会清空 `FLOPs(G)`，需按服务器 GFLOPs JSON 回填并恢复历史行，再核对快照。 |
+| `collect_results.py` | 下载 Run5 产物 → `compare.py` → 更新 `docs/experiment_metrics.xlsx` → 生成 Run5 TXT 快照；支持 `--skip-download/--skip-excel/--skip-snapshot`。全量重建 xlsx 会清空 `FLOPs(G)`，需按服务器 GFLOPs JSON 回填并恢复历史行，再核对快照。2026-12-22 实际归档：下载 84 个产物；`compare.py --root outputs/CASA-DualStream/Run5`；xlsx 重建为 580 数据行并回填 127 行 FLOPs；快照 14 源码 + 580 指标行并回填 128 行 FLOPs。 |
 | `README.md` | 本文件；记录口径、命令、状态，未实测项不填数值。 |
 
 ## 本地验证命令（不需要服务器）
@@ -56,7 +67,9 @@ python train_scripts/CASA-DualStream/Run5/prepare.py --fold-device cpu
 
 2026-12-21 本地结果：四臂训练/部署参数见上表；部署折叠最大差 2.38e-7–2.98e-7（≤2e-4）、二值差 0；no-op 守卫与梯度全部非零；一步 smoke/EMA 通过；双轨 best、checkpoint 续训校验与增强报告/checkpoint 一致性测试通过；staged runtime 28 文件重算校验通过，篡改文件/多余文件/错误协议均按预期拒绝；`prepare.py` 在本地 `outputs/CASA-DualStream/Run5/` 重新生成 `runtime/`（28 文件）、manifest 与 `readiness.json`（passed=true，8 jobs，GPU1，slots=3）。本地 runtime 内包含当前 `models/` 与 11 个 Run5 文件；**不要**在未重跑预检的情况下修改 staged runtime。
 
-## 服务器路径（已上传，GPU1 排队中）
+2026-12-21 20:37–2026-12-22 08:30 服务器执行结果：`wait_start.log` 记录 18:18 开始等待外部 xymao 的 GPU1 任务；20:37:15 服务器 `prepare.py --fold-device cuda` 通过（四臂 smoke/EMA、折叠最大差 ≤2.98e-7、二值差 0）并立即启动 `pipeline.py`；8/8 完成、`failed=[]`，总墙钟约 11h53m；实际任务耗时约 12,618–15,456 s。`pipeline_status.json` 与 `wait_start.log` 保存在 `outputs/CASA-DualStream/Run5/`。
+
+## 服务器路径（已训练完成并归档）
 
 - 输出根：`/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5`
 - 冻结 runtime：`/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/runtime`
@@ -64,4 +77,4 @@ python train_scripts/CASA-DualStream/Run5/prepare.py --fold-device cpu
 - 数据：`/share_datasets/CD/{LEVIR-CD-256,SYSU-CD-256}`
 - 预训练：`/home/yqwang/projects/CASA-CD/pretrained_weight/mobilenet_v2-b0353104.pth`
 
-已执行：`bootstrap.py`（上传 runtime 并完成远端环境探测，runtime base commit `94a7cc2`，28 文件）；在输出根写入并启动 `wait_and_start.sh`，以 `launch_remote.py` 后台运行、日志为 `wait_start.log`。等待器每 30 秒检查 `nvidia-smi -i 1`：仅当 GPU1 无计算进程且空闲显存 ≥30,000 MiB 时，自动运行 `CUDA_VISIBLE_DEVICES=1 python prepare.py --fold-device cuda`，成功后 `exec python pipeline.py`；任何一方异常均保留日志供排查。不得使用 GPU0，不得 kill xymao 外部任务，也不要重复启动等待器/`pipeline.py`；若需重新排队，先确认 `wait_and_start.sh`/`pipeline.py` 不在运行并检查 `wait_start.log`、`pipeline_status.json`。
+已执行完毕：`bootstrap.py` 上传 runtime（base commit `94a7cc2`，28 文件）并完成远端环境探测；在输出根写入并启动 `wait_and_start.sh`（`wait_start.log`，等待器 PID 295273）。等待器等到 GPU1 空闲后自动执行 `CUDA_VISIBLE_DEVICES=1 python prepare.py --fold-device cuda`（2026-12-21 20:37:15 通过）并 `exec python pipeline.py`（`DUAL_SLOTS=3` 仅物理 GPU1）；2026-12-22 08:30:41 队列 `complete`、8 完成 0 失败。Run5 已完成归档，**不要重复启动等待器/`pipeline.py`**；如将来换代重排，先确认旧进程不在并检查 `wait_start.log`、`pipeline_status.json`。不得使用 GPU0，不触碰无关外部任务。

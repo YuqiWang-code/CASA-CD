@@ -1,17 +1,19 @@
 # CASA-DualStream / Run5 源码说明
 
-本目录只保留当前 Run5 工作树（协议 `casa_dualstream_run5_v1`）：MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ MCCD-GP 归一化门控残差传播（`model/dual_tar.py`）→ 可关闭的双曲注意力（`model/layers/hyperbolic_attention.py`）→ 128→64 融合 → DCR 解码器（`model/str_dcr.py`）。四臂均保留 MCCD 与 DCR；旧 Run1–Run4 的 `BASE`/`EncoderFusion`、校准决策链和独立证据分类损失不在本树，Run4 代码和历史快照保存在 git 历史与 `docs/temporary/`。
+本目录只保留当前 Run5 工作树（协议 `casa_dualstream_run5_v1`）：MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ MCCD-GP 归一化门控残差传播（`model/dual_tar.py`）→ 可关闭的双曲注意力（`model/layers/hyperbolic_attention.py`）→ 128→64 融合 → DCR 解码器（`model/str_dcr.py`）。四臂均保留 MCCD 与 DCR；旧 Run1–Run4 的 `BASE`/`EncoderFusion`、校准决策链和独立证据分类损失不在本树，Run4 代码和历史快照保存在 git 历史与 `docs/temporary/`。Run5 已完成 8 组正式训练并归档（2026-12-22）。
 
-方案文档：[Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)；调度脚本与验证命令：[Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。Run5 已通过本地全部单测、`validate.py` 和 `prepare.py --fold-device cpu`，并按方案复核补齐严格 FP32 预检折叠、staged runtime 哈希核对、双轨 best 记录/恢复与报告一致性校验；**已上传服务器（runtime base commit `94a7cc2`）并在物理 GPU1 排队等待外部任务结束，尚未服务器 GPU 预检、尚无正式训练 F1**；最近一轮正式归档结果为 Run4（见 [Run4 TXT 快照](../docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt) 与根 `README.md`）。
+方案文档：[Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)（§8 正式结果与结论）；调度脚本与验证命令：[Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)；指标快照：[Run5 TXT 快照](../docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt)。Run5 已通过本地全部单测、`validate.py` 和 `prepare.py --fold-device cpu`，并在服务器物理 GPU1 完成预检与 8 组训练（2026-12-21 20:37:15 启动 → 2026-12-22 08:30:41 完成，`complete`、`failed=[]`，seed 2334，`selection_split=val`、`independent_test=true`、主阈值 0.5；部署折叠最大差 4.77e-7–1.37e-6、二值差 0）。正式 test F1（LEVIR / SYSU）：`ALL` 90.98 / 81.93、`TIED` 90.81 / 81.56、`R4_SUP` 90.92 / 81.53、`WO_ATTN` 90.76 / 82.38；完整指标/GFLOPs 见 [Run5 方案 §8](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)、[xlsx](../docs/experiment_metrics.xlsx) 与根 `README.md`。单 seed，WHU/CDD 未做 Run5 端到端训练。
 
 ## 四个消融臂
 
 | 臂 | 分解 / 传播 | 注意力 | 训练参数 | 部署参数 | 部署 GFLOPs |
 |---|---|---|---:|---:|---|
-| `ALL` | MCCD-GP（全尺度保留） | 17 路联合检索，自由空间原型 | 1,993,112 | 1,955,468 | 待实测 |
-| `TIED` | 同 `ALL` | 17 路联合检索，正负原型共享每对半径 | 1,993,144 | 1,955,500 | 待实测 |
-| `R4_SUP` | 同 `ALL` | Run4 GHPA-R4 成对原型注意力 | 1,993,124 | 1,955,480 | 待实测 |
-| `WO_ATTN` | 同 `ALL` | 关闭（无 guide、无证据监督） | 1,988,943 | 1,951,364 | 待实测 |
+| `ALL` | MCCD-GP（全尺度保留） | 17 路联合检索，自由空间原型 | 1,993,112 | 1,955,468 | 0.9566 |
+| `TIED` | 同 `ALL` | 17 路联合检索，正负原型共享每对半径 | 1,993,144 | 1,955,500 | 0.9566 |
+| `R4_SUP` | 同 `ALL` | Run4 GHPA-R4 成对原型注意力 | 1,993,124 | 1,955,480 | 0.9566 |
+| `WO_ATTN` | 同 `ALL` | 关闭（无 guide、无证据监督） | 1,988,943 | 1,951,364 | 0.9423 |
+
+部署 GFLOPs 为服务器 `casacd` 环境 CPU 上 `switch_to_deploy()` + FP32 + batch 1 + 两期各 `1×3×256²` 的 `fvcore 0.1.5.post20221221` 支持算子口径（1 MAC = 1 FLOP；`unsupported_count` ALL/TIED/R4_SUP/WO_ATTN = 21/22/25/17）；同值不等于支持算子集合相同或实际延迟。JSON 见服务器与本地 `outputs/CASA-DualStream/Run5/analysis/flops/run5_deploy_flops.json`。
 
 `ARMS` 顺序为 `("WO_ATTN", "R4_SUP", "TIED", "ALL")`；8 组 = 四臂 × `LEVIR-CD-256` / `SYSU-CD-256`，训练 seed 与 attention seed 均为 2334；调度 `JOBS` 为 `ALL→R4_SUP→TIED→WO_ATTN` × `LEVIR→SYSU`，方案 §6 编号由 `PLAN_JOB_IDS` 映射（SYSU 01–04 = `WO_ATTN/R4_SUP/TIED/ALL`，LEVIR 05–08 同序）。四臂参数由本地 CPU 审计实测；部署参数量含 `switch_to_deploy()` 删除 guide 头和 DCR 折叠。
 
@@ -76,4 +78,4 @@ $env:DUAL_ROOT = (Join-Path $PWD 'outputs/CASA-DualStream/Run5')
 python train_scripts/CASA-DualStream/Run5/prepare.py --fold-device cpu
 ```
 
-2026-12-21 本地实测全部通过：四臂参数 1,988,943 / 1,993,124 / 1,993,144 / 1,993,112（部署 1,951,364 / 1,955,480 / 1,955,500 / 1,955,468）；部署折叠最大差 2.38e-7–2.98e-7、二值差 0；no-op 守卫（MCCD/注意力/S4 能量）、被替换层非零梯度、AdamW 分组、两轨 best 选择/恢复、增强报告与 checkpoint 一致性、续训/协议回归均通过；`prepare.py` 采用训练同源严格 FP32 `verify_deployment` 做预检折叠，并对 staged runtime 重算 28 文件哈希（篡改/缺/多/协议错误均拒绝）。`prepare.py` 在本地 `outputs/CASA-DualStream/Run5/` 写出 `runtime/`（models + 11 个 Run5 脚本，28 文件）、`runtime_manifest.json`、`readiness.json` 与预检产物。**尚未服务器 bootstrap、GPU 预检或正式训练**；Run5 上下文与脚本说明见 [Run5 README](../train_scripts/CASA-DualStream/Run5/README.md)。
+2026-12-21 本地实测全部通过：四臂参数 1,988,943 / 1,993,124 / 1,993,144 / 1,993,112（部署 1,951,364 / 1,955,480 / 1,955,500 / 1,955,468）；部署折叠最大差 2.38e-7–2.98e-7、二值差 0；no-op 守卫（MCCD/注意力/S4 能量）、被替换层非零梯度、AdamW 分组、两轨 best 选择/恢复、增强报告与 checkpoint 一致性、续训/协议回归均通过；`prepare.py` 采用训练同源严格 FP32 `verify_deployment` 做预检折叠，并对 staged runtime 重算 28 文件哈希（篡改/缺/多/协议错误均拒绝）。`prepare.py` 在本地 `outputs/CASA-DualStream/Run5/` 写出 `runtime/`（models + 11 个 Run5 脚本，28 文件）、`runtime_manifest.json`、`readiness.json` 与预检产物。随后已上传服务器（runtime base commit `94a7cc2`，28 文件），于 2026-12-21 20:37:15 完成 GPU1 服务器预检并完成 8 组训练（2026-12-22 08:30:41；`failed=[]`）；结果与归档见 [Run5 README](../train_scripts/CASA-DualStream/Run5/README.md) 与 [Run5 方案 §8](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)。
