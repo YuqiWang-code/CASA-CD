@@ -1,0 +1,102 @@
+CASA-DualStream / Run6 方案与代码复审意见
+2026-12-22　复审版本 e16aa4a　对照版本 fa8aac3
+
+结论
+
+保留当前 GHPA-R6、MCCD-GP、DCR 和两库训练配方，按五臂 × 两库推进。主候选仍是 R6_SCALE，ALL 用于衡量额外 0.1 L_ev 的收益。没有发现需要重新设计注意力或重调损失权重的实现错误。
+
+建议在冻结服务器 runtime 前修正三处问题。清除本地预检对上传路径的影响，修复 fused_counts 字段名，让真实数据预检覆盖正式权重加载和逐图结果落盘。正式归档前再修复完整性判定、指标来源和主对照缺失。当前本地预检结果不能替代服务器 CUDA 预检。
+
+一、Run6 方案与 Run5 证据
+
+1. 主判断正确，SYSU 的目标需要统一。
+
+Run5 的 SYSU ALL 相对 WO_ATTN，召回 +1.07 pp，精度 −2.11 pp，F1 −0.446 pp。固定 Run5 ALL 权重在完整 val 上旁路 E，F1 仅升 0.0253 pp。前者比较独立训练的模型，后者只改变同一模型的读出。两者不支持把全部差距归于证据偏负。按通道复算的查询归一化相关性、辅助梯度量级及五臂归因边界，在新版开头、§1.2.1、§4.4、§5.2 和 §7.2 已基本写对。
+
+方案第 38、51–57 行仍把补 SYSU 召回作为主方向，并把 −0.125 个 logit 和 F1 差距作量级比较。两种数值单位不同。建议改为在保住召回的前提下减少 SYSU 误报，并保留 LEVIR 已有的召回收益。两库主判据仍为 val 选模、test 阈值 0.5 的全局变化类 F1。等召回精度只在 val 上分析。
+
+看完整 val 的配对结果时，可直接用四种翻转判断 E 是否有利。设基线为同一模型的 z0，F0 为其 F1（0–1），ΔTP = FN→TP − TP→FN，ΔFP = TN→FP − FP→TN。在同一批标签上，
+
+    F1(z0+E) > F0  ⇔  (2−F0) ΔTP > F0 ΔFP
+
+这条关系由 F1 = 2TP / (真实前景数 + TP + FP) 直接得到。它能区分正负修正相互抵消和注意力根本没有改变决策。独立训练的结构收益仍以 R6_SCALE−WO_ATTN 判断。
+
+2. 数学表述仍有几处冲突。行号对应 Run6 方案 MD。
+
+· 第 135、337–338、485 行。17 路 softmax 的输入是 [b−βc₁,…,b−βc₁₆,0]。β=1 且 b=0 时才还原同一查询下的 Run5 读出。β>0 与公共偏置 b 保持 16 个匹配项之间的排序，允许它们相对中性项换位。单项超过中性项的条件是 b>βcⱼ，非中性总质量超过中性的条件是 exp(b)Σexp(−βcⱼ)>1。b>0 对后者既非充分也非必要。模型与 test_CASA.py 第 568–575 行的显式公式正确。
+· 第 302、307 行。单位空间向量 k 的 Lorentz 提升为 (√2,k)。ρ 是长度因子，带 ε 的 unit 在零输入处输出零。R6_QNORM−WO_ATTN 同时引入注意力和 guide，不能证明有界半径优于无界尺度。按 §5.2 保留十组即可。
+· 第 146、161、441 行。单 seed 不能估计随机波动。0.66/3.15 是每库 64 张 val 分为 8 批后的中位数。0.8/0.2 拆分作用于最高空间分辨率主输出。
+· 第 213–214、243 行。MCCD 传播包含 3 个 3×3 深度卷积，局部项与门控传播项先相加再 RMSNorm。GHPA 是一个模块，四尺度共享投影与 guide，各尺度有自己的归一化参数、原型和相应标量。
+· §8 的 Run5 本地逐图文件实际在 outputs/CASA-DualStream/Run5/analysis/run6_probe/per_image_cm/<ARM>_<DATASET>.npz。旧 extra_diagnostics.py 仍是按宽度归一化的历史探针，不能复现修正表。归档模型须从 Run5/runtime/models 导入。历史 test 子集只作为已有观察，后续调参使用 train/val。
+
+二、冻结服务器 runtime 前
+
+下文训练入口指 models/train_CASA.py，调度脚本在 train_scripts/CASA-DualStream/Run6/。
+
+3. 本地预检的 DUAL_ROOT 会影响同一 PowerShell 会话的上传路径。
+
+Run6 README 第 55–56 行设置 $env:DUAL_ROOT 后没有恢复。config.py 第 15–16 行和 bootstrap.py 第 15、37–38、97–109 行也使用它。按文档执行后，上传根将变成 F:/Code_Repositories_2/.../Run6。Linux 会将它当成相对路径，远端检查、解包和实际训练会指向不同目录，正式目录原有的 readiness.json 也可能未被检查。
+
+最小修正是将本地变量限定在预检命令内，或在命令结束时恢复原值。上传前确认远端根为 /home/yqwang/outputs/CASA-CD/CASA-DualStream/Run6。prepare.py 第 28–30、83–135 行优先加载已有 runtime，重跑只核对已打包文件。修改源码后应在新的本地预检目录生成对应副本。本次本地 runtime 与工作树的 Python 和 shell 文件相同，仅两份 README 不同。
+
+4. 融合后的配对计数字段多一个下划线，影响每轮和最终入选模型的诊断。
+
+训练入口第 1213–1215 行。fused_tp 用 name[5:] 截成 _tp，另外三个键同样变为 _fp、_fn、_tn。z0_counts 用 tp、fp、fn、tn。按同一套字段读取两个分支会报错，使用 get(...,0) 会误算为零。计数值正确，正式 F1 和 per_image_cm.npz 不受影响。
+
+改为 name.removeprefix("fused_")。test_CASA.py 第 1295–1296 行仅检查总和，应同时核对两边键集合，并验证 TP、FP 的净变化与四种翻转一致。
+
+5. 正式预检没有覆盖实际预训练权重和逐图保存接口。
+
+prepare.py 第 288–308、339–356、430–478 行。五臂两库已走数据加载及分库损失，pipeline.py 第 137–173 行也能挡住本地合成数据和 CPU 预检。仍有三个差异。
+
+· smoke 使用 CASANet(None)，正式 run_one.py 第 37 行使用 C.PRETRAINED。优化器只创建，未调用正式首步的 update_learning_rate，SYSU 的编码器倍率未作用到该步。正式 CUDA 预检用实际权重并执行首步调度，本地合成检查可沿用随机权重。
+· 逐图检查只对 ALL 的两库首批在内存里检查三列长度，未写回读 per_image_cm.npz 和 evaluation_manifest.json。per_image_tp_fn 实际是 TP、FP、FN 三列。按 §6.1 复用正式保存逻辑，在预检目录写入并核对逐图汇总，避免混入正式任务目录。用 val 首批做数值检查和折叠，test 只核对文件入口即可。
+· 第 478 行只按 real_data_checked 打印 SERVER-READY，真实数据加 CPU 也会显示可上机，队列随后会拒绝。让提示和队列使用同一设备条件。batch=2 的 smoke 不能证明 batch=32 可并发三槽，排队仍以实际显存为准。
+
+三、结果汇总与归档
+
+6. 正式结果不完整时，收集脚本仍可能生成快照。
+
+compare.py 第 53–56、116–118、263–272 行。result = result or {} 在缺失判定前把 None 改成空字典。只有 manifest、没有 result 时不报错，两者均缺时反而可能将未开始的任务报为已完成但缺 manifest。missing 只写入 Markdown。用十份配置、零份正式 TEST 块复测，比较命令成功退出且 issues 为空。collect_results.py 第 29–36 行会继续汇表和生成正式 TXT。
+
+建议保留原始缺失状态。允许 compare.py 展示训练中的部分结果，正式收集在十组完整前停止于比较表。完整记录应具备匹配的日志、result、run_manifest、evaluation_manifest、部署检查和逐图 TP/FP/FN。pipeline.py 第 100–119 行只检查部分文件存在，未核对 run_manifest 和逐图内容。正式归档时直接用逐图总计复算 F1，核对同一批图片的 TP/FP/FN 与日志即可。
+
+7. 对比表与 Excel 可能采用不同指标来源，且主对照未列入差值表。
+
+compare.py 第 122–148 行从日志取 R/P，从 result.json 优先取 F1。我在副本中改变 JSON 的 F1，日志不变，表中 F1 随 JSON 改变且未报错。部分日志后追加完整结果时，第 9 行正则也可从旧块开头跨到后一个块结尾。tools/extract_metrics_to_excel.py 第 33–36 行有相同风险。
+
+建议按每个开始标记切分，取最后一段含自身结束标记和完整六指标的结果。核对 JSON 的六指标按日志的六位小数格式化后与该块一致，再使用 JSON 的全精度 F1 算差值。compare.py 第 212–219 行补入 r6_scale_vs_wo_attn，这是 §7.2 的主对照。保留 all_vs_r6_scale 衡量训练期辅助监督。
+
+8. 下载后缀和历史 FLOPs 保留已修复。TXT 应绑定本轮训练源码。
+
+collect_results.py 第 32–36 行未传 --models-dir，tools/models_to_txt.py 第 84、94、103–111 行默认读取当前 models/。如果本地已切换到下一轮，重建 Run6 TXT 会混入新源码。直接使用本轮实际上传的 source_code.tar.gz 所对应的 models/，通过已有 --models-dir 指定目录。新一轮的 GFLOPs 仍需独立实测并回填，再出最终 TXT。
+
+四、诊断和说明的一致性
+
+9. 同批配对已修好，剩余问题主要影响解释。
+
+· 训练入口第 1369–1406、1885–1892 行。online 和 EMA 的验证指标分别来自各自前向，正确。两条记录的 loss 和 gradient 均来自 online 训练，gradient 已标注来源，loss 没有。给 loss 标注 online 轮均值，避免解释成 EMA 验证损失。
+· hyperbolic_attention.py 第 249–280 行。content_balance 为 mean(P⁺−P⁻)，恒等于 mean(e_s)/4。若想区分中性质量与正负相消，应在每个位置先除以 P⁺+P⁻ 再求均值，或直接用现有 conditional 的正负各八项求差。保留当前量时应写清它含中性质量影响。无需改前向。
+· 方案第 444 行与 Run6 README 第 31 行列出了按标签的证据准确率、查询到正负原型的余弦差、分尺度翻转率或 CE 差。实际保存的是融合前后计数、四类翻转、按标签的 E 均值及原型间几何量。按已有字段收窄说明即可。若测类别分离，使用差异查询 X 对 P⁺/P⁻ 的距离差，内容查询 Q 只与 K 匹配。
+· Run6 README 第 30、46 行和 models/README.md 第 67 行仍有旧描述。续训从 last.pth 重建增强报告。旧日志缺失时汇表会中止并保留原表。
+
+10. 官方五臂的默认配置正确。可选接口仍有少量元数据偏差。
+
+config.py 第 29、115–116 行的 evidence_weight() 应复用 EVIDENCE_WEIGHT。训练入口第 820、887–900 行在显式关闭 ALL 辅助损失时仍称有 BCE，权重为零时实际上跳过计算，guide 说明固定为 0.1。用实际权重生成说明即可。第 1502、1558–1564、1850–1868 行在 --selection-split test 时将选模分数写作 val，需注明 test 参与选模。正式启动器固定 val，不受此分支影响。
+
+五、本次独立复测与适用范围
+
+· 两库各用本地已有的 4 张 val 图，随机初始化主干，seed 2334，采用正式分库损失、编码器倍率、首步学习率和 AdamW。四个注意力臂的初始融合 logit 一致，96 个原型均有非零梯度，L_ev 对 scale_logits 没有直接梯度。一步更新后最终 logit 的最大绝对差如下。
+
+    相邻对照                   LEVIR          SYSU
+    MATCH − QNORM             3.13e−6        3.44e−6
+    SCALE − MATCH             3.14e−6        3.51e−6
+    ALL − SCALE               2.46e−3        2.44e−4
+
+这说明新增参数实际参与了计算。test_CASA.py 第 389–420 行的四臂比较仍使用自定义 SGD 目标，第 1193–1263 行的真实目标测试只覆盖 R6_SCALE。建议用上述正式损失比较最终 z，替换原有的自定义目标。交换两期后 ALL 的证据 E 最大差为 0，主头保留有符号 D，最终 z 允许不同，符合 §2.2。
+
+· 本地 SYSU 合成样本，CPU、batch 2、workers 0，训练入口运行两轮。为覆盖双轨和梯度采样，仅在测试进程将 EMA 起点与采样间隔设为 1。第二轮诊断写完、last.pth 保存前模拟中断，放入与检查点不一致的增强报告后续训。与连续运行相比，online、EMA、最佳权重最大差均为 0，指标相同。两轮共 4 条诊断，增强累计 4 个样本，逐图文件含 2 行。队列正确拒绝本地合成预检记录。
+
+· 用当前正式日志在内存重建工作簿。580 条历史记录的指标、参数、模式和 127 个既有 FLOPs 值均与原表一致，未写回工作簿。
+
+以上验证覆盖接线和恢复逻辑。未上传服务器、未执行 CUDA 预检或正式训练。一步差值不代表 F1 收益，仍需同轮十组结果判断。

@@ -31,9 +31,20 @@ METRIC_KEYS = ["Recall", "Precision", "OA", "F1", "IoU", "Kappa"]
 
 
 def extract_test_block(text):
-    """返回最后一个 TEST RESULTS 区块文本，没有则 None。"""
-    blocks = re.findall(r"=== TEST RESULTS ===\n(.*?)\n=== END TEST RESULTS ===", text, re.S)
-    return blocks[-1] if blocks else None
+    """返回最后一个完整 TEST RESULTS 区块文本，不跨块拼接。"""
+    current = None
+    complete = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "=== TEST RESULTS ===":
+            current = []
+        elif line == "=== END TEST RESULTS ===":
+            if current is not None:
+                complete.append("\n".join(current))
+                current = None
+        elif current is not None:
+            current.append(raw)
+    return complete[-1] if complete else None
 
 
 def parse_block(block):
@@ -190,12 +201,12 @@ def main():
     for col, w in widths.items():
         ws.column_dimensions[col].width = w
 
+    if not rows:
+        raise SystemExit(
+            f"[abort] outputs/ 中没有完整 TEST RESULTS 指标；未覆盖 {OUT_XLSX}")
     os.makedirs(DOCS, exist_ok=True)
     wb.save(OUT_XLSX)
-    if rows:
-        print(f"\n已写入 {OUT_XLSX}（{len(rows)} 行）")
-    else:
-        print(f"\n没有找到任何 TEST RESULTS 区块；已写入空表头 {OUT_XLSX}")
+    print(f"\n已写入 {OUT_XLSX}（{len(rows)} 行）")
 
 
 if __name__ == "__main__":

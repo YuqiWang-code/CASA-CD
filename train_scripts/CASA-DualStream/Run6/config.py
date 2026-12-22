@@ -12,7 +12,8 @@ Protocol ``casa_dualstream_run6_v1``.
 import os
 from pathlib import Path
 
-ROOT = Path(os.environ.get("DUAL_ROOT", "/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run6"))
+DEFAULT_ROOT = Path("/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run6")
+ROOT = Path(os.environ.get("DUAL_ROOT", str(DEFAULT_ROOT)))
 RUNTIME = ROOT / "runtime"
 DATA = Path(os.environ.get("DUAL_DATA", "/share_datasets/CD"))
 CHECKPOINTS = Path(os.environ.get(
@@ -25,6 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent
 PROTOCOL = "casa_dualstream_run6_v1"
 SEED = 2334
 SELECTION = "val"
+TRAIN_STEPS = 40000
 GUIDE_WEIGHT = 0.1
 EVIDENCE_WEIGHT = 0.1
 GPUS = tuple(int(item) for item in os.environ.get("DUAL_GPUS", "1").split(","))
@@ -113,7 +115,7 @@ def reservation_mib(arm):
 
 
 def evidence_weight(arm):
-    return 0.1 if arm == "ALL" else 0.0
+    return EVIDENCE_WEIGHT if arm == "ALL" else 0.0
 
 
 def model_options(arm):

@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -38,7 +39,9 @@ from operating_point import ThresholdCounts
 from train_CASA import (
     BASE_LR,
     DEEP_SUPERVISION_WEIGHTS,
+    EVALUATION_MANIFEST_REQUIRED,
     ENCODER_LR_MULT,
+    GUIDE_WEIGHT,
     DATA_PROTOCOL,
     ModelEMA,
     binary_segmentation_loss,
@@ -53,11 +56,15 @@ from train_CASA import (
     make_optimizer,
     module_diagnostics_record,
     read_augmentation_report,
+    load_per_image_cm,
     read_checkpoint_elapsed,
     reconcile_module_diagnostics,
     restore_resume_augmentation_counts,
     restore_last_epoch_val_f1,
     restore_track_bests,
+    per_image_cm_array,
+    per_image_cm_summary,
+    save_per_image_cm,
     prototype_geometry,
     resolve_dataset_name,
     restore_augmentation_counts,
@@ -66,6 +73,7 @@ from train_CASA import (
     update_track_best,
     update_learning_rate,
     verify_deployment,
+    write_evaluation_manifest,
     build_parser,
     paired_evidence_statistics,
     write_augmentation_report,
@@ -386,45 +394,73 @@ def test_hyperbolic_attention_geometry_and_function():
                    for a, b in zip(init_evidence["R6_QNORM"],
                                    init_evidence[arm]))
 
-    def trained_evidence(arm):
-        torch.manual_seed(57)
-        module = HyperbolicJointAttention(arm=arm, **small_kwargs).train()
-        optimizer = torch.optim.SGD(module.parameters(), lr=0.1)
-        target = torch.randint(0, 2, (2, 1, 2, 2)).float()
+    # Four attention arms must participate through the formal Run6 training
+    # objective, optimizer groups and initial learning-rate schedule.  Compare
+    # final fused logits after one update rather than a custom surrogate loss.
+    def trained_final_logits(arm):
+        torch.manual_seed(2334)
+        network = CASANet(None, arm=arm, attention_seed=2334).train()
+        inputs = torch.randn(2, 3, 64, 64)
+        target_logits, target_aux = network(
+            inputs, inputs.flip(-1), return_aux=True)
+        targets = torch.randint(0, 2, (2, 1, 64, 64)).float()
+        targets[:, :, :8, :8] = 1.0
+        optimizer = make_optimizer(
+            network, encoder_lr_mult=ENCODER_LR_MULT["LEVIR-CD-256"])
+        update_learning_rate(
+            optimizer, learning_rate(BASE_LR, 0, 40000))
+        config = build_module_config(arm)
+        total, _, _, _ = training_losses(
+            target_logits, target_aux, targets,
+            list(DEEP_SUPERVISION_WEIGHTS["LEVIR-CD-256"]),
+            guide_weight=config["guide_weight"],
+            evidence_weight=config["evidence_weight"])
         optimizer.zero_grad(set_to_none=True)
-        evidence, auxiliary = module(m, d, radii, return_aux=True)
-        loss = sum(e.pow(2).mean() for e in evidence)
-        loss = loss + sum(
-            F.binary_cross_entropy_with_logits(
-                z, F.adaptive_avg_pool2d(target, z.shape[-2:]))
-            for z in auxiliary["guide_logits"])
-        if arm in ("R6_SCALE", "ALL"):
-            loss = loss + sum(
-                auxiliary["evidence_weights"][i] * evidence[i].mean()
-                for i in range(4))
-        if arm == "ALL":
-            loss = loss + 0.1 * evidence_loss(
-                auxiliary["evidence_logits"], target)
-        loss.backward()
+        total.backward()
+        parameter_grads = {
+            name: parameter.grad for name, parameter in network.named_parameters()
+            if name.startswith("attention.")}
+        assert all(grad is not None and torch.isfinite(grad).all()
+                   for grad in parameter_grads.values()), arm
+        for name in ("prototypes", "query_log_radius",
+                     "match_log_scale", "match_bias", "scale_logits"):
+            if f"attention.{name}" in parameter_grads:
+                assert float(
+                    parameter_grads[f"attention.{name}"].abs().sum()) > 0.0
         optimizer.step()
-        module.eval()
+        network.eval()
         with torch.no_grad():
-            evidence, _ = module(m, d, radii, return_aux=False)
-            return evidence, dict(module.named_parameters())
+            final_logits = network(
+                inputs, inputs.flip(-1), return_aux=False)[0]
+        del network, optimizer, target_logits, target_aux
+        return final_logits
 
-    stepped = {arm: trained_evidence(arm)
-               for arm in ("R6_QNORM", "R6_MATCH", "R6_SCALE", "ALL")}
+    stepped_logits = {
+        arm: trained_final_logits(arm)
+        for arm in ("R6_QNORM", "R6_MATCH", "R6_SCALE", "ALL")}
     for left, right in (("R6_QNORM", "R6_MATCH"),
                         ("R6_MATCH", "R6_SCALE"),
                         ("R6_SCALE", "ALL")):
-        assert any(
-            float((a - b).abs().max()) > 1e-7
-            for a, b in zip(stepped[left][0], stepped[right][0])), (left, right)
-    for name in ("match_log_scale", "match_bias"):
-        assert float(
-            stepped["R6_MATCH"][1][name].detach().abs().sum()) > 0
-    assert float(
-        stepped["R6_SCALE"][1]["scale_logits"].detach().abs().sum()) > 0
+        difference = float(
+            (stepped_logits[left] - stepped_logits[right]).abs().max())
+        assert math.isfinite(difference) and difference > 1e-7, (left, right)
+
+    # Swapping the two dates preserves M and |D|, so ALL evidence E is
+    # invariant even though the signed DCR main head / final z may change.
+    torch.manual_seed(2334)
+    swap_model = CASANet(None, arm="ALL").eval()
+    first = torch.randn(2, 3, 64, 64)
+    second = torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        forward_aux = swap_model(first, second, return_aux=True)[1]
+        swapped_aux = swap_model(second, first, return_aux=True)[1]
+    assert len(forward_aux["evidence_logits"]) == 4
+    assert max(
+        float((left - right).abs().max())
+        for left, right in zip(
+            forward_aux["evidence_logits"], swapped_aux["evidence_logits"])
+    ) == 0.0
+    del swap_model
 
     # Full-size gradient check: all attention parameters must receive gradient.
     sizes = (64, 32, 16, 8)
@@ -1025,6 +1061,28 @@ def test_run6_dataset_recipes_and_training_helpers():
     assert explicit_zero["evidence_weight_source"] == "explicit"
     assert explicit_zero["evidence_objective"] is None
     assert explicit_zero["attention"]["evidence_weight"] == 0.0
+    assert "0 * mean_s" not in explicit_zero["objective"]["evidence"]
+    assert "disabled" in explicit_zero["objective"]["evidence"]
+    assert default_all["guide_weight"] == GUIDE_WEIGHT
+    assert default_all["attention"]["guide_weight"] == GUIDE_WEIGHT
+    assert f"{GUIDE_WEIGHT:g} * sum_s BCE" in default_all["objective"]["guide"]
+    explicit_guide_zero = build_module_config("ALL", guide_weight=0.0)
+    assert explicit_guide_zero["guide_weight"] == 0.0
+    assert explicit_guide_zero["attention"]["guide_weight"] == 0.0
+    assert explicit_guide_zero["guide_objective"] is None
+    assert "disabled" in explicit_guide_zero["objective"]["guide"]
+    assert "guide_weight is 0" in explicit_guide_zero["objective"]["guide"]
+    plain_guide = build_module_config("WO_ATTN")
+    assert plain_guide["guide_weight"] == 0.0
+    assert plain_guide["attention"] is None
+    assert "no area guide head" in plain_guide["objective"]["guide"]
+    for invalid_guide in (-0.1, float("nan"), float("inf")):
+        try:
+            build_module_config("ALL", guide_weight=invalid_guide)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid guide weight accepted: {invalid_guide}")
     for invalid_arm, invalid_weight in (
             ("WO_ATTN", 0.1), ("WO_ATTN", 0.0001),
             ("ALL", -0.1), ("ALL", float("nan")),
@@ -1043,6 +1101,14 @@ def test_run6_dataset_recipes_and_training_helpers():
         "--pretrained", "weights.pth", "--arm", "ALL",
     ])
     assert parsed.evidence_weight is None
+    assert parsed.guide_weight == GUIDE_WEIGHT
+    parsed_zero = parser.parse_args([
+        "--dataset-root", "/data/LEVIR-CD-256",
+        "--output-dir", "out", "--checkpoint-dir", "ckpt",
+        "--pretrained", "weights.pth", "--arm", "ALL",
+        "--guide-weight", "0",
+    ])
+    assert parsed_zero.guide_weight == 0.0
     assert build_module_config(parsed.arm, parsed.evidence_weight)[
         "evidence_weight"] == 0.1
     for arm in ARMS:
@@ -1294,10 +1360,21 @@ def test_run6_review_regressions():
     assert paired["batches"] == 1
     assert sum(paired["z0_counts"].values()) == paired["pixels"]
     assert sum(paired["fused_counts"].values()) == paired["pixels"]
+    assert set(paired["z0_counts"]) == {"tp", "fp", "fn", "tn"}
+    assert set(paired["fused_counts"]) == {"tp", "fp", "fn", "tn"}
+    assert set(paired["flips"]) == {
+        "tp_to_fn", "fn_to_tp", "fp_to_tn", "tn_to_fp"}
+    assert (paired["fused_counts"]["tp"] - paired["z0_counts"]["tp"]
+            == paired["flips"]["fn_to_tp"] - paired["flips"]["tp_to_fn"])
+    assert (paired["fused_counts"]["fp"] - paired["z0_counts"]["fp"]
+            == paired["flips"]["tn_to_fp"] - paired["flips"]["fp_to_tn"])
+    assert record["loss"]["source"] == "online_training_epoch_mean"
     for key in ("tn", "tp", "fused_tn", "fused_tp"):
         value = paired["image_mean_counts"][key]
         assert (math.isfinite(value) and 0.0 <= value
                 <= paired["pixels"] / paired["images"])
+    for key in ("_tp", "_fp", "_fn", "_tn"):
+        assert key not in paired["image_mean_counts"]
     assert diagnostics_model.training is was_training
     assert diagnostics_model.attention.collect_diag is was_collect
     fresh = paired_evidence_statistics(
@@ -1348,6 +1425,44 @@ def test_run6_review_regressions():
             pass
         else:
             raise AssertionError("negative completed_epochs accepted")
+
+    # Per-image helpers used by formal training and preflight must round-trip
+    # through the same npz/manifest interface.
+    rows = [(0, 2, 1, 1), (1, 0, 3, 2)]
+    table = per_image_cm_array(rows)
+    summary = per_image_cm_summary(table)
+    assert table.shape == (2, 4)
+    assert summary["tp"] == 2 and summary["fp"] == 4 and summary["fn"] == 3
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        dataset_root = root / "data" / "LEVIR-CD-256"
+        (dataset_root / "list").mkdir(parents=True)
+        (dataset_root / "list" / "test.txt").write_text(
+            "a.png\tb.png\tlabel/a.png\n"
+            "c.png\td.png\tlabel/c.png\n",
+            encoding="utf-8")
+        save_per_image_cm(
+            root, rows, dataset_root, split="test", batch_size=2, threshold=0.5,
+            seed=2334, arm="ALL", selection_split="val",
+            evidence_weight=0.1)
+        loaded, metadata = load_per_image_cm(root / "per_image_cm.npz")
+        assert np.array_equal(loaded, table)
+        assert per_image_cm_summary(loaded) == summary
+        assert metadata["images"] == 2 and metadata["split"] == "test"
+        assert metadata["arm"] == "ALL" and metadata["evidence_weight"] == 0.1
+        manifest = {key: key for key in EVALUATION_MANIFEST_REQUIRED}
+        write_evaluation_manifest(root / "evaluation_manifest.json", manifest)
+        assert json.loads(
+            (root / "evaluation_manifest.json").read_text(encoding="utf-8")
+        ) == manifest
+        incomplete = dict(manifest)
+        incomplete.pop("protocol")
+        try:
+            write_evaluation_manifest(root / "bad.json", incomplete)
+        except ValueError as error:
+            assert "missing required keys" in str(error)
+        else:
+            raise AssertionError("incomplete evaluation manifest accepted")
 
 
 def main():

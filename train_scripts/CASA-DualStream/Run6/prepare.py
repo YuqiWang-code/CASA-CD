@@ -31,9 +31,12 @@ sys.path.insert(0, str(MODELS))
 
 from model.casa_net import CASANet  # noqa: E402
 from train_CASA import (  # noqa: E402
-    CROP_BRANCH_KEYS, DEEP_SUPERVISION_WEIGHTS, ENCODER_LR_MULT,
-    PHOTO_BRANCH_KEYS, ModelEMA, evaluate_test_once, make_loader,
-    make_optimizer, training_losses, verify_deployment,
+    BASE_LR, CROP_BRANCH_KEYS, DEEP_SUPERVISION_WEIGHTS, ENCODER_LR_MULT,
+    EVALUATION_MANIFEST_REQUIRED, PHOTO_BRANCH_KEYS, ModelEMA,
+    evaluate_test_once, learning_rate, load_per_image_cm, make_loader,
+    make_optimizer, per_image_cm_array, per_image_cm_summary,
+    save_per_image_cm, training_losses, update_learning_rate,
+    verify_deployment, write_evaluation_manifest,
 )
 
 
@@ -43,6 +46,16 @@ def write(path, value):
 
 def count(model):
     return sum(p.numel() for p in model.parameters())
+
+
+def pretrained_for(source):
+    """Formal data preflight must load the real ImageNet weights."""
+    if source == "synthetic_fixture":
+        return None
+    if not C.PRETRAINED.is_file():
+        raise SystemExit(
+            f"formal preflight requires pretrained weights: {C.PRETRAINED}")
+    return str(C.PRETRAINED)
 
 
 MODEL_SUFFIXES = {".py", ".md", ".txt"}
@@ -255,6 +268,14 @@ def load_data_batches(dataset_name, root, source, device_name):
         raise SystemExit(
             f"unexpected data shapes for {dataset_name}: "
             f"image={tuple(images.shape)} target={tuple(target.shape)}")
+    test_images, test_target = test_batch
+    if (test_images.shape[1:] != (6, 256, 256)
+            or test_target.shape[1:] != (1, 256, 256)):
+        raise SystemExit(
+            f"unexpected test entry shapes for {dataset_name}: "
+            f"image={tuple(test_images.shape)} target={tuple(test_target.shape)}")
+    if not bool(torch.isfinite(test_images.float()).all()):
+        raise SystemExit(f"non-finite test entry batch for {dataset_name}")
     if not set(crop_tags) <= set(CROP_BRANCH_KEYS):
         raise SystemExit(f"unknown crop branch tags: {crop_tags}")
     if not set(photo_tags) <= set(PHOTO_BRANCH_KEYS):
@@ -273,10 +294,13 @@ def load_data_batches(dataset_name, root, source, device_name):
             crop_branch_counts=dict(dataset.crop_branch.counts),
             photo_branch_counts=dict(dataset.photo_branch.counts),
             crop_before_fg=[float(x) for x in before_fg.tolist()],
-            crop_after_fg=[float(x) for x in after_fg.tolist()]))
+            crop_after_fg=[float(x) for x in after_fg.tolist()]),
+        test_entry=dict(
+            images=list(test_images.shape), target=list(test_target.shape),
+            finite=bool(torch.isfinite(test_images.float()).all())))
     return dict(train=train_batch, val=val_batch, test=test_batch,
                 loaders=dict(train=train_loader, val=val_loader, test=test_loader),
-                report=report)
+                report=report, root=str(root))
 
 
 def _one_batch(loader):
@@ -285,14 +309,25 @@ def _one_batch(loader):
     raise RuntimeError("loader produced no batches")
 
 
-def smoke(arm, dataset_name, batch, device_name="cpu"):
+def smoke(arm, dataset_name, batch, source="synthetic_fixture",
+          device_name="cpu"):
     """One real/fixture-data training step with the formal job configuration."""
     device = torch.device(device_name)
     spec = C.ARMS[arm]
     torch.manual_seed(C.seed_for(arm))
-    model = CASANet(None, arm=arm, attention_seed=C.seed_for(arm)).to(device).train()
+    pretrained = pretrained_for(source)
+    model = CASANet(
+        pretrained, arm=arm, attention_seed=C.seed_for(arm)).to(device).train()
     encoder_lr_mult = float(ENCODER_LR_MULT[dataset_name])
     optimizer = make_optimizer(model, encoder_lr_mult=encoder_lr_mult)
+    scheduled_base_lr = learning_rate(BASE_LR, 0, C.TRAIN_STEPS)
+    update_learning_rate(optimizer, scheduled_base_lr)
+    group_lrs = {group["group_name"]: float(group["lr"])
+                 for group in optimizer.param_groups}
+    if abs(group_lrs["encoder"] - scheduled_base_lr * encoder_lr_mult) > 1e-12:
+        raise RuntimeError("preflight encoder learning-rate schedule mismatch")
+    if abs(group_lrs["body"] - scheduled_base_lr) > 1e-12:
+        raise RuntimeError("preflight body learning-rate schedule mismatch")
     _image, _target, _crop_tags, _photo_tags, _before, _after = batch
     images = _image.to(device).float()
     target = _target.to(device).float()
@@ -315,16 +350,19 @@ def smoke(arm, dataset_name, batch, device_name="cpu"):
     payload = dict(arm=arm, dualstream=spec["dualstream"], mccd=spec["mccd"],
                    attention=spec["attention"], attention_mode=spec["attention_mode"],
                    joint=spec["joint"], tied=spec["tied"], seed=C.seed_for(arm),
-                   dataset=dataset_name, encoder_lr_mult=encoder_lr_mult,
-                   deep_supervision_weights=deep_weights,
-                   device=device_name, optimizer_steps=1, loss=float(loss.detach()),
-                   primary_loss=float(primary.detach()),
-                   guide_loss=float(guide_loss.detach()),
-                   guide_weight=guide_weight,
-                   evidence_loss=float(evidence_loss_value.detach()),
-                   evidence_weight=evidence_weight,
-                   ema_step=True,
-                   trainable_params=count(model), deploy_params=count(deploy))
+                    dataset=dataset_name, encoder_lr_mult=encoder_lr_mult,
+                    deep_supervision_weights=deep_weights,
+                    device=device_name, optimizer_steps=1, loss=float(loss.detach()),
+                    primary_loss=float(primary.detach()),
+                    guide_loss=float(guide_loss.detach()),
+                    guide_weight=guide_weight,
+                    evidence_loss=float(evidence_loss_value.detach()),
+                    evidence_weight=evidence_weight,
+                    scheduled_base_lr=float(scheduled_base_lr),
+                    optimizer_group_lrs=group_lrs,
+                    pretrained=pretrained,
+                    ema_step=True,
+                    trainable_params=count(model), deploy_params=count(deploy))
     assert payload["trainable_params"] == C.TRAINABLE_PARAMS[arm], payload
     assert payload["deploy_params"] == C.DEPLOY_PARAMS[arm], payload
     print(f"[PREPARE] smoke {arm}/{dataset_name} on {device_name}: loss={loss.item():.4f} "
@@ -336,20 +374,67 @@ def smoke(arm, dataset_name, batch, device_name="cpu"):
     return payload
 
 
-def evaluate_smoke(dataset_name, test_loader, device_name):
+def evaluate_smoke(dataset_name, root, val_loader, source, device_name,
+                   output_dir):
+    """Check val-first-batch metrics/per-image artifacts and test entry only."""
     device = torch.device(device_name)
     torch.manual_seed(C.seed_for("ALL"))
-    model = CASANet(None, arm="ALL", attention_seed=C.seed_for("ALL")).to(device).eval()
+    pretrained = pretrained_for(source)
+    model = CASANet(
+        pretrained, arm="ALL", attention_seed=C.seed_for("ALL")).to(device).eval()
     loss, score, rows = evaluate_test_once(
-        model, _one_batch_wrapper(test_loader), device,
+        model, _one_batch_wrapper(val_loader), device,
         loss_weights=list(DEEP_SUPERVISION_WEIGHTS[dataset_name]))
     if not rows or not torch.isfinite(torch.tensor(loss)):
         raise SystemExit(f"evaluation smoke failed for {dataset_name}")
-    row = dict(dataset=dataset_name, loss=float(loss), rows=len(rows),
-               per_image_tp_fn=[[int(item[1]), int(item[2]), int(item[3])]
-                                for item in rows],
-               f1=float(score["F1"]), precision=float(score["precision"]),
-               recall=float(score["recall"]))
+    table = per_image_cm_array(rows)
+    summary = per_image_cm_summary(table)
+    for key in ("precision", "recall", "F1"):
+        summary_key = "f1" if key == "F1" else key
+        if abs(float(score[key]) - summary[summary_key]) > 2e-6:
+            raise RuntimeError(
+                f"preflight per-image {summary_key} {summary[summary_key]} "
+                f"!= metric {key} {score[key]} for {dataset_name}")
+    output_dir = Path(output_dir)
+    save_per_image_cm(
+        output_dir, rows, root, split="val", batch_size=len(table),
+        threshold=0.5, seed=C.seed_for("ALL"), arm="ALL",
+        selection_split=C.SELECTION,
+        evidence_weight=C.evidence_weight("ALL"))
+    loaded_table, metadata = load_per_image_cm(output_dir / "per_image_cm.npz")
+    if not np.array_equal(loaded_table, table):
+        raise RuntimeError(f"per-image CM readback mismatch for {dataset_name}")
+    loaded_summary = per_image_cm_summary(loaded_table)
+    if loaded_summary != summary:
+        raise RuntimeError(f"per-image summary readback mismatch for {dataset_name}")
+    manifest = dict(
+        protocol=C.PROTOCOL, dataset_name=dataset_name,
+        deploy_verification="strict_fp32_fold_v1", tolerance=2e-4,
+        source_files=[], selection_split=C.SELECTION,
+        independent_test=C.SELECTION == "val", test_primary_threshold=0.5,
+        evidence_weight=C.evidence_weight("ALL"),
+        deep_supervision_weights=list(DEEP_SUPERVISION_WEIGHTS[dataset_name]),
+        deep_supervision_keys=["z1_fused", "z0_raw", "z2", "z3", "z4"],
+        ema=dict(enabled=False, artifact="preflight-first-val-batch-only"),
+        artifact_split="val", preflight_only=True, dataset_root=str(root),
+        data_source=source, per_image_summary=summary,
+        test_entry_checked_only=True)
+    write_evaluation_manifest(output_dir / "evaluation_manifest.json", manifest)
+    loaded_manifest = json.loads(
+        (output_dir / "evaluation_manifest.json").read_text(encoding="utf-8"))
+    if loaded_manifest != manifest:
+        raise RuntimeError(f"evaluation manifest readback mismatch for {dataset_name}")
+    if metadata.get("split") != "val" or metadata.get("dataset") != dataset_name:
+        raise RuntimeError(f"per-image metadata mismatch for {dataset_name}")
+    row = dict(
+        dataset=dataset_name, loss=float(loss), rows=len(table),
+        per_image_tp_fp_fn=[[int(item[1]), int(item[2]), int(item[3])]
+                            for item in rows],
+        per_image_summary=summary,
+        per_image_npz=str(output_dir / "per_image_cm.npz"),
+        evaluation_manifest=str(output_dir / "evaluation_manifest.json"),
+        f1=float(score["F1"]), precision=float(score["precision"]),
+        recall=float(score["recall"]))
     del model
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -366,14 +451,16 @@ def _one_batch_wrapper(loader):
     return _FirstBatch()
 
 
-def fold_on_device(device_name, image_batch):
+def fold_on_device(device_name, image_batch, source="synthetic_fixture"):
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("requested CUDA folding but no device is visible")
+    pretrained = pretrained_for(source)
     report = {}
     for arm in C.ARM_ORDER:
         torch.manual_seed(C.seed_for(arm))
-        model = CASANet(None, arm=arm, attention_seed=C.seed_for(arm)).to(device).eval()
+        model = CASANet(
+            pretrained, arm=arm, attention_seed=C.seed_for(arm)).to(device).eval()
         image = image_batch.to(device).float()
         # Reuse the training-time verification path so preflight and the
         # end-of-training check share strict FP32 settings and report schema.
@@ -425,25 +512,41 @@ def main():
     for dataset_name in C.DATASETS:
         root, source, layout = _dataset_root(dataset_name, args.allow_synthetic_data)
         batch_pack = load_data_batches(dataset_name, root, source, smoke_device)
-        datasets.append(dict(layout=layout, smoke=batch_pack["report"]))
+        batch_pack["source"] = source
+        datasets.append(dict(layout=layout, smoke=batch_pack["report"],
+                             source=source))
         loaded[dataset_name] = batch_pack
     results = [
-        smoke(arm, dataset_name, loaded[dataset_name]["train"], smoke_device)
+        smoke(arm, dataset_name, loaded[dataset_name]["train"],
+              loaded[dataset_name]["source"], smoke_device)
         for arm in C.ARM_ORDER for dataset_name in C.DATASETS]
+    preflight_root = C.ROOT / "preflight_artifacts"
     evaluations = [
-        evaluate_smoke(dataset_name, loaded[dataset_name]["loaders"]["test"],
-                       smoke_device)
+        evaluate_smoke(
+            dataset_name, loaded[dataset_name]["root"],
+            loaded[dataset_name]["loaders"]["val"],
+            loaded[dataset_name]["source"], smoke_device,
+            preflight_root / dataset_name)
         for dataset_name in C.DATASETS]
-    first_dataset = C.DATASETS[0]
-    fold_image = loaded[first_dataset]["test"][0]
-    folds = fold_on_device(args.fold_device, fold_image)
+    folds = {
+        dataset_name: fold_on_device(
+            args.fold_device, loaded[dataset_name]["val"][0],
+            loaded[dataset_name]["source"])
+        for dataset_name in C.DATASETS}
     real_data_checked = all(
         item["layout"]["source"] == "real" for item in datasets)
     per_image_checked = all(
         item["rows"] > 0
-        and len(item["per_image_tp_fn"]) == item["rows"]
-        and all(len(row) == 3 for row in item["per_image_tp_fn"])
+        and len(item["per_image_tp_fp_fn"]) == item["rows"]
+        and all(len(row) == 3 and all(value >= 0 for value in row)
+                for row in item["per_image_tp_fp_fn"])
+        and all(item[key]
+                for key in ("per_image_summary", "evaluation_manifest"))
         for item in evaluations)
+    server_ready = (
+        real_data_checked
+        and smoke_device.startswith("cuda")
+        and args.fold_device.startswith("cuda"))
     total = gpu_total_mib()
     schedule = dict(
         protocol=C.PROTOCOL, slots_per_gpu=C.SLOTS, free_headroom_mib=C.HEADROOM,
@@ -469,13 +572,18 @@ def main():
         allow_synthetic_data=bool(args.allow_synthetic_data),
         jobs_checked=[f"{arm}/{dataset}" for arm, dataset in C.experiments()],
         accelerated_folding=folds, fold_device=args.fold_device,
+        pretrained_source={dataset: pretrained_for(loaded[dataset]["source"])
+                           for dataset in C.DATASETS},
+        preflight_artifacts=str(preflight_root),
+        server_ready=server_ready,
         evidence_weight={arm: C.evidence_weight(arm) for arm in C.ARM_ORDER},
         per_image_metrics=per_image_checked,
         noop_guards=True, gradient_checks=True,
         trainable_params={arm: C.TRAINABLE_PARAMS[arm] for arm in C.ARM_ORDER},
         deploy_params={arm: C.DEPLOY_PARAMS[arm] for arm in C.ARM_ORDER})
     write(C.ROOT / "readiness.json", readiness)
-    level = "SERVER-READY" if real_data_checked else "LOCAL-ONLY(synthetic fixture)"
+    level = ("SERVER-READY" if server_ready
+             else "LOCAL-ONLY(requires real data + CUDA smoke/fold)")
     print(f"[READY-{level}] CASA-DualStream Run6 preflight passed: "
           f"{len(results)} jobs ({len(C.ARM_ORDER)} arms x {len(C.DATASETS)} datasets), "
           f"real_data_checked={real_data_checked}, GPUs {C.GPUS}")

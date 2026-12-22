@@ -98,25 +98,9 @@ def stop(active):
 
 
 def complete(job):
-    path = ROOT.joinpath(*job) / 'train_log.txt'
-    if not path.is_file() or not re.search(
-        r'^=== TEST RESULTS ===\n.*?\n=== END TEST RESULTS ===$',
-        path.read_text(encoding='utf-8'), re.M | re.S):
-        return False
-    out = ROOT.joinpath(*job)
-    result_path = out / 'result.json'
-    if not result_path.is_file():
-        return False
-    try:
-        result = json.loads(result_path.read_text(encoding='utf-8'))
-    except ValueError:
-        return False
-    if (result.get('protocol') != PROTOCOL or result.get('arm') != job[0]
-            or result.get('dataset_name') != job[1]
-            or not isinstance(result.get('metrics'), dict)):
-        return False
-    return all((out / name).is_file() for name in (
-        'deploy_check.json', 'evaluation_manifest.json', 'per_image_cm.npz'))
+    from compare import validate_job
+    row, issues = validate_job(job[0], job[1], ROOT.joinpath(*job))
+    return bool(row.get('complete')) and not issues
 
 
 def pending_runs(previous):
@@ -145,6 +129,9 @@ def validate_readiness(readiness):
     if (readiness.get('selection_split') != C.SELECTION
             or readiness.get('independent_test') is not True):
         raise RuntimeError('Run6 readiness selection metadata is invalid')
+    if readiness.get('server_ready') is not True:
+        raise RuntimeError(
+            'Run6 requires server_ready=true (real data and CUDA smoke/fold)')
     for key in ('fold_device', 'smoke_device'):
         if not str(readiness.get(key, '')).startswith('cuda'):
             raise RuntimeError(
@@ -171,6 +158,37 @@ def validate_readiness(readiness):
     evaluations = readiness.get('evaluation_smoke', [])
     if {item.get('dataset') for item in evaluations} != set(C.DATASETS):
         raise RuntimeError('Run6 readiness evaluation coverage is incomplete')
+    for item in evaluations:
+        if (not item.get('per_image_summary')
+                or not item.get('per_image_npz')
+                or not item.get('evaluation_manifest')
+                or not Path(item['per_image_npz']).is_file()
+                or not Path(item['evaluation_manifest']).is_file()):
+            raise RuntimeError(
+                f"Run6 readiness per-image preflight is incomplete: "
+                f"{item.get('dataset')!r}")
+    expected_datasets = set(C.DATASETS)
+    pretrained = readiness.get('pretrained_source', {})
+    if (set(pretrained) != expected_datasets
+            or any(not isinstance(value, str) or not value
+                   for value in pretrained.values())):
+        raise RuntimeError('Run6 readiness pretrained weight metadata is incomplete')
+    folding = readiness.get('accelerated_folding', {})
+    if set(folding) != expected_datasets:
+        raise RuntimeError('Run6 readiness folding coverage is incomplete')
+    for dataset in C.DATASETS:
+        arms = folding.get(dataset, {})
+        if set(arms) != set(C.ARM_ORDER):
+            raise RuntimeError(
+                f'Run6 readiness folding arms incomplete for {dataset}')
+        for arm, report in arms.items():
+            max_diff = report.get('max_diff')
+            if (not isinstance(max_diff, (int, float))
+                    or not 0.0 <= float(max_diff) <= 2e-4
+                    or report.get('binary_diff') != 0
+                    or report.get('deploy_params') != C.DEPLOY_PARAMS[arm]):
+                raise RuntimeError(
+                    f'Run6 readiness folding invalid: {dataset}/{arm}')
 
 
 def main():

@@ -40,7 +40,7 @@ def main():
         "--attention-seed", str(C.seed_for(args.arm)),
         "--guide-weight", str(C.GUIDE_WEIGHT),
         "--batch-size", "32",
-        "--max-steps", "40000",
+        "--max-steps", str(C.TRAIN_STEPS),
         "--num-workers", "1",
         "--selection-split", C.SELECTION,
         "--device", "cuda",

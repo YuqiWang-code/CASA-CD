@@ -2,7 +2,7 @@
 
 **目标仍是单模型、单次前向、阈值 0.5 的变化类全局 F1。** 阶段目标与 Run5 相同：LEVIR 过 91%，SYSU 过 83%。Run6 沿用 Run5 已归档的配方与评估口径，**不加载 Run5 权重续训**（主干从 ImageNet 初始化，其余模块重新初始化），**不重构主干、不改 MCCD-GP、不改 DCR、不改编码器/解码器**；只对双曲联合原型注意力（GHPA）做三处参数化修正，并给 `ALL` 臂增加一项训练期的证据辅助监督（不增加推理参数与推理分支），采用五臂、两库、同 seed 的对照结构。
 
-**状态（2026-12-22，含傍晚审核修订）**：Run6 的 `models/` 修改与 `train_scripts/CASA-DualStream/Run6/` 11 个脚本/README 已按 [审核意见](Run6_方案与代码审核意见.txt) 完成修订，并通过本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`validate.py`、`prepare.py --fold-device cpu --allow-synthetic-data`（5 arms、10 jobs、本地 synthetic runtime 28 文件，§8）；**尚未上传 runtime、尚未做服务器 GPU 预检、尚未开始正式训练**，因此尚无 Run6 正式指标与实测 GFLOPs。§1.1 的正式指标均来自 Run5 已完成的完整 `TEST RESULTS` 块；其余注意力统计、冻结重加权、梯度/原型几何和分尺度探针来自 Run5 既有权重的本地/服务器小样本诊断（test/val 边界见意见第 4 节），只用于指导设计，不能当作新的端到端测试结果。诊断脚本与产物在 `outputs/CASA-DualStream/Run5/analysis/run6_probe/`（`extra_diagnostics.py`/`extra_diagnostics.json`），该目录不入 git。
+**状态（2026-12-23，含两次审核修订）**：Run6 的 `models/` 修改与 `train_scripts/CASA-DualStream/Run6/` 11 个脚本/README 已按 [首轮审核意见](Run6_方案与代码审核意见.txt) 与 [复审意见](Run6_方案与代码复审意见.txt) 完成修订，并通过本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`tools/tests/test_extract_metrics_flops.py`、`validate.py`，以及在全新目录执行的 `prepare.py --fold-device cpu --allow-synthetic-data`（5 arms、10 jobs、本地 synthetic runtime 28 文件，§8；合成仅作本地 CPU 接线，`real_data_checked=false`）；**尚未上传 runtime、尚未做服务器 GPU 预检、尚未开始正式训练**，因此尚无 Run6 正式指标与实测 GFLOPs。§1.1 的正式指标均来自 Run5 已完成的完整 `TEST RESULTS` 块；其余注意力统计、冻结重加权、梯度/原型几何和分尺度探针来自 Run5 既有权重的本地/服务器小样本诊断（test/val 边界见意见第 4 节），只用于指导设计，不能当作新的端到端测试结果。诊断脚本与产物在 `outputs/CASA-DualStream/Run5/analysis/run6_probe/`（`extra_diagnostics.py`/`extra_diagnostics.json`；正规 Run6 诊断字段见 §5.1），该目录不入 git。
 
 | 设计 | Run5 ALL | Run6 ALL（本方案） |
 |---|---|---|
@@ -10,7 +10,7 @@
 | 匹配锐度与中性先验 | 倒数匹配 $a_g^\pm=1/(m_gh_g^\pm)$，等价于固定逆温度 1、中性项权重恒为 1 | 每尺度可学习逆温度 $\beta_s$ 与中性偏移 $b_s$：$a_g^\pm=\exp(b_s-\beta_s(\log m_g+\log h_g^\pm))$，中性项仍为 1 |
 | 尺度证据聚合 | $\tfrac14\sum_s U_s(e_s)$，四级等权 | 每尺度可学习权重 $w_s=\operatorname{softmax}(\lambda)_s$（初值 1/4），$E=\sum_s w_sU_s(e_s)$ |
 | 原型与几何 | 自由空间坐标、Lorentz 提升、17 项联合归一化、±4 读出；初始化从 `N(0,1/16)` 抽样后逐原型归一到单位长度 | 沿用 Run5 的**单位长度初始化**（一次采样后归一化，随后自由学习；不共享半径、不改维度/组数/曲率/17项读出）；当前权重与 Run5 同类同初始化 |
-| 监督与训练 | AdamW、EMA、两库增强、最深分辨率拆分、guide 0.1 | 沿用全部训练配方；`ALL` 只新增训练期证据辅助项 $0.1L_{\rm ev}$，不新增推理参数、推理分支、阈值或后处理 |
+| 监督与训练 | AdamW、EMA、两库增强、最高空间分辨率主输出 0.8/0.2 + guide 0.1 | 沿用全部训练配方；`ALL` 只新增训练期证据辅助项 $0.1L_{\rm ev}$，不新增推理参数、推理分支、阈值或后处理 |
 
 **审核后的工作假设（2026-12-22 修订）。** Run5 中 GHPA 冻结读出的净影响很小（完整 val：SYSU `z0` 81.4395%、`z0+E` 81.4142%；LEVIR 91.3505%、91.3390%），独立训练后的 SYSU 精度损失大于召回收益（test `ALL−WO_ATTN` −0.446 pp，召回 +1.07 pp、精度 −2.11 pp）。现有证据**不足以**把“半径失衡、中性项过强、梯度不足”认定为已查明的三个原因；本方案只把它们作为可检验的工作假设。建议以 **`R6_SCALE` 为主要结构候选**，`ALL` 作为预先指定的 0.1 `L_ev` 辅助监督对照；以同轮、同库、val 选模、test 阈值 0.5 的变化类 F1 为主判据，证据 E 的幅值、相关性与梯度仅用于解释结果，不作主判据。MCCD-GP 未发现会导致数值或结构失效的硬伤，本轮不改，避免与 GHPA 的改动混淆归因。
 
@@ -35,7 +35,15 @@
 
 同轮配对差值（左 − 右，pp）：LEVIR `ALL−WO_ATTN +0.225`、`ALL−R4_SUP +0.061`、`ALL−TIED +0.174`；SYSU `ALL−WO_ATTN −0.446`、`ALL−R4_SUP +0.396`、`ALL−TIED +0.368`。最佳轮：LEVIR `ALL` EMA(132)、`R4_SUP` EMA(105)、`TIED` online(150)、`WO_ATTN` EMA(142)；SYSU 四臂均 online：`ALL`(7)、`R4_SUP`(8)、`TIED`(8)、`WO_ATTN`(12)。
 
-**先排除一个误会：主干不是弱项。** 关闭整条注意力与 guide 的 `WO_ATTN` 在 LEVIR 有 90.76%、SYSU 有 82.38%（SYSU 反而是四臂最高），说明 MobileNetV2 + MCCD-GP + DualStreamFusion + DCR 已经能打；注意力的目标是**在 $z_0$ 基础上补足 SYSU 的召回、同时保留 LEVIR 的背景抑制**，而不是用注意力替代解码器。Run5 中 LEVIR 四臂极差仅 0.225 pp，SYSU 所有注意力臂都低于 `WO_ATTN`，说明当前 GHPA 至少在 SYSU 上没有给出可辩护的净收益。
+**先排除一个误会：主干不是弱项。** 关闭整条注意力与 guide 的 `WO_ATTN` 在 LEVIR 有 90.76%、SYSU 有 82.38%（SYSU 反而是四臂最高），说明 MobileNetV2 + MCCD-GP + DualStreamFusion + DCR 已经能打；注意力的目标是**在保住 SYSU 召回的前提下减少误报、同时保留 LEVIR 已有的召回收益**，而不是用注意力替代解码器。Run5 中 LEVIR 四臂极差仅 0.225 pp，SYSU 所有注意力臂都低于 `WO_ATTN`，说明当前 GHPA 至少在 SYSU 上没有给出可辩护的净收益。
+
+在完整 val 上检查同一模型 $z_0\to z_0+E$ 的配对决策时，可直接看四种翻转是否有利：令基线 $z_0$ 的 F1 为 $F_0$（0–1），$\Delta TP=FN\to TP-TP\to FN$，$\Delta FP=TN\to FP-FP\to TN$。同一批标签上
+
+$$
+F_1(z_0+E)>F_0\iff (2-F_0)\Delta TP>F_0\Delta FP .
+$$
+
+这同时区分“正负修正抵消”与“决策未变”，但并不单独回答独立训练的结构收益；结构主对照仍是 `R6_SCALE−WO_ATTN`。等召回/精度只在 val 上分析，选模仍只用 val，test 仅保留阈值 0.5 的最终口径。
 
 ### 1.2　冻结证据：$E$ 太弱、偏负、和 $z_0$ 几乎重合
 
@@ -48,13 +56,13 @@
 | LEVIR / ALL | 6.519 | −0.553 | 0.268 | 4.1% | 90.64 | 90.63 |
 | LEVIR / R4_SUP | 5.890 | −0.839 | 0.431 | 7.3% | 89.90 | 89.93 |
 
-主干 $z_0$ 的动态范围是 4.8–6.5 个 logit 单位，而注意力证据 $E$ 的 std 只有 0.18–0.43；而且两个库、两个注意力臂的 $E$ 均值都为负（−0.125 到 −0.839）。结果是：
+主干 $z_0$ 的动态范围是 4.8–6.5 个 logit 单位，而注意力证据 $E$ 的 std 只有 0.18–0.43；两个库、两个注意力臂的 $E$ 均值都为负（−0.125 到 −0.839）。这些只是冻结观测，不能据此断言 SYSU 差距来源于证据偏负：独立训练模型之间 `ALL−WO_ATTN` 在 SYSU 是召回 +1.07 pp、精度 −2.11 pp、F1 −0.446 pp，而固定 Run5 `ALL` 权重在完整 val 上旁路 E 仅使 F1 升 0.0253 pp；前者比较两个独立训练模型，后者只改变同一模型的读出。并且 −0.125 是 logit 单位、−0.446 是百分点，数值量级不可直接比较。冻结观测可提示的只是：
 
 - 对已经置信的主头像素，$E$ 几乎不可能跨过阈值，翻不动；
 - 在边界/弱响应像素上，$E$ 的微小偏移可能把少量真正变化压成 FN；
-- SYSU 上 $E$ 均值 −0.125 的小偏移与 `WO_ATTN` 的差距同量级，注意力臂反而不如关掉注意力。
+- SYSU 注意力臂低于关掉注意力的 `WO_ATTN` 是正式配对结果，需由重新训练后的同轮对照判断能否修正；不能把其全部归因于 $E$ 偏负。
 
-对冻结权重再做**不重训的读出重加权**（`attention_sweep.py`，仅 16 张 test 子样本）：逆温度 $\alpha$、公共 logit 偏置 $\beta$ 与输出增益 $g$ 的网格搜索在 SYSU 最佳只比 $z_0+E$ 高 0.031 pp（83.077→83.108，且最佳点落在偏强的 $\alpha=2,\beta=2.1$），LEVIR 最佳仅 89.263，低于仅主头 89.278。**这说明问题不只是推理端缺一个温度系数；训练时的查询半径/匹配参数化本身没有把有用信息放大到合适尺度。** 这也解释了为什么 Run4 曾尝试的证据校准/门控没有稳定解决 SYSU：在错误的查询尺度上做后处理，不能创造判别性。
+对冻结权重再做**不重训的读出重加权**（`attention_sweep.py`，仅 16 张 test 子样本）：逆温度 $\alpha$、公共 logit 偏置 $\beta$ 与输出增益 $g$ 的网格搜索在 SYSU 最佳只比 $z_0+E$ 高 0.031 pp（83.077→83.108，且最佳点落在偏强的 $\alpha=2,\beta=2.1$），LEVIR 最佳仅 89.263，低于仅主头 89.278。该小样本观察只说明没有找到稳定的推理端后处理收益，不足以单独证明训练参数化是根因；历史 test 子集结果只作已有观察，后续调参和对照使用 train/val，最终效果必须由重新训练的同轮实验判断。
 
 #### 1.2.1　补充诊断：冻结权重的梯度/原型/半径探针（只作机制监控假设）
 
@@ -82,7 +90,7 @@
 | LEVIR S3 | 1.630 | 1.491 | 1.834 | −0.047 | −0.000 | −0.370 | 1.16 / 1.40 / 1.16 |
 | LEVIR S4 | 1.458 | 1.239 | 1.488 | −0.088 | 0.135 | −0.186 | 1.04 / 1.13 / 0.99 |
 
-表中原型方向与半径只反映这 8 张 val 图上的冻结读数，不能据此断言原型“无语义”或应当归一化。Run6 保持原型自由坐标与 17 项联合读出，并按审核恢复 Run5 的单位长度初始化（上表为 Run5 实际权重，非当前 Gaussian 初始化）；是否增加直接监督由 §4.4 的预注册 `ALL` 对照检验。
+表中原型方向与半径只反映这 8 张 val 图上的冻结读数，不能据此断言原型“无语义”或应当归一化。Run6 保持原型自由坐标与 17 项联合读出，并按审核恢复 Run5 的单位长度初始化（上表为 Run5 实际权重）；是否增加直接监督由 §4.4 的预注册 `ALL` 对照检验。
 
 **（c）查询方向归一化探针的更正（2026-12-22 审核）**：旧探针 `extra_diagnostics.py` 第 23–24、116–117 行对 `[B,16,H,W]` 直接 `sum(-1)`，错误地按图像**宽度**归一化（S1/S4 分别跨 64/8 列），混入空间位置与分辨率；因此旧表中的“归一化后 `corr(E,z0)` 降至 0.63–0.71”属于维度错误，**撤回该结论**。正式 `HyperbolicJointAttention` 用 `dim=1` 按通道归一化，与设计一致。按通道重算（同一 8 张 val、同一 Run5 权重、$\rho=1$）并与完整 val 对照如下：
 
@@ -91,7 +99,7 @@
 | SYSU | 0.8581 | 0.6594 | 0.8579 | 0.1505 | 0.8581 → 0.8591 |
 | LEVIR | 0.8438 | 0.7075 | 0.8415 | 0.2327 | 0.7315 → 0.7246 |
 
-按通道正确归一化后相关性基本不变（完整 val 两库变化都小于 0.007），没有“明显降低冗余”的证据；S1 的能量半径 $r_1=1$，归一化还会丢弃大部分投影模长信息。故本方案保留 $\rho=1$ 作为统一初值，但**不宣称它最优**，是否值得交由端到端对照。完整 val 上仅改读出的 F1（%）如下（$\rho=1$、$\beta=1$、$b=0$，差异流保留 $r_s$；固定权重）：
+按通道正确归一化后相关性基本不变（完整 val 两库变化都小于 0.007），没有“明显降低冗余”的证据；S1 的能量半径 $r_1=1$，归一化还会丢弃大部分投影模长信息。故本方案保留 $\rho=1$ 作为统一初值，但**不宣称它最优**；且 `R6_QNORM−WO_ATTN` 同时引入整条注意力与 guide，不能证明有界半径优于无界投影尺度（单因子有界半径对照不在本轮十组内）。完整 val 上仅改读出的 F1（%）如下（$\rho=1$、$\beta=1$、$b=0$，差异流保留 $r_s$；固定权重）：
 
 | 数据集 | 图数 | 仅 $z_0$ | 原 $z_0+E$ | 双路归一化 | 仅内容归一化 |
 |---|---:|---:|---:|---:|---:|
@@ -143,7 +151,7 @@ $b$ 只改变非中性候选的总质量；$\beta$ 增大时 16 项内部更集�
 | SYSU / R4_SUP / test | (.130, −.070) | (.151, +.182) | **(.691, −.454)** | (.580, −.582) |
 | LEVIR / R4_SUP / test | (.902, −1.226) | (.569, −.475) | **(.789, −1.146)** | (.261, −.507) |
 
-四级证据的符号、幅度和信噪差异很大，固定 $1/4$ 等权会把强尺度与弱尺度混在一起；这也是 Run6 加入可学习尺度权重的直接依据。注意 R4_SUP 的证据幅度比 ALL 大，但它的正式 F1 在 LEVIR/SYSU 分别为 90.92/81.53，低于 ALL 的 90.98/81.93（差异仍小于单 seed 波动）。因此 Run6 **不回到 R4 读出**，而是在 ALL 的 17 项联合读出内部修参数化。
+四级证据的符号、幅度和信噪差异很大，固定 $1/4$ 等权会把强尺度与弱尺度混在一起；这是 Run6 加入可学习尺度权重的动机假设。注意 R4_SUP 的证据幅度比 ALL 大，但它的正式 F1 在 LEVIR/SYSU 分别为 90.92/81.53，低于 ALL 的 90.98/81.93；两者均为单 seed 单次观测，不能据此推断统计显著性或随机波动的“大小”。因此 Run6 **不回到 R4 读出**，而是在 ALL 的 17 项联合读出内部修参数化。
 
 ### 1.4　训练曲线与其它约束
 
@@ -158,7 +166,7 @@ $b$ 只改变非中性候选的总质量；$\beta$ 增大时 16 项内部更集�
 1. **匹配读出假设：** Run5 固定逆温度与中性先验使 17 项分布较平；每尺度 $\beta_s,b_s$ 作为读出校准候选，预期影响注意力锐度/弃权，但 $\beta$ 与 $b$ 的联合效应需按 $P_0=1/(1+e^bS)$ 检查，不能单独把中性概率变化当成功。
 2. **查询模长假设：** Run5 两路投影尺度无界且两库差异大（LEVIR S1 差异 4.17、内容 0.19；SYSU S1 内容 0.44）；Run6 用单位方向 + 有界长度因子 $\rho$（初值 1.0），并保留能量半径 $r_s$。这是结构与优化假设，不预设方向归一化必然改善相关或 F1。
 3. **尺度聚合假设：** 四尺度 $e_s$ 的分布不同；可学习全数据共享权重 $w_s$ 是否优于均匀 $1/4$ 需由 `R6_SCALE−R6_MATCH` 检验；单个尺度的 std 大不代表更可靠。
-4. **辅助监督假设：** `L_ev` 会给原型、投影、β、b 直接梯度，但对尺度权重 $\lambda$ 的梯度为 0（$\lambda$ 只由融合主损失训练）；8 张 val 上 0.1 `L_ev` 相对 `L_seg` 的注意力参数梯度范数比中位数可达 SYSU 0.66、LEVIR 3.15，说明权重 0.1 不代表梯度占比 10%，也可能压过主损失。`ALL` 只作为预注册辅助监督对照，不预设它优于 `R6_SCALE`。
+4. **辅助监督假设：** `L_ev` 会给原型、投影、β、b 直接梯度，但对尺度权重 $\lambda$ 的梯度为 0（$\lambda$ 只由融合主损失训练）；每库 64 张 val 按原序分 8 批测得 0.1 `L_ev` 相对 `L_seg` 的注意力参数梯度范数比中位数为 SYSU 0.66、LEVIR 3.15，说明权重 0.1 不代表梯度占比 10%，也可能压过主损失。`ALL` 只作为预注册辅助监督对照，不预设它优于 `R6_SCALE`。
 5. **MCCD-GP 与继续方向：** `WO_ATTN` 在 SYSU 是 Run5 最高臂（82.38%），且 MCCD 数值/部署检查完整（§2）；Run6 不改 MCCD/DCR/增强，若 GHPA 改动仍不能提供可辩护净收益，应在后续轮次另设单因子实验，不把本轮失败直接归因于 MCCD。
 
 ---
@@ -210,7 +218,7 @@ $b$ 只改变非中性候选的总质量；$\beta$ 增大时 16 项内部更集�
 | 时相对称性 | $m$ 对两期交换不变；$d=a-b$ 与 $p=|a|-|b|$ 均反号，故 $|d|,|p|$ 不变；$C=\operatorname{sign}(m)\operatorname{ReLU}(|m|-|d|/2)$、$R=m-C$ 及能量半径与交换无关（故 $|p|$ 不变，而非 $p$ 不变）。结合 GHPA 的 $|W_D\widehat D|$ 后证据对两期交换对称。主路的 $D$ 保留符号，供解码器学习有时序方向的变化，属设计选择而非错误。 |
 | 参数等量 | S2/S3 的 4 个 $1\times1$ 32 通道卷积为 $4\cdot32\cdot C=128C$ 权重，与普通分解的 2 个 64 通道卷积 $2\cdot64\cdot C=128C$ 相等；RMSNorm 增益同样复用 64 维。四级分解参数合计 **60,928**，MCCD 与普通分解参数完全相等。 |
 | 能量半径有界 | 由 $\|d\|^2\le 2(\|a\|_2^2+\|b\|_2^2)=2CS$ 得 $r_d\le2$、$r_p\le2$、$r\le2$，无除零（$S+\varepsilon$，零输入走 `safe_norm`）。上界偏松（实际 S2–S4 的 $r_s$ 可达约 $\sqrt2$）；对 Run5 WO_ATTN 在 8 张 test 图上抽样：S1=1，S2–S4 半径落在 0.24–1.40（均值 0.83–1.15），未出现发散。注意 Run6 差异查询模长上界约为 $\rho_{D,\max}\sqrt2\approx6.34$，$4.48$ 只约束可学长度因子。 |
-| 传播稳定性 | 先上采样再 depthwise 对齐，然后与局部项 RMSNorm 相加；`align_convs` 恒等初始化使初始传播无额外空间失真，标量门控可学习；S2/S3 传播后乘本级局部半径以保持本尺度能量单位。反传有限，没有 NaN/Inf；参数总计 1,923（3 gate + 3×64 norm + 3×64×9 depthwise）。 |
+| 传播稳定性 | 含 3 个 3×3 depthwise 对齐卷积（`align_convs`，恒等初始化使初始传播无额外空间失真）和 3 个门控标量/3 个 RMSNorm；先上采样再 depthwise 对齐，局部项与门控传播项先相加再 RMSNorm，S2/S3 传播后乘本级局部半径以保持本尺度能量单位。反传有限，没有 NaN/Inf；参数总计 1,923（3 gate + 3×64 norm + 3×64×9 depthwise）。 |
 | 部署一致性 | MCCD 只有 1×1 卷积、RMSNorm、插值和逐元素运算，无重参数化分支需要折叠；`switch_to_deploy` 空操作。Run5 部署检查最大误差 4.77e-7–1.37e-6，远低于 2e-4。 |
 | 从消融结果看是否“坏” | Run5 `WO_ATTN`（保留 MCCD-GP、关注意力）在 LEVIR/SYSU 为 90.76/82.38；LEVIR 四臂极差 0.225 pp，SYSU 注意力臂反而更低。没有证据表明 MCCD 本身在数值上拖垮模型；关闭注意力的强基线说明先把 GHPA 修好更重要。 |
 
@@ -239,10 +247,10 @@ MCCD-GP（§2，与 Run5 完全相同）
   M_s, D_s（各 64 通道） + 差异能量半径 r_s（S1=1）
         │
         ├──────────────────────────────┬──────────────────────────────────┐
-        ▼                              ▼                                  ▼
- [M_s;D_s] 128 通道           GHPA-R6（$s=1..4$，每尺度独立实例参数共享公式）  guide 1×1：
-        │                      见 §4；四处局部改进：查询归一化/半径、匹配校准、 |D̂|→1（仅训练）
-        │                      尺度权重、训练期证据监督（仅 ALL）
+         ▼                              ▼                                  ▼
+ [M_s;D_s] 128 通道           GHPA-R6（单一模块，四尺度共享同一条 1×1      共享 guide 1×1：
+        │                      投影与 guide；每尺度有各自的归一化参数、      |D̂|→1（仅训练）
+        │                      原型和相应标量；见 §4）
         ▼                              │                                  │
  DualStreamFusion 128→64              ▼                                  ×0.1
   （1×1 无偏置，无 RMSNorm）        e_s（64²/32²/16²/8²）              面积 BCE
@@ -299,12 +307,12 @@ $$
 \rho_{M,s},\rho_{D,s}=\exp\!\left(\operatorname{clamp}(\theta_{M,s},\theta_{D,s};\,-1.5,\,1.5)\right)\in[0.223,\,4.48],
 $$
 
-$\theta_{M,s},\theta_{D,s}$ 为替换原 `proj_log_scale` 的 8 个标量，**初值 $\log(1.0)=0$**，因此初始空间坐标模长为 1.0（差异分支再乘 $r_s$）。$r_s$ 仍由 MCCD 提供（S1 为 1），保留能量强度对分类的影响；绝对值仍放在 $W_D$ 之后，保持两期交换对称。原型 $K_g,P_g^\pm$ 继续直接学习 16 维空间坐标，**初始化按审核恢复 Run5 的逐原型单位长度语义**（先按 `init_variance=1/16` 采样，再令每个原型 $(1,\mathbf{k})$ 在空间 16 维坐标归一化为单位向量；不注册额外 buffer、不改变部署参数或前向公式），保持自由坐标与正负类可分性，不把原型方向锁死。
+$\theta_{M,s},\theta_{D,s}$ 为替换原 `proj_log_scale` 的 8 个标量，**初值 $\log(1.0)=0$**，因此初始空间坐标模长为 1.0（差异分支再乘 $r_s$）。$r_s$ 仍由 MCCD 提供（S1 为 1），保留能量强度对分类的影响；绝对值仍放在 $W_D$ 之后，保持两期交换对称。单位空间向量 $k$ 的 Lorentz 提升为 $L(k)=(\sqrt2,k)$；带 $\varepsilon$ 的 `unit()` 在零输入处输出零（不是 NaN）。原型 $K_g,P_g^\pm$ 继续直接学习 16 维空间坐标，**初始化按审核恢复 Run5 的逐原型单位长度语义**（先按 `init_variance=1/16` 采样，再令每个原型 $(1,\mathbf{k})$ 在空间 16 维坐标归一化为单位向量；不注册额外 buffer、不改变部署参数或前向公式），保持自由坐标与正负类可分性，不把原型方向锁死。
 
 **为什么初值取 1.0 而不是 0.5（2026-12-22 审核更正）：** 原稿依据旧探针“归一化使 corr 从 0.84–0.86 降到 0.63–0.71”不成立：旧探针错误地按宽度归一化（§1.2.1(c)），按通道更正后完整 val corr 基本不变（SYSU 0.8581→0.8591、LEVIR 0.7315→0.7246），该论证撤回。初值 1.0 仅作为与 Run5 模长量级相近、避免初始过度压缩的**设计先验**，不是已证明最优；也不把 $\rho$ 当作测地半径：$\rho$ 是 16 维空间坐标的长度因子，双曲测地半径是 $\operatorname{asinh}(\|u\|)$，Lorentz 内积对方向余弦的导数为 $-\|u\|\|k\|$，不能直接把 $\rho$ 代入 $\sinh$ 当灵敏度公式。实际差异查询模长还乘能量半径 $r_s$（S2–S4 的 $r_s$ 上界约 $\sqrt2$），$4.48$ 只约束可学长度因子，故差异查询模长上界约 $6.34$。由此：
 
 - 用 **unit 方向**去掉逐像素、无界的投影幅度，把查询方向与尺度长度因子分开；
-- 用**初值 1.0、逐尺度有界可学习长度因子**提供尺度自由度；是否优于无界投影尺度以端到端 `R6_QNORM−WO_ATTN` 为准；
+- 用**初值 1.0、逐尺度有界可学习长度因子**提供尺度自由度；`R6_QNORM−WO_ATTN` 同时增加整条 GHPA 与 guide，只检验整条注意力路径，不能单独证明有界半径优于无界投影尺度（十个任务不包含该单因子对照）；
 - $r_s$ 继续保留 MCCD 的能量强度，方向归一化后不是完全丢失强度信息，但 $r_s$ 本身也是可学系统的函数，需在实验中观测。
 
 参数个数与 Run5 的 `proj_log_scale` 完全相同（8 个），不增加预算。
@@ -332,10 +340,16 @@ Z_s=1+\sum_{g=1}^{8}\left(a_g^++a_g^-\right),
 e_s=4\,\frac{\sum_{g=1}^{8}(a_g^+-a_g^-)}{Z_s}.
 $$
 
-这恰好是 17 个候选（8 正、8 负、1 中性）在同一组 logit 下的 softmax：匹配的 logit 为 $b_s-\beta_s c_g^\pm$，中性 logit 为 0。因此 $e_s=4(P^+-P^-)\in(-4,4)$：
+这恰好是 17 个候选（8 正、8 负、1 中性）在同一组 logit 下的 softmax：设 $c_j$ 为 16 个非中性匹配项按正/负展开后的 $c_g^\pm$，softmax 输入精确为
 
-- $\beta_s=1$ 时与 Run5 的倒数公式严格等价（$a_g^\pm=1/(m_gh_g^\pm)$）；初始化 $\beta_s=1,b_s=0$ 使新公式在给定归一化查询下从 Run5 的读出方式出发，不引入突变。
-- $\beta_s>1$ 让匹配项之间的 softmax 更集中；在 $b_s$ 固定时 $S=\sum_j e^{-\beta c_j}$ 变小、$P_0=1/(1+e^{b_s}S)$ 变大，即增大 $\beta$ 往往**提高**中性质量而非压过中性，必须与 $b_s$ 联合解释；$b_s>0$ 才使匹配项整体压过中性项，$b_s<0$ 更倾向弃权。中性项仍无参数、不产生额外特征图。
+$$
+[\,b_s-\beta_s c_1,\ldots,b_s-\beta_s c_{16},\,0\,],
+$$
+
+匹配项 logit 为 $b_s-\beta_s c_g^\pm$，中性项 logit 为 0。因此 $e_s=4(P^+-P^-)\in(-4,4)$：
+
+- $\beta_s=1$ 且 $b_s=0$ 时才严格还原同一查询下的 Run5 读出（$a_g^\pm=1/(m_gh_g^\pm)$）；初始化 $\beta_s=1,b_s=0$ 使新公式在给定归一化查询下从 Run5 的读出方式出发，不引入突变。
+- $\beta_s>0$ 与公共偏置 $b_s$ 都不改变软 max 的相对形式，16 个匹配项之间仍按 $-c_j$ 排序、$b_s$ 对 16 项内部排序无影响；它们可以让匹配项相对中性项换位。单个匹配项超过中性项的条件是 $b_s>\beta_s c_j$；16 个匹配项的总质量超过中性项的条件是 $e^{b_s}\sum_j e^{-\beta_s c_j}>1$，$b_s>0$ 对后者既非充分也非必要。$\beta_s>1$ 在 $b_s$ 固定时使 $S=\sum_j e^{-\beta_s c_j}$ 变小、$P_0=1/(1+e^{b_s}S)$ 变大，通常**提高**中性质量，而不是自动压过中性项，必须与 $b_s$ 联合解释。中性项仍无参数、不产生额外特征图。
 - 参数化与初始化：
   $$
   \beta_s=\exp\!\left(\operatorname{clamp}(\gamma_s,-\ln4,\ln4)\right)\in[0.25,4],\quad \gamma_s\text{ 初值 }0,
@@ -438,10 +452,10 @@ $$
 为避免多因子混杂，Run6 **只替换 GHPA 类、证据组合方式，并给 `ALL` 加训练期证据辅助损失**；其余训练配置逐项沿用 Run5 §4–§5：
 
 - 两库官方 train 全量端到端训练，val 选模，test 固定阈值 0.5；`selection_split=val`、`independent_test=true`；seed 与 attention seed 均为 2334。训练 seed/样本顺序/增强随机序列/选模同 Run5。
-- 监督：`WO_ATTN` 为 $L_{\rm seg}$；`R6_QNORM`/`R6_MATCH`/`R6_SCALE` 为 $L=L_{\rm seg}+0.1L_{\rm guide}$；`ALL` 额外加训练期证据监督 $0.1L_{\rm ev}$（§4.4），即 $L=L_{\rm seg}+0.1L_{\rm guide}+0.1L_{\rm ev}$。`L_ev` 只从已有 `auxiliary["evidence_logits"]` 计算，不改变验证/测试损失函数与选模口径；融合输出与原始主头按 Run5 的最深分辨率拆分训练（SYSU 0.8/0.2，LEVIR 1.2/0.3）；主输出至 S4 权重 SYSU (1,1,1,1)，LEVIR (1.5,1,1,0.5)；四级辅助头深监督不变。
+- 监督：`WO_ATTN` 为 $L_{\rm seg}$；`R6_QNORM`/`R6_MATCH`/`R6_SCALE` 为 $L=L_{\rm seg}+0.1L_{\rm guide}$；`ALL` 额外加训练期证据监督 $0.1L_{\rm ev}$（§4.4），即 $L=L_{\rm seg}+0.1L_{\rm guide}+0.1L_{\rm ev}$。`L_ev` 只从已有 `auxiliary["evidence_logits"]` 计算，不改变验证/测试损失函数与选模口径；融合输出与原始主头按 Run5 在**最高空间分辨率主输出**处拆分训练（SYSU 0.8/0.2，LEVIR 1.2/0.3）；主输出至 S4 权重 SYSU (1,1,1,1)，LEVIR (1.5,1,1,0.5)；四级辅助头深监督不变。
 - 优化器 AdamW，$\beta=(0.9,0.99)$，$\epsilon=10^{-8}$；编码器/主体/注意力卷积权重衰减 0.01，其他注意力参数（Run6 的半径/匹配/尺度权重共 20 个标量，替换原 8 个投影尺度参数、净增 12 个）权重衰减 0；主体峰值学习率 $5\times10^{-4}$（SYSU 编码器倍率 0.25，LEVIR 倍率 1.0），200 步线性 warmup，后接 $(1-\text{step}/\text{total})^{0.9}$ 多项式衰减；batch 32，请求 40,000 步，按整轮上限执行。`L_ev` 不新增优化器参数；`--evidence-weight` 默认按臂解析（省略时 `ALL`=0.1、其余=0；显式值按实际记录并校验 `WO_ATTN`=0），官方 `run_one.py` 对 `ALL` 显式传 0.1、其余传 0。
 - 两库 EMA 0.997、第 200 步起更新；每轮同时比较 online/EMA 的 val F1@0.5，同分优先 online，同类同分取较晚轮；训练增强、SYSU 前景裁剪 / LEVIR 建筑裁剪、光度分支全部不变。
-- 监控值（不参与选模）：新参数初值/终值 $\rho_{M,s},\rho_{D,s},\beta_s,b_s,w_s$，每尺度 $e_s$ 的均值/std/条件熵、中性概率 $P_0$ 与正负类质量、总熵，固定 val 批次上 $z_0$ 与融合 $z$ 的 TP/FP/FN/TN 及四类翻转像素、$E$ 相对 $z_0$ 的 std 比与融合差值、按标签分组的 $E$ 均值/准确率、注意力/编码器梯度范数比、原型几何（$d(K,P^\pm),d(P^+,P^-)$ 及内容查询到正负原型的余弦差）、`L_ev` 与 `L_seg/L_guide` 分项。诊断在固定 val 批/固定模型标签下读取，最终入选权重再做一次完整 val 配对统计；写入 `module_diagnostics.jsonl` / 分析目录，不作为 test 调参依据。
+- 监控值（不参与选模）：新参数初值/终值 $\rho_{M,s},\rho_{D,s},\beta_s,b_s,w_s$，每尺度 $e_s$ 的均值/std/条件熵、中性概率 $P_0$ 与正负类概率质量、`attention_entropy`/`content_probability`、`content_balance`（注意 `content_balance=mean(P^+−P^-)=mean(e_s)/4`，仍含中性质量影响，不代表去掉中性归一化后的正负分离），固定 val 批上 $z_0$ 与融合 $z$ 的 `z0_counts/fused_counts` 与 `flips{tp_to_fn,fn_to_tp,fp_to_tn,tn_to_fp}`、`image_mean_counts`、`means`（`z0_std/evidence_std/std比/correlation/evidence_abs` 及按标签的 `evidence_positive/evidence_negative` 均值），注意力/编码器梯度范数比（说明梯度来源为 online 训练），原型间几何（$d(K,P^\pm),d(P^+,P^-)$ 与原型余弦）、`L_ev/L_seg/L_guide` 分项。诊断 loss 标注来源为 online 训练轮均值，模型标签与梯度来源分别标注；最终入选权重只对完整 val 再做一次配对统计；写入 `module_diagnostics.jsonl`/分析目录，不外推为按标签准确率、分尺度翻转率或查询到正负原型余弦差，也不作为 test 调参依据。
 
 ### 5.2　五臂、参数预算与十组任务
 
@@ -464,13 +478,13 @@ $$
 
 ## 6　实现接口与验证计划
 
-> 本节是 Run6 的实现接口与验证计划；截至 2026-12-22 已按下列各项完成本地实现与 CPU 验证（`models/` 当前树协议 `casa_dualstream_run6_v1`；`train_scripts/CASA-DualStream/Run6/` 已按 Run5 模板复制并改造五臂/10 jobs；未修改任何历史轮次 runtime）。
+> 本节是 Run6 的实现接口与验证计划；截至 2026-12-23 已按[首轮审核意见](Run6_方案与代码审核意见.txt)与[复审意见](Run6_方案与代码复审意见.txt)完成两轮本地实现、工具/预检修订与 CPU 验证（`models/` 当前树协议 `casa_dualstream_run6_v1`；`train_scripts/CASA-DualStream/Run6/` 已改造五臂/10 jobs；未修改任何历史轮次 runtime）。尚未上传服务器/GPU 预检/正式训练。
 
 | 位置 | Run6 改动 |
 |---|---|
 | `models/model/layers/hyperbolic_attention.py` | 在 `HyperbolicJointAttention`（或新的 R6 类，旧 R4/ TIED 可按项目归档策略移除）中：删除 `proj_log_scale`；新增 `query_log_radius [4,2]`（**初值 log 1.0**，clamp [−1.5,1.5]）；实现 §4.1 的 `unit()` 归一化与 `|W_D D̂|` 归一化；按臂创建 `match_log_scale [4]`、`match_bias [4]`、`scale_logits [4]`（初值均 0，`R6_QNORM` 不创建后两者，`R6_MATCH` 不创建 `scale_logits`，`R6_SCALE`/`ALL` 全创建）；`forward` 输出四尺度 $e_s$、`evidence_logits` 和 `evidence_weights()`（或把权重放入 auxiliary），保留 `guide` 和 `switch_to_deploy` 删除 guide 的逻辑。 |
 | `models/model/casa_net.py` | `ARMS = ("WO_ATTN","R6_QNORM","R6_MATCH","R6_SCALE","ALL")`（按运行脚本顺序）；构造 GHPA-R6 并传入臂标志；将 `_mean_maps` 改为 `_weighted_maps`：`E=Σ_s w_s U_s(e_s)`，均匀臂用 $w=1/4$；保持 `z0`、`evidence_mean`（改为加权后的最终 $E$，兼容旧字段名）、`evidence_logits`、`guide_logits` 的 aux 入口；`WO_ATTN` 不创建注意力；除 `evidence` 加权外不改变主路径。 |
-| `models/train_CASA.py` | 改协议为 `casa_dualstream_run6_v1`、五臂 choices/默认参数；新增 `--evidence-weight`（省略按臂解析：`ALL`=0.1/其余=0，显式值覆盖并记录来源）；`training_losses` 在 `auxiliary["evidence_logits"]` 存在且权重 >0 时增加 `1 * weight * mean_s BCEWithLogits(U_s(e_s), Y)`（默认 `ALL` 权重 0.1），其余臂与 Run5 损失严格一致；确认新标量进入 `attention_no_decay` 组；`arch.json`/`run_manifest.json` 记录臂、协议、参数数、请求/生效权重、来源与 `L_ev` 目标，R6_MATCH 记录匹配校准参数生效公式；`WO_ATTN` 的顶层目标按实际主头监督记录；训练/选模/EMA/增强/输出格式除 `L_ev` 外不改。 |
+| `models/train_CASA.py` | 改协议为 `casa_dualstream_run6_v1`、五臂 choices/默认参数；新增 `--evidence-weight`（默认 `None`，按臂解析：`ALL`=0.1/其余=0，显式值（含 0）覆盖并记录来源）；`config.evidence_weight()` 复用 `EVIDENCE_WEIGHT`；`training_losses` 在 `auxiliary["evidence_logits"]` 存在且权重 >0 时增加 `1 * weight * mean_s BCEWithLogits(U_s(e_s), Y)`（默认 `ALL` 权重 0.1），其余臂与 Run5 损失严格一致；确认新标量进入 `attention_no_decay` 组；`arch.json`/`run_manifest.json`/`build_module_config` 按实际生效权重生成 evidence/guide 文案并记录臂、协议、参数数、请求/生效权重、来源与 `L_ev` 目标，R6_MATCH 记录匹配校准生效公式；`--selection-split test` 时注明 test 参与选模；`WO_ATTN` 的顶层目标按实际主头监督记录；训练/选模/EMA/增强/输出格式除 `L_ev` 外不改。 |
 | `models/test_CASA.py` / `test_data_pipeline.py` | 增补 §6.1 的公式/参数/边界/对称性/无操作守卫测试；数据管线测试只做回归。 |
 | `train_scripts/CASA-DualStream/Run6/` | 复制 Run5 的 11 个脚本（`config.py`、调度、预检、bootstrap、收集等）并改协议、Run6 路径、五臂/10 jobs，其中 `ALL` 的 evidence_weight=0.1、其余为 0；使用新的 Run6 runtime，保留 Run5 runtime 冻结。 |
 | 文档与快照 | 本地实现后更新 `models/README.md`、`models/SOURCES.md`、`train_scripts/CASA-DualStream/Run6/README.md`、根 `README.md`、`AGENTS.md`、本文件 §6/§8 与 `.codex/STATE.md`；服务器预检/正式训练完成后再按项目约定生成 Run6 TXT 快照、更新 xlsx、根 README 结果小节和本文件 §8 正式结果；不提前写未跑出的指标/未实测的 GFLOPs。 |
@@ -489,9 +503,9 @@ $$
 3. **初始化等价与分离**：四个注意力臂在初始化时因 $(\beta=1,b=0,w=1/4)$ 而前向一致（同 Run5 TIED/ALL 的约定），必须在测试中记录这一等价；执行一步训练（或给新标量加入微小扰动）后，`R6_MATCH` 与 `R6_QNORM`、`R6_SCALE` 与 `R6_MATCH`、`ALL` 与 `R6_SCALE` 的输出必须出现非零差异（`ALL` 还须检查 `L_ev` 的训练总损失与非零权重一致），且新参数确实更新。
 4. **无操作守卫**：打开 GHPA-R6 与 `WO_ATTN` 的输出差异非零；替换/新增模块的对照注入输出差异非零；MCCD/注意力的 no-op 检查沿用 Run5，不依赖零初始化。
 5. **部署折叠一致性**：`switch_to_deploy()` 后严格 FP32 折叠最大差 ≤ $2\times10^{-4}$（预计与 Run5 同量级，仍以实测为准），二值预测差 0；guide 已删除，无新增折叠算子。
-6. **训练 smoke 与兼容**：五臂 × 两库各一真实步前向/反向/优化器步（`ALL` 使用 `evidence_weight=0.1`，其余 0）、优化器分组检查（新标量在 `attention_no_decay`，权重衰减 0）、EMA 一步、增强报告/续训计数与逐图 TP/FP/FN 保存回归通过；`prepare.py --fold-device cuda` 仅用物理 GPU1 与真实数据并记录 `real_data_checked=true`，预检通过后才启动 `pipeline.py`。本地 `--allow-synthetic-data` 只作 CPU 接线回归，不产出可上传 readiness。
-7. **诊断输出**：每轮/每库把 §5.1 的注意力统计、半径、β/b/w、分尺度证据、梯度比例、原型几何、`L_ev/L_seg/L_guide` 分项写入分析产物；诊断须在固定 val 批次与与记录标签一致的 online/EMA 模型上同次前向取得，续训时检查并去重诊断与增强报告，不把中断在验证阶段留下的 N+1 报告误判成损坏；不参与选模，也绝不根据 test 改公式/阈值。
-8. **数据与脚本覆盖回归**：`R6_MATCH` 元数据必须记录实际 `exp(b_s−β_s c_g)`；`--evidence-weight` 省略/显式覆盖与 `WO_ATTN` 非零拒绝；非均匀尺度权重、`return_aux=False` 与 `True` 预测一致性、`L_ev` 对 `scale_logits` 无梯度；真实库数据（非仅合成）至少一次 CPU/GPU 前向反传、逐图 `per_image_cm.npz` 与评估清单落盘；下载脚本覆盖 `.jsonl/.npz`，Excel 重建后保留历史 `FLOPs(G)`。
+6. **训练 smoke 与兼容**：五臂 × 两库各一真实步前向/反向/优化器步（`ALL` 使用 `evidence_weight=0.1`，其余 0）、优化器分组检查（新标量在 `attention_no_decay`，权重衰减 0）、EMA 一步、增强报告/续训计数与逐图 TP/FP/FN 保存回归通过；`prepare.py --fold-device cuda` 仅用物理 GPU1 与真实数据，加载正式 `C.PRETRAINED`、执行正式首步学习率调度、复用正式逻辑写读固定 val 首批 `per_image_cm.npz` 与 `evaluation_manifest.json`（test 查入口）并记录 `real_data_checked=true`、`server_ready=true`，预检通过后才启动 `pipeline.py`。本地 `--allow-synthetic-data` 只作 CPU 接线回归，产出 `real_data_checked=false`、`server_ready=false`，pipeline 拒绝据此启动。
+7. **诊断输出**：每轮/每库把 §5.1 的注意力统计、半径、β/b/w、分尺度证据、梯度比例、原型几何、`L_ev/L_seg/L_guide` 分项及 `model_kind` 写入分析产物；诊断须在固定 val 批次与记录标签一致的 online/EMA 模型上同次前向取得，训练期 loss 标 `online_training_epoch_mean`；续训从 checkpoint 计数重建增强报告、截断未完成诊断尾部并去重；不参与选模，也绝不根据 test 改公式/阈值。
+8. **数据与脚本覆盖回归**：`R6_MATCH` 元数据必须记录实际 `exp(b_s−β_s c_g)`；`--evidence-weight` 省略/显式覆盖（含显式 0）与 `WO_ATTN` 非零拒绝；非均匀尺度权重、`return_aux=False` 与 `True` 预测一致性、`L_ev` 对 `scale_logits` 无梯度、交换两期后 `ALL` 的 `E` 最大差为 0、恢复/诊断/逐图保存回归；真实库数据（非仅合成）至少一次 CPU/GPU 前向反传、逐图 `per_image_cm.npz` 与评估清单落盘；下载脚本覆盖 `.jsonl/.npz`，Excel 重建后保留历史 `FLOPs(G)`，compare/collect 校验十组完整、六指标一致、逐图复算与源码归档绑定。
 
 ### 6.2　Run6 不修改的验证基线
 
@@ -521,7 +535,7 @@ $$
 - **过度自信/饱和**：$b_s>0$、$\beta_s>1$ 和 `L_ev` 都可能让 $e_s$ 接近 ±4，边界小目标被过度平滑或整体翻转；风险被 $\beta\in[0.25,4]$、$b\in(-2,2)$、$|E|<4$、`L_ev` 权重 0.1 约束，但训练中仍可能学向边界。监控 $e_s$ 的 std、$E$ 与 $z_0$ 的 std 比/相关、翻转像素、SYSU 边界召回和 LEVIR 空图 FP；若大面积翻转或 $E$ 幅度接近上限，先分析诊断，不在 test 上调参。
 - **证据监督与主头重复**：`L_ev` 可能把 $e_s$ 训成第二个分割头，导致 `ALL` 只是重复 $z_0$ 而不增加互补信息，或反过来压过 $z_0$；用 `ALL−R6_SCALE`、`z0` 单独 F1 vs 融合 F1、$E$ 与 $z_0$ 相关与梯度比例判断。若重复或过强，Run6 保持 0.1 不变并如实报告，后续轮次再按单因子调权重；不在 test 上改。
 - **尺度权重塌缩**：softmax 可能把权重集中到一个尺度，丢失多尺度互补；$|E|<4$ 安全但有容量损失。保留均匀消融和逐尺度诊断作为判据；若塌缩，后续可加极小的权重熵正则或温度，但**不作为 Run6 预设改动**，避免引入新的调参因子。
-- **训练动力学变化**：查询归一化改变了梯度尺度和几何分布；有界长度因子是设计选择，初值 1.0 与 Run5 量级相近但比 0.5 初始角度信息更大，需监控早期 val 曲线和半径终值。`L_ev` 只在 `ALL` 中启用，训练损失权重 0.1；Run6 不随之更改学习率/EMA/增强，以免无法分离归因；按 Run5 既有早期选模应对 SYSU 早峰。
+- **训练动力学变化**：查询归一化改变了梯度尺度和几何分布；有界长度因子是设计选择，初值 1.0 与 Run5 模长量级相近，旧稿关于 0.5 与 1.0 的角度信息比较随错误宽度归一化探针一并撤回，本轮不设该单因子对照，需监控早期 val 曲线和半径终值。`L_ev` 只在 `ALL` 中启用，训练损失权重 0.1；Run6 不随之更改学习率/EMA/增强，以免无法分离归因；按 Run5 既有早期选模应对 SYSU 早峰。
 - **主干/MCCD 上限**：若 GHPA 改动后仍无法超过 `WO_ATTN`，只能说明该修改未证明净收益，**不能据此认定瓶颈在 MCCD 或编码器**；后续若要检验 MCCD，须另设同轮单因子实验，而不是在本轮把 MCCD 和注意力一起改大。
 - **范围与泛化限制**：本轮只有 LEVIR/SYSU，WHU/CDD 未训练；仅单 seed；GFLOPs 待实测；小样本诊断只用于选择设计，不得当作正式指标。WHU/CDD 的 Run6 结果不在本方案承诺范围内。
 
@@ -531,7 +545,7 @@ $$
 
 - Run5 方案与正式结果：[Run5 方案 §8](../Run5/DualStream_Run5_GHPA与两库训练方案.md)、[Run5 TXT 快照](../Run5/models_and_metrics_CASA-DualStream_Run5.txt)、根 [README.md](../../../../README.md)、[实验指标表](../../../experiment_metrics.xlsx)。
 - 当前模型代码：[hyperbolic_attention.py](../../../../models/model/layers/hyperbolic_attention.py)、[casa_net.py](../../../../models/model/casa_net.py)、[dual_tar.py](../../../../models/model/dual_tar.py)、[train_CASA.py](../../../../models/train_CASA.py)。
-- Run5 正式日志与逐图结果：本地 `outputs/CASA-DualStream/Run5/<ARM>/<DATASET>/`（`train_log.txt`、`result.json`、`operating_point.json`、`per_image_cm.npz`）；服务器 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/`，权重 `/share_datasets/yqwang/checkpoints/CASA-CD/CASA-DualStream/Run5/`。
-- 本轮诊断脚本与产物（outputs，不入 git）：`outputs/CASA-DualStream/Run5/analysis/run6_probe/probe_local.py`、`local_probe.json`（64 图/库的 z0、E、分尺度统计）、`attention_stats.py`（16 图/库的熵、中性概率、半径、类别质量）、`attention_sweep.py`（冻结读出重加权探针）、`extra_diagnostics.py`/`extra_diagnostics.json`（8 图/库的按模块梯度、原型几何、固定半径查询扫描）。这些均是**固定小样本冻结诊断**，不等价于端到端重训结果。
-- **本地实现与验证（2026-12-22，未上机）**：五臂 `ARMS=("WO_ATTN","R6_QNORM","R6_MATCH","R6_SCALE","ALL")`；训练/部署参数 `WO_ATTN` 1,988,943/1,951,364、`R6_QNORM` 1,993,112/1,955,468、`R6_MATCH` 1,993,120/1,955,476、`R6_SCALE`/`ALL` 1,993,124/1,955,480；`test_CASA.py`、`test_data_pipeline.py`、`validate.py` 均通过，五臂折叠最大差均 `2.384e-7`（≤2e-4，二值差 0）；`prepare.py --fold-device cpu --allow-synthetic-data` 通过（`READY-LOCAL-ONLY`，合成 fixture，5 arms、10 jobs、本地 runtime 28 文件；smoke 损失 LEVIR/SYSU：`WO_ATTN 6.6083/6.5363`、`R6_QNORM/R6_MATCH/R6_SCALE 6.9152/6.8390`、`ALL 6.9853/6.9090`，ALL 的 L_ev 分量 `0.7008/0.7005`；预检折叠最大差 `WO_ATTN 2.682e-7`、其余 `2.384e-7`，二值差 0）。`L_ev` 仅 `ALL` 权重 0.1；初始化四注意力臂前向一致、一步更新后输出分离与全部新参数非零梯度已验证。正式指标特征、GFLOPs、runtime 上传/服务器预检/训练/归档待后续执行；详见 [models/README.md](../../../../models/README.md) 与 [Run6 README](../../../../train_scripts/CASA-DualStream/Run6/README.md)。
+- Run5 正式日志与逐图结果：本地 `outputs/CASA-DualStream/Run5/<ARM>/<DATASET>/`（`train_log.txt`、`result.json`、`operating_point.json` 等标准产物，无 `per_image_cm.npz`）；逐图 npz 实际在 `outputs/CASA-DualStream/Run5/analysis/run6_probe/per_image_cm/<ARM>_<DATASET>.npz`。服务器正式目录 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/`，权重 `/share_datasets/yqwang/checkpoints/CASA-CD/CASA-DualStream/Run5/`。
+- 本轮诊断脚本与产物（outputs，不入 git）：`outputs/CASA-DualStream/Run5/analysis/run6_probe/probe_local.py`、`local_probe.json`（64 图/库的 z0、E、分尺度统计）、`attention_stats.py`（16 图/库的熵、中性概率、半径、类别质量）、`attention_sweep.py`（冻结读出重加权探针）、`extra_diagnostics.py`/`extra_diagnostics.json`（8 图/库的按模块梯度、原型几何、固定半径查询扫描）。`extra_diagnostics.py` 是沿用错误宽度归一化假设的历史探针，**不能**复现本文件修正后的统计表；归档模型须从 Run5/runtime/models 导入。这些均是**固定小样本冻结诊断**，不等价于端到端重训结果；历史 test 子集只作已有观察，后续调参/对照使用 train/val。
+- **本地实现与验证（2026-12-23，未上机）**：五臂 `ARMS=("WO_ATTN","R6_QNORM","R6_MATCH","R6_SCALE","ALL")`；训练/部署参数 `WO_ATTN` 1,988,943/1,951,364、`R6_QNORM` 1,993,112/1,955,468、`R6_MATCH` 1,993,120/1,955,476、`R6_SCALE`/`ALL` 1,993,124/1,955,480；`test_CASA.py`、`test_data_pipeline.py`、`tools/tests`（18 项，含 FLOPs/Excel 保留）、`validate.py` 均通过，五臂折叠最大差均 `2.384e-7`（≤2e-4，二值差 0）；在全新预检目录 `.tmp/run6_preflight_20261223` 运行 `prepare.py --fold-device cpu --allow-synthetic-data` 通过（`READY-LOCAL-ONLY(requires real data + CUDA smoke/fold)`，合成 fixture，5 arms、10 jobs、本地 runtime 28 文件；smoke 损失 LEVIR/SYSU：`WO_ATTN 6.6083/6.5363`、`R6_QNORM/R6_MATCH/R6_SCALE 6.9152/6.8390`、`ALL 6.9853/6.9090`，ALL 的 L_ev 分量 `0.7008/0.7005`；预检折叠最大差 `WO_ATTN 2.682e-7`、其余四臂 `2.384e-7`，二值差 0；`preflight_artifacts/<dataset>/` 实际写入并回读 `per_image_cm.npz` 和 `evaluation_manifest.json`，`real_data_checked=false`、`server_ready=false`）。`L_ev` 仅 `ALL` 权重 0.1；初始化四注意力臂前向一致、一步更新后输出分离与全部新参数非零梯度已验证；两轮复审要求已同步至方案/代码/脚本/README（含初始化单位范数、固定诊断批与同模型标签、配对 TN/键集、恢复/重建报告、显式 0 证据权重元数据、测试/比较/收集/源码绑定、FLOPs 历史保留、Bootstrap 固定服务器根与 DUAL_ROOT 作用域、VERIFY 真实数据 CUDA 预检条件）。正式指标、GFLOPs、runtime 上传/服务器预检/训练/归档待后续执行；详见 [models/README.md](../../../../models/README.md) 与 [Run6 README](../../../../train_scripts/CASA-DualStream/Run6/README.md)。
 - Run6 正式训练后，按项目约定只从完整 `TEST RESULTS` 生成正式指标，补齐参数、部署折叠、no-op、梯度、逐图 TP/FP/FN、预检与 runtime manifest，并更新本文件 §8 正式结果与归档文档；在正式训练完成前，本文件不声称任何 Run6 test 指标或实测 GFLOPs。

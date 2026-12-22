@@ -12,8 +12,11 @@ REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO / '.codex'))
 from ssh import _conn
 
-from config import (ARMS, CHECKPOINTS, DATASETS, GPUS, JOBS, PROTOCOL, ROOT as REMOTE_ROOT,
-                    RUNTIME, SELECTION, SEED)
+from config import (ARMS, CHECKPOINTS, DATASETS, DEFAULT_ROOT, GPUS, JOBS,
+                    PROTOCOL, SELECTION, SEED)
+
+REMOTE_ROOT = DEFAULT_ROOT
+RUNTIME = REMOTE_ROOT / 'runtime'
 
 SCRIPTS = HERE
 SCRIPT_SUFFIXES = {'.py', '.md', '.txt', '.sh'}

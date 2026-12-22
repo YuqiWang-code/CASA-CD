@@ -43,6 +43,7 @@ SEGMENTATION_OBJECTIVE = "primary_fused_08_z0_02_bce_dice_plus_deep_scales"
 EVIDENCE_OBJECTIVE = "evidence_bce_mean_four_upsampled_scales"
 EVIDENCE_WEIGHT = 0.1
 DEFAULT_EVIDENCE_WEIGHT = EVIDENCE_WEIGHT
+GUIDE_WEIGHT = 0.1
 GRADIENT_SAMPLE_INTERVAL = 100
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 BASE_LR = 5e-4
@@ -212,6 +213,95 @@ def make_optimizer(model, encoder_lr_mult=1.0):
 def update_learning_rate(optimizer, scheduled_base_lr):
     for group in optimizer.param_groups:
         group["lr"] = scheduled_base_lr * group["lr_scale"]
+
+
+EVALUATION_MANIFEST_REQUIRED = (
+    "protocol", "dataset_name", "deploy_verification", "tolerance",
+    "source_files", "selection_split", "independent_test",
+    "test_primary_threshold", "evidence_weight", "deep_supervision_weights",
+    "deep_supervision_keys", "ema",
+)
+
+
+def write_evaluation_manifest(path, manifest):
+    path = Path(path)
+    missing = [key for key in EVALUATION_MANIFEST_REQUIRED if key not in manifest]
+    if missing:
+        raise ValueError(f"evaluation manifest missing required keys: {missing}")
+    payload = json.dumps(manifest, indent=2, sort_keys=True)
+    path.write_text(payload, encoding="utf-8")
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if loaded != manifest:
+        raise RuntimeError("evaluation manifest readback differs from written payload")
+    return loaded
+
+
+def per_image_cm_array(rows):
+    table = np.asarray(rows, dtype=np.int64)
+    if table.ndim != 2 or table.shape[1] != 4 or len(table) == 0:
+        raise ValueError("per-image CM rows must have shape (N, 4) with N > 0")
+    if not np.array_equal(table[:, 0], np.arange(len(table), dtype=np.int64)):
+        raise ValueError("per-image CM indices must be contiguous from zero")
+    if np.any(table[:, 1:] < 0):
+        raise ValueError("per-image CM counts must be non-negative")
+    return table
+
+
+def per_image_cm_summary(table):
+    table = per_image_cm_array(table)
+    tp = int(table[:, 1].sum())
+    fp = int(table[:, 2].sum())
+    fn = int(table[:, 3].sum())
+    eps = float(np.finfo(np.float32).eps)
+    recall = tp / (tp + fn + eps)
+    precision = tp / (tp + fp + eps)
+    f1 = 2.0 * recall * precision / (recall + precision + eps)
+    return dict(images=int(len(table)), tp=tp, fp=fp, fn=fn,
+                precision=float(precision), recall=float(recall),
+                f1=float(f1))
+
+
+def save_per_image_cm(output_dir, rows, dataset_root, *, split, batch_size,
+                      threshold, seed, arm, selection_split,
+                      evidence_weight, protocol=PROTOCOL):
+    table = per_image_cm_array(rows)
+    list_path = Path(dataset_root) / "list" / f"{split}.txt"
+    if not list_path.is_file():
+        raise FileNotFoundError(f"missing dataset list file: {list_path}")
+    list_lines = list_path.read_text(encoding="utf-8").splitlines()
+    payload = dict(
+        index=table[:, 0], tp=table[:, 1], fp=table[:, 2], fn=table[:, 3],
+        dataset=Path(dataset_root).name, split=split, batch_size=int(batch_size),
+        threshold=float(threshold), images=int(len(table)),
+        list_entries=int(len(list_lines)), list_path=str(list_path),
+        list_sha256=hashlib.sha256(
+            "\n".join(list_lines).encode("utf-8")).hexdigest(),
+        protocol=protocol, seed=int(seed), arm=arm,
+        selection_split=selection_split, evidence_weight=float(evidence_weight),
+    )
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(output_dir / "per_image_cm.npz", **payload)
+    return payload
+
+
+def load_per_image_cm(path):
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"missing per-image CM file: {path}")
+    with np.load(path, allow_pickle=False) as data:
+        required = ("index", "tp", "fp", "fn")
+        missing = [key for key in required if key not in data.files]
+        if missing:
+            raise ValueError(f"per-image CM missing arrays: {missing}")
+        table = np.stack([data[key] for key in required], axis=1).astype(np.int64)
+        metadata = {}
+        for key in data.files:
+            if key in required:
+                continue
+            value = data[key]
+            metadata[key] = value.item() if value.ndim == 0 else value.tolist()
+    return per_image_cm_array(table), metadata
 
 
 def rng_state():
@@ -730,7 +820,7 @@ def read_checkpoint_elapsed(checkpoint):
     return elapsed
 
 
-def build_module_config(arm, evidence_weight=None):
+def build_module_config(arm, evidence_weight=None, guide_weight=GUIDE_WEIGHT):
     """Describe the implemented Run6 module wiring for manifests and docs.
 
     When ``evidence_weight`` is omitted it resolves to ``EVIDENCE_WEIGHT``
@@ -740,6 +830,10 @@ def build_module_config(arm, evidence_weight=None):
     """
     if arm not in ARMS:
         raise ValueError(f"unknown arm: {arm!r}")
+    if not math.isfinite(float(guide_weight)) or float(guide_weight) < 0.0:
+        raise ValueError("guide weight must be a finite non-negative number")
+    active_guide_weight = (
+        0.0 if arm == "WO_ATTN" else float(guide_weight))
     evidence_weight_source = (
         "arm_default" if evidence_weight is None else "explicit")
     if evidence_weight is None:
@@ -794,18 +888,21 @@ def build_module_config(arm, evidence_weight=None):
         evidence_weight=active_evidence_weight,
         requested_evidence_weight=requested_evidence_weight,
         evidence_weight_source=evidence_weight_source,
+        guide_weight=active_guide_weight,
     )
     if arm == "WO_ATTN":
+        guide_text = (
+            "none: no area guide head on WO_ATTN")
         common.update(
             attention=None,
             evidence_objective=None,
             guide_objective=None,
             objective=dict(
                 segmentation=(
-                    "sum_{s=0..3} w_s*B(z_s,Y) with outputs (z0,z2,z3,z4), "
-                    "where B=BCEWithLogits+1-Dice; no raw-z0/fused split"),
+                    "w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+sum_{s=2..4} w_s*B(z_s,Y), "
+                    "where B=BCEWithLogits+1-Dice; no auxiliary fusion path"),
                 evidence="none: no attention evidence path",
-                guide="none: no area guide head on WO_ATTN",
+                guide=guide_text,
             ),
         )
         return common
@@ -881,6 +978,7 @@ def build_module_config(arm, evidence_weight=None):
                                  guide=65),
         trainable_params=trainable, deploy_params_without_guide=deploy,
         evidence_weight=active_evidence_weight,
+        guide_weight=active_guide_weight,
         evidence_objective=(
             EVIDENCE_OBJECTIVE if active_evidence_weight > 0 else None),
     )
@@ -888,16 +986,21 @@ def build_module_config(arm, evidence_weight=None):
         f"{active_evidence_weight:g} * mean_s "
         "BCE(Up_bilinear(evidence_s), Y)"
         if active_evidence_weight > 0
-        else "weight 0 (raw evidence BCE reported only)")
+        else "disabled: evidence_weight is 0 (no evidence BCE active)")
+    guide_text = (
+        f"{active_guide_weight:g} * sum_s BCE(guide_s, avgpool(Y))"
+        if active_guide_weight > 0
+        else "disabled: guide_weight is 0 (no guide BCE active)")
     common.update(
         attention=attention,
         evidence_objective=(
             EVIDENCE_OBJECTIVE if active_evidence_weight > 0 else None),
-        guide_objective=GUIDE_OBJECTIVE,
+        guide_objective=(
+            GUIDE_OBJECTIVE if active_guide_weight > 0 else None),
         objective=dict(
             segmentation="w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+sum_{s=2..4} w_s*B(z_s,Y), "
                          "where B=BCEWithLogits+1-Dice",
-            guide="0.1 * sum_s BCE(guide_s, avgpool(Y))",
+            guide=guide_text,
             evidence=evidence_text,
         ),
     )
@@ -1211,7 +1314,9 @@ def _finalize_paired_evidence(accumulator, model_kind):
         positive_pixels=positive_pixels,
         negative_pixels=negative_pixels,
         z0_counts={name[3:]: pixel_count(name) for name in count_names[:4]},
-        fused_counts={name[5:]: pixel_count(name) for name in count_names[4:]},
+        fused_counts={
+            name.removeprefix("fused_"): pixel_count(name)
+            for name in count_names[4:]},
         flips={name: pixel_count(name) for name in flip_names},
         image_mean_counts={
             **{name[3:] if name.startswith("z0_") else name[6:]:
@@ -1377,7 +1482,8 @@ def module_diagnostics_record(model, arm, uses_attention, epoch, step,
         fixed_batch=dict(
             source="val_loader_first_batch", images=int(image.shape[0]),
             recorded_model=model_kind),
-        loss=dict(total=float(loss_values["total"]),
+        loss=dict(source="online_training_epoch_mean",
+                  total=float(loss_values["total"]),
                   segmentation=float(loss_values["segmentation"]),
                   guide=float(loss_values["guide"]),
                   evidence=float(loss_values["evidence"])),
@@ -1421,7 +1527,7 @@ def build_parser():
                         help="defaults to dataset recipe: SYSU 0.25, LEVIR 1.0")
     parser.add_argument("--seed", type=int, default=2333)
     parser.add_argument("--attention-seed", type=int, default=2333)
-    parser.add_argument("--guide-weight", type=float, default=0.1)
+    parser.add_argument("--guide-weight", type=float, default=GUIDE_WEIGHT)
     parser.add_argument("--evidence-weight", type=float, default=None,
                         help="training-only BCE weight on raw evidence maps "
                              "(default 0.1 for ALL, 0 otherwise; explicit "
@@ -1445,8 +1551,8 @@ def main():
     args = build_parser().parse_args()
     dataset_name = resolve_dataset_name(args.dataset_root)
     dataset_config = DATA_PROTOCOL[dataset_name]
-    if args.guide_weight <= 0:
-        raise SystemExit("guide weight must be positive")
+    if not math.isfinite(args.guide_weight) or args.guide_weight < 0:
+        raise SystemExit("guide weight must be a finite non-negative number")
     if args.evidence_weight is not None:
         requested_evidence_weight = float(args.evidence_weight)
         if (not math.isfinite(requested_evidence_weight)
@@ -1511,8 +1617,14 @@ def main():
     uses_attention = arm != "WO_ATTN"
     uses_joint = uses_attention
     active_guide_weight = args.guide_weight if uses_attention else 0.0
+    selection_note = (
+        "val-selected; test set is independent"
+        if args.selection_split == "val" else
+        "test participates in model selection; test metrics are NOT an "
+        "independent test")
     try:
-        module_config = build_module_config(arm, requested_evidence_weight)
+        module_config = build_module_config(
+            arm, requested_evidence_weight, guide_weight=args.guide_weight)
     except ValueError as error:
         raise SystemExit(str(error)) from error
     active_evidence_weight = float(module_config["evidence_weight"])
@@ -1543,7 +1655,9 @@ def main():
         num_workers=args.num_workers,
         encoder_lr_mult=encoder_lr_mult,
         selection_split=args.selection_split,
-        guide_weight=args.guide_weight,
+        model_selection_note=selection_note,
+        guide_weight=active_guide_weight,
+        requested_guide_weight=args.guide_weight,
         active_guide_weight=active_guide_weight,
         evidence_weight=active_evidence_weight,
         requested_evidence_weight=requested_evidence_weight,
@@ -1558,9 +1672,13 @@ def main():
     ema_manifest = (
         dict(enabled=True, decay=ema_decay, start_step=EMA_START_STEP,
              applied_to="all floating parameters and buffers; integer buffers copy",
-             selection="compare online and EMA each epoch on val F1@0.5; "
-                       "retain each track's best epoch and val F1; "
-                       "tie prefers online, then later same-kind epoch")
+             selection=(
+                 f"compare online and EMA each epoch on "
+                 f"{args.selection_split} F1@0.5; retain each track's best "
+                 f"epoch and {args.selection_split} F1; "
+                 "ties prefer online, then later same-kind epoch"),
+             selection_note=selection_note,
+             selection_split=args.selection_split)
         if use_ema else dict(enabled=False, selection="online only"))
     manifest = dict(
         config=config, actual_steps=actual_steps, epochs=epochs,
@@ -1578,9 +1696,10 @@ def main():
                           for g in optimizer.param_groups],
         selection=(
             f"best {args.selection_split} F1 at threshold 0.5 each epoch; "
-            "retain per-track best online/EMA epoch and val F1; "
+            f"retain per-track best online/EMA epoch and {args.selection_split} F1; "
             "ties prefer online over EMA, then later same-kind epoch"),
         selection_split=args.selection_split,
+        model_selection_note=selection_note,
         independent_test=args.selection_split == "val",
         evaluation_starts_at_epoch=0, evaluation_split=args.selection_split,
         test_primary_threshold=0.5,
@@ -1590,7 +1709,7 @@ def main():
         deep_supervision_keys=list(ds_keys),
         supervision_split=supervision_split,
         deep_supervision_objective=segmentation_objective,
-        guide_objective=GUIDE_OBJECTIVE if uses_attention else None,
+        guide_objective=module_config["guide_objective"],
         guide_weight=active_guide_weight,
         evidence_objective=(EVIDENCE_OBJECTIVE
                             if active_evidence_weight > 0 else None),
@@ -1685,6 +1804,7 @@ def main():
         deploy_verification=DEPLOY_POLICY, tolerance=2e-4,
         source_files=manifest["source_files"],
         selection_split=args.selection_split,
+        model_selection_note=selection_note,
         independent_test=args.selection_split == "val",
         test_primary_threshold=0.5,
         evidence_weight=active_evidence_weight,
@@ -1701,12 +1821,12 @@ def main():
         ema=manifest["ema"],
         test_backend="training settings restored after fold verification; "
                      "no calibration or evidence-dependent path")
-    (args.output_dir / "evaluation_manifest.json").write_text(
-        json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
+    write_evaluation_manifest(
+        args.output_dir / "evaluation_manifest.json", evaluation_manifest)
     print(f"[PROTOCOL-VERSION] {PROTOCOL}", flush=True)
     print(f"[DATASET] {dataset_name}", flush=True)
     print(f"[AUGMENTATION-CONFIG] {json.dumps(dataset_config)}", flush=True)
-    print(f"[GUIDE-OBJECTIVE] {GUIDE_OBJECTIVE if uses_attention else 'none'}", flush=True)
+    print(f"[GUIDE-OBJECTIVE] {module_config['guide_objective'] or 'none'}", flush=True)
     print(f"[SEGMENTATION-OBJECTIVE] {segmentation_objective}", flush=True)
     print(f"[SUPERVISION-SPLIT] {json.dumps(supervision_split)}", flush=True)
     print(f"[DEEP-SUPERVISION-WEIGHTS] {list(ds_weights)}", flush=True)
@@ -1944,7 +2064,8 @@ def main():
     if uses_attention:
         selected_evidence = paired_evidence_statistics(
             model, val_loader, device, best_kind)
-        selected_evidence["scope"] = "full_val_loaded_best_weights"
+        selected_evidence["scope"] = (
+            f"full_{args.selection_split}_loaded_best_weights")
     operating_point = ThresholdCounts()
     deploy_val_loss, deploy_val_score, _ = evaluate(
         deploy, val_loader, device, operating_point=operating_point,
@@ -1952,27 +2073,37 @@ def main():
     validation_curve = operating_point.summary()
     test_loss, score, per_image_rows = evaluate_test_once(
         deploy, test_loader, device, loss_weights=ds_weights)
-    table = np.asarray(per_image_rows, dtype=np.int64)
+    table = per_image_cm_array(per_image_rows)
     list_path = Path(args.dataset_root) / "list" / "test.txt"
-    list_lines = list_path.read_text(encoding="utf-8").splitlines() if list_path.is_file() else []
-    save_payload = dict(
-        index=table[:, 0], tp=table[:, 1], fp=table[:, 2], fn=table[:, 3],
-        dataset=str(Path(args.dataset_root).name), split="test",
-        batch_size=args.batch_size, threshold=0.5,
-        images=len(table), list_entries=len(list_lines), list_path=str(list_path),
-        list_sha256=hashlib.sha256("\n".join(list_lines).encode("utf-8")).hexdigest(),
-        protocol=PROTOCOL, seed=args.seed, arm=arm,
-        selection_split=args.selection_split,
+    list_lines = (list_path.read_text(encoding="utf-8").splitlines()
+                  if list_path.is_file() else [])
+    if len(list_lines) != len(table):
+        raise RuntimeError(
+            f"per-image row count {len(table)} != test list entries {len(list_lines)}")
+    save_payload = save_per_image_cm(
+        args.output_dir, table, args.dataset_root, split="test",
+        batch_size=args.batch_size, threshold=0.5, seed=args.seed,
+        arm=arm, selection_split=args.selection_split,
         evidence_weight=active_evidence_weight)
-    np.savez(args.output_dir / "per_image_cm.npz", **save_payload)
+    per_image_summary = per_image_cm_summary(table)
+    for metric, key in (("precision", "precision"), ("recall", "recall"),
+                        ("F1", "f1")):
+        if abs(float(score[metric]) - per_image_summary[key]) > 2e-6:
+            raise RuntimeError(
+                f"per-image summary {key}={per_image_summary[key]} "
+                f"does not match metric {metric}={score[metric]}")
     print(f"[PER-IMAGE-CM] {len(table)} images -> per_image_cm.npz "
-          f"(list {len(list_lines)} entries)", flush=True)
+          f"(list {len(list_lines)} entries, summary={json.dumps(per_image_summary)})",
+          flush=True)
     (args.output_dir / "operating_point.json").write_text(json.dumps(dict(
         protocol=PROTOCOL, dataset_name=dataset_name, arm=arm,
-        selection_split=args.selection_split, test_primary_threshold=0.5,
+        selection_split=args.selection_split,
+        model_selection_note=selection_note,
+        test_primary_threshold=0.5,
         evidence_weight=active_evidence_weight,
         best_epoch=best_epoch, best_selection_source=best_kind,
         best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
+        selected_selection_f1=selected_val_f1,
         selected_val_f1=selected_val_f1,
         last_epoch_val_f1=dict(last_epoch_val_f1),
         selected_evidence=selected_evidence,
@@ -1983,6 +2114,8 @@ def main():
     evaluation_manifest.update(dict(
         best_selection_source=best_kind, best_epoch=best_epoch,
         best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
+        model_selection_note=selection_note,
+        selected_selection_f1=selected_val_f1,
         selected_val_f1=selected_val_f1,
         last_epoch_val_f1=dict(last_epoch_val_f1),
         selected_evidence=selected_evidence,
@@ -1991,8 +2124,8 @@ def main():
                                   default=validation_curve["default"],
                                   points=len(validation_curve["curve"])),
     ))
-    (args.output_dir / "evaluation_manifest.json").write_text(
-        json.dumps(evaluation_manifest, indent=2), encoding="utf-8")
+    write_evaluation_manifest(
+        args.output_dir / "evaluation_manifest.json", evaluation_manifest)
     deploy_params = sum(p.numel() for p in deploy.parameters()) / 1e6
     elapsed_seconds = previous_elapsed + time.time() - started
     result = dict(
@@ -2008,8 +2141,10 @@ def main():
         supervision_split=supervision_split,
         best_selection_source=best_kind, best_epoch=best_epoch,
         selection_split=args.selection_split,
+        model_selection_note=selection_note,
         independent_test=args.selection_split == "val",
         best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
+        selected_selection_f1=selected_val_f1,
         selected_val_f1=selected_val_f1,
         last_epoch_val_f1=dict(last_epoch_val_f1),
         selected_evidence=selected_evidence,
