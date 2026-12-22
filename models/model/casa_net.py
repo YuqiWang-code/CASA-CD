@@ -88,8 +88,9 @@ class CASANet(nn.Module):
         weight = weights.to(device=resized.device, dtype=torch.float32).reshape(-1)
         if weight.numel() != len(maps):
             raise ValueError("evidence weights must match the four scales")
-        if not torch.isfinite(weight).all() or torch.any(weight < 0):
-            raise ValueError("evidence weights must be finite and non-negative")
+        # Evidence weights are produced by softmax (or fixed 1/4) on the
+        # device; avoid host-visible truth checks in every forward.  The
+        # validation/preflight tests cover finite non-negative weights.
         view = weight.view(-1, 1, 1, 1, 1)
         return (resized * view).sum(dim=0).float()
 

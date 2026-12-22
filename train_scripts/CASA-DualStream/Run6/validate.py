@@ -137,7 +137,7 @@ def check_cli_and_clean_tree():
     assert not hasattr(CASANet, "encoder_fusion")
     assert not hasattr(H, "HyperbolicPairedAttention"), "stale R4 paired attention remains"
     assert not hasattr(H, "HyperbolicAttnGeometry")
-    assert not hasattr(T, "EVIDENCE_WEIGHT")
+    assert T.EVIDENCE_WEIGHT == 0.1 and T.DEFAULT_EVIDENCE_WEIGHT == 0.1
     for stale in ("build_all_calibration", "build_all_calibration_legacy",
                   "load_all_calibration_decision", "inherited_calibration_record",
                   "write_calibration_decision", "calibration_decision_path"):
@@ -179,6 +179,9 @@ def check_models():
             assert attention_params == trainable, (arm, attention_params)
             assert attention.dim == 16 and attention.groups == 8
             assert tuple(attention.prototypes.shape) == (4, 8, 3, 16)
+            assert torch.allclose(
+                attention.prototypes.detach().float().norm(dim=-1),
+                torch.ones(4, 8, 3), atol=1e-5), arm
             assert tuple(attention.query_log_radius.shape) == (4, 2)
             assert torch.count_nonzero(attention.query_log_radius) == 0
             assert attention.match_calibration is match_flag
@@ -392,6 +395,13 @@ def check_run6_regressions():
     assert match["attention"]["trainable_params"] == 4177
     assert match["attention"]["match_calibration"] is True
     assert match["attention"]["scale_weights"] is False
+    assert "a_g^pm=exp(bias_s-beta_s*c_g^pm)" in match["attention"]["readout"]
+    assert "beta_s=exp(clamp(match_log_scale_s,-ln4,ln4))" in match["attention"]["matching"]
+    assert "bias_s=2*tanh(match_bias_s/2)" in match["attention"]["matching"]
+    assert "exp(-c_g^pm)" not in match["attention"]["readout"].replace(
+        "exp(bias_s-beta_s*c_g^pm)", "")
+    assert qnorm["attention"]["matching"].count("fixed beta_s=1, bias_s=0") == 1
+    assert qnorm["attention"]["readout"].count("a_g^pm=exp(-c_g^pm)") == 1
     scale = build_module_config("R6_SCALE")
     assert scale["attention"]["trainable_params"] == 4181
     assert scale["attention"]["match_calibration"] is True
@@ -403,6 +413,30 @@ def check_run6_regressions():
     assert all_config["attention"]["trainable_params"] == 4181
     assert all_config["attention"]["deploy_params_without_guide"] == 4116
     assert all_config["attention"]["evidence_weight"] == 0.1
+    assert all_config["requested_evidence_weight"] == 0.1
+    assert all_config["evidence_weight_source"] == "arm_default"
+    assert all_config["attention"]["prototype_init"].startswith(
+        "Run5-style one-time unit-length initialization")
+    assert all_config["attention"]["fusion"] == "z=z0+E; no centering, no detach"
+    explicit = build_module_config("R6_SCALE", 0.25)
+    assert explicit["evidence_weight"] == explicit["requested_evidence_weight"] == 0.25
+    assert explicit["evidence_weight_source"] == "explicit"
+    assert explicit["attention"]["evidence_weight"] == 0.25
+    zero = build_module_config("ALL", 0.0)
+    assert zero["requested_evidence_weight"] == zero["evidence_weight"] == 0.0
+    assert zero["evidence_objective"] is None
+    for arm, weight in (("WO_ATTN", 0.1), ("ALL", -0.1), ("R6_MATCH", float("nan"))):
+        try:
+            build_module_config(arm, weight)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid evidence weight accepted: {arm} {weight}")
+    parsed = T.build_parser().parse_args([
+        "--dataset-root", "/data/LEVIR-CD-256", "--output-dir", "out",
+        "--checkpoint-dir", "ckpt", "--pretrained", "weights.pth", "--arm", "ALL",
+    ])
+    assert parsed.evidence_weight is None
     assert all_config["evidence_objective"] == EVIDENCE_OBJECTIVE
     assert qnorm["evidence_objective"] is None
     assert match["evidence_objective"] is None

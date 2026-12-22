@@ -30,7 +30,8 @@ def main():
                     child = f"{source}/{entry.filename}"
                     if stat.S_ISDIR(entry.st_mode):
                         visit(child, target / entry.filename)
-                    elif Path(entry.filename).suffix in (".txt", ".json", ".log", ".csv", ".md"):
+                    elif Path(entry.filename).suffix in (
+                            ".txt", ".json", ".jsonl", ".npz", ".log", ".csv", ".md"):
                         sftp.get(child, str(target / entry.filename))
                         count += 1
             visit(remote, local)

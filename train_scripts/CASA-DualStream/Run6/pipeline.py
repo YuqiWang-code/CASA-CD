@@ -99,9 +99,24 @@ def stop(active):
 
 def complete(job):
     path = ROOT.joinpath(*job) / 'train_log.txt'
-    return path.is_file() and bool(re.search(
+    if not path.is_file() or not re.search(
         r'^=== TEST RESULTS ===\n.*?\n=== END TEST RESULTS ===$',
-        path.read_text(encoding='utf-8'), re.M | re.S))
+        path.read_text(encoding='utf-8'), re.M | re.S):
+        return False
+    out = ROOT.joinpath(*job)
+    result_path = out / 'result.json'
+    if not result_path.is_file():
+        return False
+    try:
+        result = json.loads(result_path.read_text(encoding='utf-8'))
+    except ValueError:
+        return False
+    if (result.get('protocol') != PROTOCOL or result.get('arm') != job[0]
+            or result.get('dataset_name') != job[1]
+            or not isinstance(result.get('metrics'), dict)):
+        return False
+    return all((out / name).is_file() for name in (
+        'deploy_check.json', 'evaluation_manifest.json', 'per_image_cm.npz'))
 
 
 def pending_runs(previous):
@@ -117,6 +132,45 @@ def pending_runs(previous):
 
     pending.sort(key=rank)
     return pending, ['/'.join(job) for job in completed]
+
+
+def validate_readiness(readiness):
+    """Refuse CPU/synthetic or partial preflight records before scheduling."""
+    if readiness.get('protocol') != PROTOCOL or not readiness.get('passed'):
+        raise RuntimeError('Run6 requires passing server preflight')
+    if readiness.get('real_data_checked') is not True:
+        raise RuntimeError(
+            'Run6 requires server preflight on both real datasets '
+            '(real_data_checked=true), not a synthetic fixture run')
+    if (readiness.get('selection_split') != C.SELECTION
+            or readiness.get('independent_test') is not True):
+        raise RuntimeError('Run6 readiness selection metadata is invalid')
+    for key in ('fold_device', 'smoke_device'):
+        if not str(readiness.get(key, '')).startswith('cuda'):
+            raise RuntimeError(
+                f'Run6 requires CUDA preflight for {key}; got {readiness.get(key)!r}')
+    expected_jobs = {f'{arm}/{dataset}' for arm, dataset in C.experiments()}
+    expected_pairs = set(C.experiments())
+    expected_evidence = {
+        arm: C.evidence_weight(arm) for arm in C.ARM_ORDER}
+    if (set(readiness.get('arms', [])) != set(C.ARM_ORDER)
+            or set(readiness.get('datasets', [])) != set(C.DATASETS)
+            or set(readiness.get('jobs', [])) != expected_jobs):
+        raise RuntimeError('Run6 readiness arm/dataset/job coverage is incomplete')
+    smoke = readiness.get('smoke', [])
+    if {(item.get('arm'), item.get('dataset')) for item in smoke} != expected_pairs:
+        raise RuntimeError('Run6 readiness smoke does not cover all 10 jobs')
+    if (readiness.get('evidence_weight') != expected_evidence
+            or readiness.get('trainable_params') != C.TRAINABLE_PARAMS
+            or readiness.get('deploy_params') != C.DEPLOY_PARAMS):
+        raise RuntimeError('Run6 readiness configuration/parameter metadata mismatch')
+    if (readiness.get('per_image_metrics') is not True
+            or readiness.get('noop_guards') is not True
+            or readiness.get('gradient_checks') is not True):
+        raise RuntimeError('Run6 readiness verification flags are incomplete')
+    evaluations = readiness.get('evaluation_smoke', [])
+    if {item.get('dataset') for item in evaluations} != set(C.DATASETS):
+        raise RuntimeError('Run6 readiness evaluation coverage is incomplete')
 
 
 def main():
@@ -151,8 +205,7 @@ def main():
             raise RuntimeError(
                 'existing Run6 child: PID ' + ', '.join(map(str, children)))
         readiness = json.loads((ROOT / 'readiness.json').read_text())
-        if readiness['protocol'] != PROTOCOL or not readiness['passed']:
-            raise RuntimeError('Run6 requires passing server preflight')
+        validate_readiness(readiness)
         schedule = json.loads((ROOT / 'scheduling.json').read_text())
         budgets = {gpu: schedule['gpu_budget_mib'][str(gpu)] for gpu in GPUS}
         reservations = schedule['variant_reserved_mib']

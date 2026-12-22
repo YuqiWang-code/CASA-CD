@@ -2,21 +2,21 @@
 
 本目录只保留当前 Run6 工作树（协议 `casa_dualstream_run6_v1`）：MobileNetV2 四尺度特征（24/32/96/320 通道，64²/32²/16²/8²）→ MCCD-GP 归一化门控残差传播（`model/dual_tar.py`）→ 可关闭的 GHPA-R6 双曲联合原型注意力（`model/layers/hyperbolic_attention.py`）→ 128→64 融合 → DCR 解码器（`model/str_dcr.py`）。五臂均保留 MCCD-GP 与 DCR；Run4/Run5 的 `BASE`/`EncoderFusion`、成对注意力、校准决策链和独立证据分类头不在本树，历史代码与归档保留在 git 历史与 `docs/temporary/`。
 
-**状态（2026-12-22）**：Run6 已按 [Run6 方案](../docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md) 完成代码实现，并通过本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`train_scripts/CASA-DualStream/Run6/validate.py` 与 `prepare.py --fold-device cpu`；**尚未上传服务器、尚未做 GPU 预检/正式训练**，因此本树暂无 Run6 正式 test 指标与实测 GFLOPs。调度脚本与本地验证结果见 [Run6 README](../train_scripts/CASA-DualStream/Run6/README.md)。最近完成并归档的主线是 Run5（`casa_dualstream_run5_v1`，2026-12-22 完成 8 组；见 [Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md) §8、[Run5 TXT 快照](../docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt) 与根 [README.md](../README.md)）。
+**状态（2026-12-22，含审核修订）**：Run6 已按 [审核意见](../docs/temporary/CASA-DualStream/Run6/Run6_方案与代码审核意见.txt) 修正代码与 [Run6 方案](../docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md)，本地通过 `models/test_CASA.py`、`models/test_data_pipeline.py`、`train_scripts/CASA-DualStream/Run6/validate.py` 与 `prepare.py --fold-device cpu --allow-synthetic-data`（后者使用合成数据，仅本地验证，不生成服务器可上传 readiness）；**尚未上传服务器、尚未做 GPU 预检/正式训练**，因此本树暂无 Run6 正式 test 指标与实测 GFLOPs。调度脚本与本地验证结果见 [Run6 README](../train_scripts/CASA-DualStream/Run6/README.md)。最近完成并归档的主线是 Run5（`casa_dualstream_run5_v1`，2026-12-22 完成 8 组；见 [Run5 方案](../docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md) §8、[Run5 TXT 快照](../docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt) 与根 [README.md](../README.md)）。
 
 ## 五个消融臂
 
 | 臂 | 注意力配置 | 训练参数 | 部署参数 | 角色 |
 |---|---|---:|---:|---|
 | `WO_ATTN` | 关闭整条注意力与 guide | 1,988,943 | 1,951,364 | 同轮基线，MCCD-GP + DCR |
-| `R6_QNORM` | 归一化查询 + 有界可学习半径；β=1,b=0；w=1/4 | 1,993,112 | 1,955,468 | 检验修正一（查询归一化/有界半径） |
-| `R6_MATCH` | 同上 + 每尺度可学习 β/b；w=1/4 | 1,993,120 | 1,955,476 | 检验修正二（β/b 匹配校准） |
-| `R6_SCALE` | 同上 + 每尺度可学习 w；无 L_ev | 1,993,124 | 1,955,480 | 检验修正三（尺度证据权重） |
-| `ALL` | `R6_SCALE` 参数 + 训练期证据辅助损失 0.1 L_ev | 1,993,124 | 1,955,480 | 检验修正四（EVL；与 R6_SCALE 参数相同） |
+| `R6_QNORM` | 归一化查询 + 有界可学习半径；β=1,b=0；w=1/4 | 1,993,112 | 1,955,468 | 整条 GHPA+guide 相对 `WO_ATTN` 的净效应（含查询归一化/半径，不是 QNORM 单因子） |
+| `R6_MATCH` | 同上 + 每尺度可学习 β/b；w=1/4 | 1,993,120 | 1,955,476 | 相对 `R6_QNORM` 的条件增量（β/b 匹配校准） |
+| `R6_SCALE` | 同上 + 每尺度可学习 w；无 L_ev | 1,993,124 | 1,955,480 | **主要结构候选**；相对 `R6_MATCH` 的条件增量（尺度证据权重） |
+| `ALL` | `R6_SCALE` 参数 + 训练期证据辅助损失 0.1 L_ev | 1,993,124 | 1,955,480 | 预先指定的辅助监督对照（与 `R6_SCALE` 参数相同） |
 
 - `ARMS` 顺序为 `("WO_ATTN", "R6_QNORM", "R6_MATCH", "R6_SCALE", "ALL")`；10 组 = 五臂 × `LEVIR-CD-256` / `SYSU-CD-256`，训练 seed 与 attention seed 均为 2334。调度 `JOBS` 为 `ALL→R6_SCALE→R6_MATCH→R6_QNORM→WO_ATTN` × `LEVIR→SYSU`；方案 §5.2 的 01–10 编号映射由 `config.PLAN_JOB_IDS` 记录（LEVIR 01–05，SYSU 06–10，均按 `WO_ATTN/R6_QNORM/R6_MATCH/R6_SCALE/ALL`）。
 - 参数量由本地 CPU 实测：四个注意力臂的注意力模块训练/部署参数分别为 `R6_QNORM` 4,169/4,104、`R6_MATCH` 4,177/4,112、`R6_SCALE` 与 `ALL` 4,181/4,116；部署参数量已包含 `switch_to_deploy()` 删除 guide 头与 DCR 折叠。`ALL` 与 `R6_SCALE` 参数逐项相同，仅训练损失多 0.1 L_ev。
-- Run6 的部署 GFLOPs 尚未实测；实现后按项目口径在服务器 `casacd` 环境使用 `fvcore==0.1.5.post20221221`、`switch_to_deploy()`、FP32、batch 1、两期各 `1×3×256²`、1 MAC = 1 FLOP 测支持算子口径，不提前写数值。
+- Run6 的部署 GFLOPs 尚未实测；后续按项目口径在服务器 `casacd` 环境使用 `fvcore==0.1.5.post20221221`、`switch_to_deploy()`、FP32、batch 1、两期各 `1×3×256²`、1 MAC = 1 FLOP 实测支持算子口径，不提前预测或写数值。
 
 ## 模块
 
@@ -47,25 +47,25 @@
   - `u_s=rho_M,s·unit(W_M(M_hat_s))`，`v_s=rho_D,s·r_s·unit(|W_D(D_hat_s)|)`；
   - `rho=exp(clamp(query_log_radius,-1.5,1.5))`，`query_log_radius` 形状 `[4,2]`，初值 0（即 `rho=1.0`，范围约 0.223–4.48）；`r_s` 为 MCCD 能量半径；`unit(x)=x/sqrt(||x||²+1e-6)`，几何计算在 FP32。
   - `R6_QNORM` 与 Run5 的投影区别：删除无界 `proj_log_scale`，改用上述两个有界半径标量/尺度。
-- 每尺度 8 组三原型 `(K_g,P_g⁺,P_g⁻)`，共 96 个 16 维自由空间坐标（`prototypes` 形状 `4×8×3×16`，参数 1,536），初始 `N(0,1/16)`；不做原型归一化、不共享正负半径，照旧提升到曲率 −1 的 Lorentz 空间并由学习自然形成半径。
+- 每尺度 8 组三原型 `(K_g,P_g⁺,P_g⁻)`，共 96 个 16 维自由空间坐标（`prototypes` 形状 `4×8×3×16`，参数 1,536）；初始化按 Run5 语义以 `N(0,1/16)` 抽样后逐原型空间坐标归一化到单位长度（后续自由学习），前向不做原型归一化、不共享正负半径，照旧提升到曲率 −1 的 Lorentz 空间。
 - 匹配与读出：
   - `m_g=clamp(H(Q,K_g),min=1)`，`h_g±=clamp(H(X,P_g±),min=1)`，`c_g±=log m_g + log h_g±`；
-  - `R6_QNORM`：`β_s=1`，`b_s=0`；`R6_MATCH`/`R6_SCALE`/`ALL`：`β_s=exp(clamp(match_log_scale_s,-ln4,ln4))`（范围 `[0.25,4]`）、`b_s=2·tanh(match_bias_s/2)`（范围 `(-2,2)`），初值均 0；
+  - `R6_QNORM`：`β_s=1`，`b_s=0`；`R6_MATCH`/`R6_SCALE`/`ALL`：`β_s=exp(clamp(match_log_scale_s,-ln4,ln4))`（范围 `[0.25,4]`）、`b_s=2·tanh(match_bias_s/2)`（范围 `(-2,2)`），初值均 0。注意 `b_s` 固定时增大 `β_s` 会使匹配项总和下降、中性概率 `P0=1/(1+e^{b_s}Σexp(−β_s c))` 上升，因此 β/b 必须联合观察；
   - `a_g±=exp(b_s-β_s·c_g±)`，无参数中性项 `a_0=1`；`Z=1+Σ_g(a_g⁺+a_g⁻)`；`e_s=4·Σ_g(a_g⁺-a_g⁻)/Z`。
   - `R6_SCALE`/`ALL`：`w_s=softmax(scale_logits)_s`（初值 1/4）；`R6_QNORM`/`R6_MATCH` 固定 `w_s=1/4`（`evidence_weights()` 返回均匀）。`CASANet._weighted_maps` 计算 `E=Σ_s w_s·Up_bilinear(e_s)`，保持旧辅助字段 `evidence_mean` 为最终加权 `E`；`z=z0.float()+E`，不做空间加权、detach 或中心化。
-  - 训练期 guide 同 Run5：对 `abs(norm_d(D))` 做 1×1 卷积并在平均池化标签上 BCE（`--guide-weight 0.1`）；`switch_to_deploy()` 删除 65 参数 guide 头。`R6_QNORM`/`R6_MATCH`/`R6_SCALE` 不计算 `L_ev`；`ALL` 额外对四尺度未加权 `evidence_logits` 上采样后算 BCE（`evidence_weight=0.1`，不增加推理参数/分支，只训练期使用）。
+  - 训练期 guide 同 Run5：对 `abs(norm_d(D))` 做 1×1 卷积并在平均池化标签上 BCE（`--guide-weight 0.1`）；`switch_to_deploy()` 删除 65 参数 guide 头。`R6_QNORM`/`R6_MATCH`/`R6_SCALE` 不计算 `L_ev`；`ALL` 额外对四尺度未加权 `evidence_logits` 上采样后算 BCE（`evidence_weight=0.1`，不增加推理参数/分支，只训练期使用）。`train_CASA.py --evidence-weight` 省略时按臂解析（`ALL`=0.1，其余=0），显式值覆盖并记录 `requested_evidence_weight/evidence_weight_source`，`WO_ATTN` 非零拒绝。`L_ev` 对 `scale_logits` 的梯度为 0（`scale_logits` 只由融合主损失的 `E=Σw_sU_s(e_s)` 训练）。
 
 ## 训练配方、选模与增强
 
 - 协议 `casa_dualstream_run6_v1`，全量官方训练集（SYSU 12,000 张、LEVIR 7,120 张）；batch 32、`drop_last=True`、请求 40,000 步并按整轮上限执行（SYSU 375 批/轮 → 40,125 步；LEVIR 222 批/轮 → 40,182 步）。
 - AdamW `(β1,β2,ε)=(0.9,0.99,1e-8)`，主体基础 lr `5e-4`，200 步线性 warmup 后按 `(1-step/total)^0.9` 多项式衰减；`encoder_lr_mult` 默认 SYSU 0.25、LEVIR 1.0；权重衰减 0.01（encoder/body/attention 的 Conv/Linear 权重），其余注意力参数（含 query radius、match calibration、scale logits）权重衰减 0。
-- 主损失（与 Run5 相同）：注意力臂 `w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+Σ_{s=2..4} w_s*B(z_s,Y)`；`WO_ATTN` 为四尺度 `w1*B(z0,Y)+Σ_{s=2..4}w_s*B(z_s,Y)`；每项 `B=BCE+(1-soft Dice)`；`--deep-supervision-weights` 默认 SYSU `[1,1,1,1]`、LEVIR `[1.5,1,1,0.5]`。注意力臂加 `0.1*L_guide`（面积 BCE）；仅 `ALL` 再加 `0.1*L_ev`（四尺度上采样证据 BCE），其余臂 `evidence_weight=0`；无独立 evidence 分类头/校准链。
+- 主损失（与 Run5 相同）：注意力臂 `w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+Σ_{s=2..4} w_s*B(z_s,Y)`；`WO_ATTN` 为四尺度 `w1*B(z0,Y)+Σ_{s=2..4}w_s*B(z_s,Y)`；每项 `B=BCE+(1-soft Dice)`；`--deep-supervision-weights` 默认 SYSU `[1,1,1,1]`、LEVIR `[1.5,1,1,0.5]`。注意力臂加 `0.1*L_guide`（面积 BCE）；仅 `ALL` 再加 `0.1*L_ev`（四尺度上采样证据 BCE），其余臂默认 `evidence_weight=0`；无独立 evidence 分类头/校准链。
 - EMA：两库默认开启（`--use-ema/--no-use-ema` 可覆盖），`EMA_DECAY=0.997`，从 step 200 开始；每 epoch 同时评估 online/EMA，按 val F1@0.5 取较高者（同分 online 优先，同类同分后一 epoch 覆盖）；`track_bests` 分别保留两轨最佳 `{epoch, val_f1}`，写入 checkpoint、`operating_point.json`、`evaluation_manifest.json` 和 `result.json`，续训时校验与全局 best 字段一致。
 - 选模：`--selection-split {test,val}` 默认 `val`，`independent_test=(selection_split=="val")`；test 主阈值固定 0.5 且只跑一次前向。训练结束后在 val 上写 `operating_point.json`（0.10–0.70，步长 0.005 共 121 点曲线），不参与选模。完整 `TEST RESULTS`、`per_image_cm.npz`、`result.json`、`evaluation_manifest.json`、`run_manifest.json` 均按轮写入。
 - 数据增强单源（Run5 配方沿用）：`AUGMENTATION_DEFAULTS`（`augmentation_version="run5_v1"`）+ `DATASET_AUGMENTATION`；顺序 `Scale → CropBranch → RandomFlipH → RandomFlipV → RandomRotate90 → RandomExchange → PhotoBranch → Normalize → ToTensor`，val/test 仅 `Scale → Normalize → ToTensor`。
   - 裁剪三选一：SYSU `ForegroundPointCrop` 0.25（前景均匀抽点、窗长 144–200）/ `ZoomRandomCrop` 0.40（scale 0.80–1.00）/ 原图 0.35；LEVIR `TargetObjectCrop` 0.25（窗 192–224、8 连通域面积 256–1023 均匀抽样）/ zoom 0.30（scale 0.90–1.00）/ 原图 0.45。空 mask/无候选保持原图并分别计数。
   - 光度三选一：SharedPhotometric 0.50 / IndependentPhotometric 0.30 / 无光度 0.20。`BranchTrackedDataset` 返回 `crop_tags`/`photo_tags` 与裁剪前后前景数；累计计数随 checkpoint 保存/恢复（`augmentation_counts`），`elapsed_seconds` 同样按 checkpoint 累计；训练后写 `augmentation_report.json`，续训时已有报告与 checkpoint 交叉核对。
-- 诊断：`module_diagnostics.jsonl` 记录每轮注意力熵/中性/正负质量、`evidence_mean`（加权 E）、四尺度 `e_s` 均值/标准差、query 半径、β/b、尺度权重（由 `attention.diagnostics()` 及 `module_diagnostics_record()` 写出）、`prototype_geometry`（双曲距离与方向余弦）和 `L_ev/L_guide/L_seg` 分项；仅作机制监控，不参与选模或 test 调参。
+- 诊断：`module_diagnostics.jsonl` 记录每轮（固定 val 批、同次前向的同一模型标签）注意力熵、条件熵（总量标准化）、`P0`/正负质量/内容质量、四尺度 `e_s` 均值/标准差、query 半径、β/b、尺度权重（由 `attention.diagnostics()` 及 `module_diagnostics_record()` 写出）、原型与内容查询几何（双曲距离、方向余弦差）、`paired_evidence_statistics`（z0 与融合 z、各尺度、按标签分组的 TP/FP/FN/TN 与翻转像素计数/率、CE 差值）、`evidence_mean`（加权 E）和 `L_ev/L_guide/L_seg` 分项；每步训练只做设备端损失累计，采样梯度与诊断在指定步/固定批执行，避免每步主机同步；仅作机制监控，不参与选模或 test 调参。
 
 ## 本地检查（2026-12-22）
 
@@ -74,11 +74,11 @@ python models/test_CASA.py
 python models/test_data_pipeline.py
 python train_scripts/CASA-DualStream/Run6/validate.py
 $env:DUAL_ROOT = (Join-Path $PWD 'outputs/CASA-DualStream/Run6')
-python train_scripts/CASA-DualStream/Run6/prepare.py --fold-device cpu
+python train_scripts/CASA-DualStream/Run6/prepare.py --fold-device cpu --allow-synthetic-data
 ```
 
 - `test_CASA.py`：`CASA-DualStream Run6 model tests PASS`；覆盖五臂参数、Run6 公式（显式 17 项 softmax 等价/β-b 范围/e_s 有界）、`unit()` 零向量与半径初始化/clamp、初始化四注意力臂等价与一步后分离、L_ev 梯度与零权重逐位一致、96 原型/全部可训练新标量非零梯度、MCCD/注意力/S4 no-op 守卫、严格 FP32 部署折叠、EMA/恢复/增强报告/逐图保存、Run6 回归。
 - `test_data_pipeline.py`：`CASA-DualStream Run6 data pipeline tests PASS`（Run6 沿用 Run5 数据配方回归）。
 - `validate.py`：`[VALIDATE] CASA-DualStream Run6 audit passed`；五臂训练/部署参数分别为 `WO_ATTN` 1,988,943/1,951,364、`R6_QNORM` 1,993,112/1,955,468、`R6_MATCH` 1,993,120/1,955,476、`R6_SCALE`/`ALL` 1,993,124/1,955,480；折叠最大差均为 `2.384e-7`（≤2e-4）、二值差 0；MCCD/注意力/S4 能量守卫与梯度检查全部通过；AdamW 四组与权重衰减、EMA、增强/恢复/协议回归通过。
-- `prepare.py --fold-device cpu`：`[READY] CASA-DualStream Run6 audit and smoke tests passed: 5 arms, 10 jobs on GPUs (1,)`；本地写出 `outputs/CASA-DualStream/Run6/runtime`（28 文件，逐文件 SHA-256 manifest）、`readiness.json`、`scheduling.json`；五臂真实一步 CPU smoke 损失 `WO_ATTN 6.4867`、`R6_QNORM/R6_MATCH/R6_SCALE 6.7916`、`ALL 6.8620`（ALL 的 L_ev 分量 0.7041）；预检折叠最大差：`WO_ATTN 2.980e-7`，其余四臂 `2.682e-7`，二值差 0。
-- 备注：prepare 启动的测试会在 runtime 中产生 `__pycache__`（不入 manifest、不是失败）；staged runtime 已在 `readiness.json` 冻结，后续改动源码需重跑预检，不得直接改 `outputs/.../Run6/runtime`。服务器 runtime 尚未上传，现有服务器 Run5 runtime/manifest 保持冻结不动。
+- `prepare.py --fold-device cpu --allow-synthetic-data`：`[READY-LOCAL-ONLY(synthetic fixture)] CASA-DualStream Run6 preflight passed: 10 jobs (5 arms x 2 datasets), real_data_checked=False, GPUs (1,)`；本地写出 `outputs/CASA-DualStream/Run6/runtime`（28 文件，逐文件 SHA-256 manifest）、`readiness.json`、`scheduling.json`；`--allow-synthetic-data` 只用于本地 CPU 接线验证，不会生成可上传的服务器 readiness（`real_data_checked=false`、`smoke_device=cpu`）。五臂 × 两库一步 CPU smoke 损失（LEVIR/SYSU）：`WO_ATTN 6.6083/6.5363`，`R6_QNORM`/`R6_MATCH`/`R6_SCALE` 均为 `6.9152/6.8390`，`ALL 6.9853/6.9090`（ALL 的 L_ev 分量 `0.7008/0.7005`）；预检折叠最大差：`WO_ATTN 2.682e-7`，其余四臂 `2.384e-7`，二值差 0。
+- 备注：prepare 启动的测试会在 runtime 中产生 `__pycache__`（不入 manifest、不是失败）；本地 staged runtime 已在 `readiness.json` 冻结，后续改动源码需重跑预检，不得直接改 `outputs/.../Run6/runtime`。服务器 runtime 尚未上传，现有服务器 Run5 runtime/manifest 保持冻结不动。

@@ -38,8 +38,12 @@ from operating_point import ThresholdCounts
 
 PROTOCOL = "casa_dualstream_run6_v1"
 GUIDE_OBJECTIVE = "raw_area_bce"
+PLAIN_SEGMENTATION_OBJECTIVE = "four_scale_bce_dice_primary_z0"
 SEGMENTATION_OBJECTIVE = "primary_fused_08_z0_02_bce_dice_plus_deep_scales"
 EVIDENCE_OBJECTIVE = "evidence_bce_mean_four_upsampled_scales"
+EVIDENCE_WEIGHT = 0.1
+DEFAULT_EVIDENCE_WEIGHT = EVIDENCE_WEIGHT
+GRADIENT_SAMPLE_INTERVAL = 100
 DEPLOY_POLICY = "strict_fp32_fold_v1"
 BASE_LR = 5e-4
 EMA_DECAY = 0.997
@@ -367,6 +371,33 @@ def restore_track_bests(raw, best_kind, best_epoch, best_f1):
     return restored
 
 
+def restore_last_epoch_val_f1(raw):
+    """Validate last-epoch online/EMA val F1 bookkeeping from a checkpoint."""
+    restored = {"online": None, "ema": None}
+    if raw is None:
+        return restored
+    if not isinstance(raw, dict):
+        raise RuntimeError("checkpoint last_epoch_val_f1 is malformed")
+    if not set(raw) <= {"online", "ema"}:
+        raise RuntimeError("checkpoint last_epoch_val_f1 has unknown keys")
+    for kind in ("online", "ema"):
+        value = raw.get(kind)
+        if value is not None:
+            if isinstance(value, bool):
+                raise RuntimeError(
+                    f"checkpoint last_epoch_val_f1[{kind}] is invalid")
+            try:
+                value = float(value)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError(
+                    f"checkpoint last_epoch_val_f1[{kind}] is invalid") from error
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise RuntimeError(
+                    f"checkpoint last_epoch_val_f1[{kind}] is invalid")
+        restored[kind] = value
+    return restored
+
+
 @contextmanager
 def strict_fold_precision():
     benchmark = torch.backends.cudnn.benchmark
@@ -617,16 +648,71 @@ def restore_augmentation_counts(state):
 
 
 def restore_resume_augmentation_counts(checkpoint, report_path, dataset_name):
-    """Restore counts and cross-check an existing cumulative JSON report."""
+    """Restore counts and rewrite the derived report from the checkpoint.
+
+    The cumulative augmentation report is derived output, while the counts
+    saved in ``last.pth`` are authoritative.  If a run is interrupted during
+    validation (or between checkpoint and report writes), the report can be
+    absent or one epoch away from the checkpoint.  On resume we validate the
+    checkpoint counts themselves and rewrite the report so the restarted
+    epoch does not double-count samples.
+    """
     counts = restore_augmentation_counts(checkpoint.get("augmentation_counts"))
     report_path = Path(report_path)
-    if report_path.is_file():
-        report_counts = read_augmentation_report(report_path, dataset_name)
-        if report_counts != counts:
-            raise RuntimeError(
-                "augmentation report does not match checkpoint "
-                "augmentation_counts")
+    try:
+        write_augmentation_report(
+            report_path, counts, counts["samples"], dataset_name)
+    except OSError as error:
+        raise RuntimeError(
+            f"could not rewrite augmentation report from checkpoint: {error}"
+        ) from error
     return counts
+
+
+def reconcile_module_diagnostics(path, completed_epochs):
+    """Keep complete diagnostics rows before the resumed checkpoint epoch.
+
+    Interrupted appends may leave a truncated/partial JSON row, and a resume
+    may leave duplicate rows from an abandoned validation.  Checkpoints record
+    the committed completed-epoch boundary, so only successfully parsed rows
+    with ``epoch < completed_epochs`` are retained.  Deduplication uses
+    ``(epoch, step, model)`` (the model tag distinguishes online and EMA);
+    the last complete row wins.  The file is replaced atomically.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return 0
+    completed_epochs = int(completed_epochs)
+    if completed_epochs < 0:
+        raise ValueError("completed_epochs must be non-negative")
+    by_key = {}
+    order = []
+    for line_number, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            epoch = int(record["epoch"])
+            step = int(record["step"])
+            model_kind = str(record.get("model", "online"))
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+            # An interrupted append can leave a partial trailing row.  The
+            # checkpoint is authoritative for committed history; monitoring
+            # rows that cannot be parsed are discarded on resume.
+            continue
+        if epoch < 0 or step < 0 or epoch >= completed_epochs:
+            continue
+        key = (epoch, step, model_kind)
+        if key not in by_key:
+            order.append(key)
+        by_key[key] = record
+    temporary = path.with_suffix(".jsonl.tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        for key in order:
+            handle.write(json.dumps(by_key[key]) + "\n")
+    temporary.replace(path)
+    return len(by_key)
 
 
 def read_checkpoint_elapsed(checkpoint):
@@ -644,10 +730,33 @@ def read_checkpoint_elapsed(checkpoint):
     return elapsed
 
 
-def build_module_config(arm):
-    """Describe the implemented Run6 module wiring for manifests and docs."""
+def build_module_config(arm, evidence_weight=None):
+    """Describe the implemented Run6 module wiring for manifests and docs.
+
+    When ``evidence_weight`` is omitted it resolves to ``EVIDENCE_WEIGHT``
+    for ``ALL`` and 0.0 for every other arm.  An explicit value is the actual
+    active weight for attention arms and is recorded as such (review item 11).
+    ``WO_ATTN`` has no evidence path and accepts only zero.
+    """
     if arm not in ARMS:
         raise ValueError(f"unknown arm: {arm!r}")
+    evidence_weight_source = (
+        "arm_default" if evidence_weight is None else "explicit")
+    if evidence_weight is None:
+        requested_evidence_weight = (
+            EVIDENCE_WEIGHT if arm == "ALL" else 0.0)
+    else:
+        requested_evidence_weight = float(evidence_weight)
+    if (not math.isfinite(requested_evidence_weight)
+            or requested_evidence_weight < 0.0):
+        raise ValueError(
+            "evidence weight must be a finite non-negative number")
+    if arm == "WO_ATTN" and requested_evidence_weight != 0.0:
+        raise ValueError("WO_ATTN has no evidence path; evidence_weight must be 0")
+    active_evidence_weight = requested_evidence_weight
+    segmentation_objective = (
+        PLAIN_SEGMENTATION_OBJECTIVE if arm == "WO_ATTN"
+        else SEGMENTATION_OBJECTIVE)
     common = dict(
         enabled=True,
         mccd_enabled=True,
@@ -681,6 +790,10 @@ def build_module_config(arm):
         propagation_params=dict(gates=3, norms=192, alignment=1728),
         fusion="per-scale Conv2d(128,64,1,bias=False); params=32768",
         decoder=dict(name="DCR", only_decoder=True, deploy_foldable=True),
+        segmentation_objective=segmentation_objective,
+        evidence_weight=active_evidence_weight,
+        requested_evidence_weight=requested_evidence_weight,
+        evidence_weight_source=evidence_weight_source,
     )
     if arm == "WO_ATTN":
         common.update(
@@ -688,8 +801,9 @@ def build_module_config(arm):
             evidence_objective=None,
             guide_objective=None,
             objective=dict(
-                segmentation="four-scale BCE+Dice with weight "
-                            "(z0, z2, z3, z4) on WO_ATTN",
+                segmentation=(
+                    "sum_{s=0..3} w_s*B(z_s,Y) with outputs (z0,z2,z3,z4), "
+                    "where B=BCEWithLogits+1-Dice; no raw-z0/fused split"),
                 evidence="none: no attention evidence path",
                 guide="none: no area guide head on WO_ATTN",
             ),
@@ -703,10 +817,12 @@ def build_module_config(arm):
                      True, False),
         "R6_SCALE": (4181, 4116, "GHPA-R6 + per-scale temperature/bias + scale weights",
                      True, True),
-        "ALL": (4181, 4116, "GHPA-R6 + scale weights + evidence BCE (weight 0.1)",
+        "ALL": (4181, 4116, "GHPA-R6 + scale weights + evidence BCE",
                 True, True),
     }
     trainable, deploy, name, match_calibration, scale_weights = specs[arm]
+    if active_evidence_weight > 0:
+        name = f"{name} (weight {active_evidence_weight:g})"
     if match_calibration:
         matching = (
             "m_g=max(H(Q,K_g),1); h_g^pm=max(H(X,P_g^pm),1); "
@@ -719,15 +835,18 @@ def build_module_config(arm):
             "m_g=max(H(Q,K_g),1); h_g^pm=max(H(X,P_g^pm),1); "
             "c_g^pm=log(m_g)+log(h_g^pm); fixed beta_s=1, bias_s=0"
         )
+    attention_term = (
+        "exp(bias_s-beta_s*c_g^pm)" if match_calibration
+        else "exp(-c_g^pm)")
     if scale_weights:
         readout = (
-            "a_g^pm=exp(bias_s-beta_s*c_g^pm); a0=1; "
+            f"a_g^pm={attention_term}; a0=1; "
             "Z=1+sum_g(a_g^+ + a_g^-); e_s=4*sum_g(a_g^+ - a_g^-)/Z; "
             "w_s=softmax(scale_logits_s), init logits=0"
         )
     else:
         readout = (
-            "a_g^pm=exp(-c_g^pm); a0=1; "
+            f"a_g^pm={attention_term}; a0=1; "
             "Z=1+sum_g(a_g^+ + a_g^-); e_s=4*sum_g(a_g^+ - a_g^-)/Z; "
             "fixed scale weights 1/4"
         )
@@ -739,7 +858,9 @@ def build_module_config(arm):
         norms="8x RMSNorm(64) (M and D per scale)",
         prototype_shape=[4, 8, 3, 16],
         prototypes="free 16-dimensional spatial coordinates; directions and radii optimized jointly",
-        prototype_init="N(0, 1/16) raw coordinates; no prototype normalization at init or in forward",
+        prototype_init=(
+            "Run5-style one-time unit-length initialization after N(0, 1/16); "
+            "free coordinates thereafter; no prototype normalization in forward"),
         query=("u_s=rho_M,s*unit(W_M(M_hat)); v_s=rho_D,s*r_s*unit(abs(W_D(D_hat))); "
                "unit(x)=x/sqrt(||x||^2+1e-6); r_s from MCCD radii"),
         query_radius=dict(shape=[4, 2], log_init=0.0, clamp=[-1.5, 1.5],
@@ -759,20 +880,25 @@ def build_module_config(arm):
                                  scale_weights=4 if scale_weights else 0,
                                  guide=65),
         trainable_params=trainable, deploy_params_without_guide=deploy,
-        evidence_weight=0.1 if arm == "ALL" else 0.0,
-        evidence_objective=EVIDENCE_OBJECTIVE if arm == "ALL" else None,
+        evidence_weight=active_evidence_weight,
+        evidence_objective=(
+            EVIDENCE_OBJECTIVE if active_evidence_weight > 0 else None),
     )
+    evidence_text = (
+        f"{active_evidence_weight:g} * mean_s "
+        "BCE(Up_bilinear(evidence_s), Y)"
+        if active_evidence_weight > 0
+        else "weight 0 (raw evidence BCE reported only)")
     common.update(
         attention=attention,
-        evidence_objective=EVIDENCE_OBJECTIVE if arm == "ALL" else None,
+        evidence_objective=(
+            EVIDENCE_OBJECTIVE if active_evidence_weight > 0 else None),
         guide_objective=GUIDE_OBJECTIVE,
         objective=dict(
             segmentation="w1*(0.8*B(z1,Y)+0.2*B(z0,Y))+sum_{s=2..4} w_s*B(z_s,Y), "
                          "where B=BCEWithLogits+1-Dice",
             guide="0.1 * sum_s BCE(guide_s, avgpool(Y))",
-            evidence=("0.1 * mean_s BCE(Up_bilinear(evidence_s), Y)"
-                      if arm == "ALL"
-                      else "weight 0 (raw evidence BCE reported only)"),
+            evidence=evidence_text,
         ),
     )
     return common
@@ -936,11 +1062,321 @@ def prototype_geometry(prototypes):
     )
 
 
+def _zero64(device):
+    return torch.zeros((), dtype=torch.float64, device=device)
+
+
+def _new_paired_evidence_accumulator(device):
+    names = (
+        "images", "pixels", "positive_pixels", "negative_pixels",
+        "z0_tp", "z0_fp", "z0_fn", "z0_tn",
+        "fused_tp", "fused_fp", "fused_fn", "fused_tn",
+        "tp_to_fn", "fn_to_tp", "fp_to_tn", "tn_to_fp",
+        "image_sum_z0_tp", "image_sum_z0_fp", "image_sum_z0_fn",
+        "image_sum_z0_tn",
+        "image_sum_fused_tp", "image_sum_fused_fp", "image_sum_fused_fn",
+        "image_sum_fused_tn",
+        "image_sum_tp_to_fn", "image_sum_fn_to_tp",
+        "image_sum_fp_to_tn", "image_sum_tn_to_fp",
+        "sum_z0", "sum_evidence", "sum_abs_evidence",
+        "sum_z0_sq", "sum_evidence_sq", "sum_z0_evidence",
+        "sum_evidence_positive", "sum_evidence_negative",
+    )
+    return {name: _zero64(device) for name in names}
+
+
+def _add_paired_mask(accumulator, name, mask):
+    mask_double = mask.double()
+    accumulator[name].add_(mask_double.sum())
+    image_name = "image_sum_" + name
+    if image_name in accumulator:
+        accumulator[image_name].add_(
+            mask.flatten(1).sum(dim=1).double().sum())
+
+
+def _accumulate_paired_evidence(accumulator, z0, evidence, target):
+    z0 = z0.detach().float()
+    evidence = evidence.detach().float()
+    target = target.detach().float()
+    if z0.shape != evidence.shape or z0.shape != target.shape:
+        raise ValueError(
+            f"paired evidence shapes differ: z0={tuple(z0.shape)} "
+            f"evidence={tuple(evidence.shape)} target={tuple(target.shape)}")
+    positive = target > 0.5
+    negative = ~positive
+    z0_positive = z0 > 0.0
+    fused_positive = (z0 + evidence) > 0.0
+    checks = {
+        "z0_tp": z0_positive & positive,
+        "z0_fp": z0_positive & negative,
+        "z0_fn": ~z0_positive & positive,
+        "z0_tn": ~z0_positive & negative,
+        "fused_tp": fused_positive & positive,
+        "fused_fp": fused_positive & negative,
+        "fused_fn": ~fused_positive & positive,
+        "fused_tn": ~fused_positive & negative,
+        "tp_to_fn": z0_positive & ~fused_positive & positive,
+        "fn_to_tp": ~z0_positive & fused_positive & positive,
+        "fp_to_tn": z0_positive & ~fused_positive & negative,
+        "tn_to_fp": ~z0_positive & fused_positive & negative,
+    }
+    for name, mask in checks.items():
+        _add_paired_mask(accumulator, name, mask)
+    accumulator["images"].add_(z0.shape[0])
+    accumulator["pixels"].add_(z0.numel())
+    accumulator["positive_pixels"].add_(positive.double().sum())
+    accumulator["negative_pixels"].add_(negative.double().sum())
+    z0d = z0.double()
+    ed = evidence.double()
+    positive_d = positive.double()
+    negative_d = negative.double()
+    accumulator["sum_z0"].add_(z0d.sum())
+    accumulator["sum_evidence"].add_(ed.sum())
+    accumulator["sum_abs_evidence"].add_(ed.abs().sum())
+    accumulator["sum_z0_sq"].add_((z0d * z0d).sum())
+    accumulator["sum_evidence_sq"].add_((ed * ed).sum())
+    accumulator["sum_z0_evidence"].add_((z0d * ed).sum())
+    accumulator["sum_evidence_positive"].add_((ed * positive_d).sum())
+    accumulator["sum_evidence_negative"].add_((ed * negative_d).sum())
+
+
+def _finalize_paired_evidence(accumulator, model_kind):
+    values = {name: float(value.item()) for name, value in accumulator.items()}
+    images = int(round(values["images"]))
+    pixels = int(round(values["pixels"]))
+    positive_pixels = int(round(values["positive_pixels"]))
+    negative_pixels = int(round(values["negative_pixels"]))
+
+    def pixel_count(name):
+        return int(round(values[name]))
+
+    def image_mean(name):
+        value = values.get("image_sum_" + name)
+        if images == 0 or value is None:
+            return None
+        return value / images
+
+    def ratio(numerator, denominator):
+        if denominator == 0.0:
+            return None
+        return numerator / denominator
+
+    if pixels:
+        mean_z0 = values["sum_z0"] / pixels
+        mean_evidence = values["sum_evidence"] / pixels
+        var_z0 = max(0.0, values["sum_z0_sq"] / pixels - mean_z0 * mean_z0)
+        var_evidence = max(
+            0.0, values["sum_evidence_sq"] / pixels
+            - mean_evidence * mean_evidence)
+        covariance = (
+            values["sum_z0_evidence"] / pixels - mean_z0 * mean_evidence)
+        std_z0 = math.sqrt(var_z0)
+        std_evidence = math.sqrt(var_evidence)
+        correlation = (
+            ratio(covariance, std_z0 * std_evidence)
+            if std_z0 > 0.0 and std_evidence > 0.0 else None)
+        std_ratio = ratio(std_evidence, std_z0)
+        evidence_positive = (
+            ratio(values["sum_evidence_positive"], positive_pixels)
+            if positive_pixels else None)
+        evidence_negative = (
+            ratio(values["sum_evidence_negative"], negative_pixels)
+            if negative_pixels else None)
+        means = dict(
+            z0=mean_z0,
+            evidence=mean_evidence,
+            evidence_abs=values["sum_abs_evidence"] / pixels,
+            z0_std=std_z0,
+            evidence_std=std_evidence,
+            evidence_to_z0_std_ratio=std_ratio,
+            z0_evidence_correlation=correlation,
+            evidence_positive=evidence_positive,
+            evidence_negative=evidence_negative,
+        )
+    else:
+        means = dict(
+            z0=None, evidence=None, evidence_abs=None, z0_std=None,
+            evidence_std=None, evidence_to_z0_std_ratio=None,
+            z0_evidence_correlation=None, evidence_positive=None,
+            evidence_negative=None)
+
+    count_names = ("z0_tp", "z0_fp", "z0_fn", "z0_tn",
+                   "fused_tp", "fused_fp", "fused_fn", "fused_tn")
+    flip_names = ("tp_to_fn", "fn_to_tp", "fp_to_tn", "tn_to_fp")
+    return dict(
+        schema="run6_paired_evidence_v1",
+        model=model_kind,
+        images=images,
+        pixels=pixels,
+        positive_pixels=positive_pixels,
+        negative_pixels=negative_pixels,
+        z0_counts={name[3:]: pixel_count(name) for name in count_names[:4]},
+        fused_counts={name[5:]: pixel_count(name) for name in count_names[4:]},
+        flips={name: pixel_count(name) for name in flip_names},
+        image_mean_counts={
+            **{name[3:] if name.startswith("z0_") else name[6:]:
+               image_mean(name) for name in count_names[:4]},
+            **{"fused_" + name[6:]: image_mean(name)
+               for name in count_names[4:]},
+            **{name: image_mean(name) for name in flip_names},
+        },
+        means=means,
+    )
+
+
+def paired_evidence_statistics(model, loader, device, model_kind,
+                               limit_batches=None, collect_attention=False):
+    """Paired z0/fused decisions and evidence statistics on the same batches.
+
+    ``limit_batches=1`` evaluates the fixed validation first batch (used for
+    online/EMA diagnostics); ``limit_batches=None`` covers the whole loader
+    (used once after loading the selected best weights).  Attention diagnostics
+    are collected in that same diagnostic forward only when requested.
+    """
+    attention = getattr(model, "attention", None)
+    if attention is None:
+        raise ValueError("paired evidence statistics require attention")
+    was_training = model.training
+    was_collect = bool(attention.collect_diag)
+    if collect_attention:
+        attention.collect_diag = True
+    accumulator = _new_paired_evidence_accumulator(device)
+    batches = 0
+    model.eval()
+    try:
+        with torch.no_grad():
+            for batch in loader:
+                image = batch[0].to(device).float()
+                target = batch[1].to(device).float()
+                _, auxiliary = model(
+                    image[:, :3], image[:, 3:], return_aux=True)
+                if "z0" not in auxiliary or "evidence_mean" not in auxiliary:
+                    raise RuntimeError(
+                        "attention arm did not return z0/evidence_mean")
+                _accumulate_paired_evidence(
+                    accumulator, auxiliary["z0"],
+                    auxiliary["evidence_mean"], target)
+                batches += 1
+                if limit_batches is not None and batches >= limit_batches:
+                    break
+        if batches == 0:
+            raise ValueError("paired evidence loader returned no batches")
+        stats = _finalize_paired_evidence(accumulator, model_kind)
+        stats["batches"] = batches
+        if collect_attention:
+            stats["attention_diagnostics"] = attention.diagnostics()
+    finally:
+        attention.collect_diag = was_collect
+        model.train(was_training)
+    return stats
+
+
+def _square_grad_norm(parameters):
+    total = None
+    for parameter in parameters:
+        if parameter.grad is not None:
+            term = parameter.grad.detach().double().pow(2).sum()
+            total = term if total is None else total + term
+    if total is None:
+        if not parameters:
+            return None
+        return _zero64(parameters[0].device)
+    return total.sqrt()
+
+
+def _gradient_relation(aux_loss, segmentation_loss, parameters):
+    grads_aux = torch.autograd.grad(
+        aux_loss, parameters, retain_graph=True, allow_unused=True)
+    grads_seg = torch.autograd.grad(
+        segmentation_loss, parameters, retain_graph=True, allow_unused=True)
+    device = parameters[0].device
+    sq_aux = _zero64(device)
+    sq_seg = _zero64(device)
+    dot = _zero64(device)
+    for grad_aux, grad_seg in zip(grads_aux, grads_seg):
+        if grad_aux is not None:
+            aux_d = grad_aux.detach().double()
+            sq_aux = sq_aux + (aux_d * aux_d).sum()
+            if grad_seg is not None:
+                dot = dot + (aux_d * grad_seg.detach().double()).sum()
+        if grad_seg is not None:
+            seg_d = grad_seg.detach().double()
+            sq_seg = sq_seg + (seg_d * seg_d).sum()
+    norm_aux = sq_aux.sqrt()
+    norm_seg = sq_seg.sqrt()
+    ratio = norm_aux / (norm_seg + 1e-12)
+    cosine = dot / (norm_aux * norm_seg + 1e-12)
+    return ratio.detach(), cosine.detach()
+
+
+def _new_gradient_accumulator(device):
+    return dict(
+        sampled_steps=0, first_step=None, last_step=None,
+        encoder_norm_sum=_zero64(device),
+        attention_norm_sum=_zero64(device),
+        attention_to_encoder_sum=_zero64(device),
+        probe_steps=0,
+        prototype_ratio_sum=_zero64(device),
+        prototype_cosine_sum=_zero64(device),
+        projection_ratio_sum=_zero64(device),
+        projection_cosine_sum=_zero64(device),
+    )
+
+
+def finalize_gradient_state(accumulator, evidence_weight):
+    if accumulator is None:
+        return {}
+    sampled = int(accumulator["sampled_steps"])
+    probe = int(accumulator["probe_steps"])
+
+    def mean(sum_key, count):
+        if count == 0:
+            return None
+        return float((accumulator[sum_key] / count).item())
+
+    probe_record = dict(
+        enabled=bool(probe > 0),
+        source="online_training_loss",
+        steps=probe,
+        prototypes_aux_to_seg_norm_ratio_mean=mean(
+            "prototype_ratio_sum", probe),
+        prototypes_grad_cosine_mean=mean(
+            "prototype_cosine_sum", probe),
+        projections_aux_to_seg_norm_ratio_mean=mean(
+            "projection_ratio_sum", probe),
+        projections_grad_cosine_mean=mean(
+            "projection_cosine_sum", probe),
+        evidence_weight=float(evidence_weight),
+        note="monitoring only; larger auxiliary gradient magnitude is not "
+             "interpreted as a benefit objective",
+    )
+    return dict(
+        source="online_training_loss",
+        model="online",
+        sampling_interval=int(GRADIENT_SAMPLE_INTERVAL),
+        include_final_step=True,
+        sampled_steps=sampled,
+        first_step=accumulator["first_step"],
+        last_step=accumulator["last_step"],
+        encoder_grad_norm_mean=mean("encoder_norm_sum", sampled),
+        attention_grad_norm_mean=mean("attention_norm_sum", sampled),
+        attention_to_encoder_grad_norm_ratio_mean=mean(
+            "attention_to_encoder_sum", sampled),
+        evidence_aux_probe=probe_record,
+    )
+
+
 def module_diagnostics_record(model, arm, uses_attention, epoch, step,
-                              loss_values, gradient_state, val_loader, device):
-    """Collect Run6 monitoring values (never used for model selection)."""
+                              loss_values, gradient_state, fixed_batch,
+                              device, model_kind):
+    """Run6 monitoring record; fixed first val batch and one model only."""
+    image = fixed_batch[0]
     record = dict(
-        epoch=int(epoch), step=int(step), arm=arm,
+        schema="run6_module_diagnostics_v2",
+        epoch=int(epoch), step=int(step), arm=arm, model=model_kind,
+        fixed_batch=dict(
+            source="val_loader_first_batch", images=int(image.shape[0]),
+            recorded_model=model_kind),
         loss=dict(total=float(loss_values["total"]),
                   segmentation=float(loss_values["segmentation"]),
                   guide=float(loss_values["guide"]),
@@ -960,33 +1396,14 @@ def module_diagnostics_record(model, arm, uses_attention, epoch, step,
             bias=attention._biases().detach().float().cpu().tolist(),
             evidence_weights=(
                 attention.evidence_weights().detach().float().cpu().tolist()),
-            attention=attention.diagnostics(),
         )
-        record["prototype_geometry"] = prototype_geometry(
-            attention.prototypes)
-        image, _ = next(iter(val_loader))
-        image = image.to(device).float()
-        _, auxiliary = model(
-            image[:, :3], image[:, 3:], return_aux=True)
-        if "z0" in auxiliary and "evidence_mean" in auxiliary:
-            z0 = auxiliary["z0"].float()
-            evidence = auxiliary["evidence_mean"].float()
-            flat_z0 = z0.flatten()
-            flat_evidence = evidence.flatten()
-            corr = torch.corrcoef(torch.stack((flat_z0, flat_evidence)))
-            z0_std = float(z0.std(unbiased=False))
-            evidence_std = float(evidence.std(unbiased=False))
-            z0_binary = z0 > 0
-            primary_binary = (z0 + evidence) > 0
-            record["evidence_balance"] = dict(
-                z0_evidence_correlation=float(corr[0, 1]),
-                evidence_to_z0_std_ratio=float(
-                    evidence_std / (z0_std + 1e-12)),
-                flipped_pixel_fraction=float(
-                    (z0_binary != primary_binary).float().mean()),
-                evidence_abs_mean=float(evidence.abs().mean()),
-                evidence_mean=float(evidence.mean()),
-            )
+    paired = paired_evidence_statistics(
+        model, [fixed_batch], device, model_kind,
+        limit_batches=1, collect_attention=True)
+    record["attention"] = paired.pop("attention_diagnostics")
+    paired["scope"] = "fixed_val_batch"
+    record["paired_evidence"] = paired
+    record["prototype_geometry"] = prototype_geometry(attention.prototypes)
     return record
 
 
@@ -1005,9 +1422,10 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=2333)
     parser.add_argument("--attention-seed", type=int, default=2333)
     parser.add_argument("--guide-weight", type=float, default=0.1)
-    parser.add_argument("--evidence-weight", type=float, default=0.0,
+    parser.add_argument("--evidence-weight", type=float, default=None,
                         help="training-only BCE weight on raw evidence maps "
-                             "(effective only for ALL; default 0)")
+                             "(default 0.1 for ALL, 0 otherwise; explicit "
+                             "override for attention arms; WO_ATTN requires 0)")
     parser.add_argument("--deep-supervision-weights", type=float, nargs=4,
                         default=None,
                         help="z1/z2/z3/z4 weights; default per dataset recipe")
@@ -1029,9 +1447,14 @@ def main():
     dataset_config = DATA_PROTOCOL[dataset_name]
     if args.guide_weight <= 0:
         raise SystemExit("guide weight must be positive")
-    if (not math.isfinite(float(args.evidence_weight))
-            or float(args.evidence_weight) < 0.0):
-        raise SystemExit("evidence weight must be a finite non-negative number")
+    if args.evidence_weight is not None:
+        requested_evidence_weight = float(args.evidence_weight)
+        if (not math.isfinite(requested_evidence_weight)
+                or requested_evidence_weight < 0.0):
+            raise SystemExit(
+                "evidence weight must be a finite non-negative number")
+    else:
+        requested_evidence_weight = None
     encoder_lr_mult = (ENCODER_LR_MULT[dataset_name]
                        if args.encoder_lr_mult is None
                        else float(args.encoder_lr_mult))
@@ -1080,6 +1503,7 @@ def main():
     epochs = math.ceil(args.max_steps / len(train_loader))
     actual_steps = epochs * len(train_loader)
     augmentation_path = args.output_dir / "augmentation_report.json"
+    module_diagnostics_path = args.output_dir / "module_diagnostics.jsonl"
     augmentation_counts = empty_augmentation_counts()
     augmentation_report = None
 
@@ -1087,8 +1511,15 @@ def main():
     uses_attention = arm != "WO_ATTN"
     uses_joint = uses_attention
     active_guide_weight = args.guide_weight if uses_attention else 0.0
-    active_evidence_weight = (
-        float(args.evidence_weight) if arm == "ALL" else 0.0)
+    try:
+        module_config = build_module_config(arm, requested_evidence_weight)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    active_evidence_weight = float(module_config["evidence_weight"])
+    evidence_weight_source = module_config["evidence_weight_source"]
+    segmentation_objective = (
+        PLAIN_SEGMENTATION_OBJECTIVE if arm == "WO_ATTN"
+        else SEGMENTATION_OBJECTIVE)
     ds_keys = (MAIN_DS_WEIGHT_KEYS_FUSED if uses_attention
                else MAIN_DS_WEIGHT_KEYS_PLAIN)
     supervision_split = (
@@ -1102,7 +1533,6 @@ def main():
 
     model = CASANet(
         args.pretrained, arm=arm, attention_seed=args.attention_seed,
-        collect_diag=uses_attention,
     ).to(device)
     params = sum(p.numel() for p in model.parameters()) / 1e6
     optimizer = make_optimizer(model, encoder_lr_mult=encoder_lr_mult)
@@ -1115,14 +1545,16 @@ def main():
         selection_split=args.selection_split,
         guide_weight=args.guide_weight,
         active_guide_weight=active_guide_weight,
-        evidence_weight=args.evidence_weight,
+        evidence_weight=active_evidence_weight,
+        requested_evidence_weight=requested_evidence_weight,
+        evidence_weight_source=evidence_weight_source,
         active_evidence_weight=active_evidence_weight,
+        segmentation_objective=segmentation_objective,
         deep_supervision_weights=list(ds_weights),
         supervision_split=supervision_split,
         use_ema=use_ema, ema_decay=ema_decay,
         dataset=str(args.dataset_root), pretrained=args.pretrained,
     )
-    module_config = build_module_config(arm)
     ema_manifest = (
         dict(enabled=True, decay=ema_decay, start_step=EMA_START_STEP,
              applied_to="all floating parameters and buffers; integer buffers copy",
@@ -1157,13 +1589,13 @@ def main():
         deep_supervision_weights=list(ds_weights),
         deep_supervision_keys=list(ds_keys),
         supervision_split=supervision_split,
-        deep_supervision_objective=SEGMENTATION_OBJECTIVE,
+        deep_supervision_objective=segmentation_objective,
         guide_objective=GUIDE_OBJECTIVE if uses_attention else None,
         guide_weight=active_guide_weight,
         evidence_objective=(EVIDENCE_OBJECTIVE
                             if active_evidence_weight > 0 else None),
         evidence_weight=active_evidence_weight,
-        loss=dict(segmentation=SEGMENTATION_OBJECTIVE,
+        loss=dict(segmentation=segmentation_objective,
                   guide_weight=active_guide_weight,
                   evidence_weight=active_evidence_weight,
                   evidence_objective=(EVIDENCE_OBJECTIVE
@@ -1182,6 +1614,7 @@ def main():
     best_kind = None
     track_bests = {}
     previous_elapsed = 0.0
+    last_epoch_val_f1 = {"online": None, "ema": None}
     if args.resume:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         if checkpoint["manifest"].get("config") != config:
@@ -1210,9 +1643,16 @@ def main():
         best_weights = checkpoint["best_weights"]
         track_bests = restore_track_bests(
             checkpoint.get("track_bests"), best_kind, best_epoch, best_f1)
+        last_epoch_val_f1 = restore_last_epoch_val_f1(
+            checkpoint.get("last_epoch_val_f1"))
+        kept_diagnostics = reconcile_module_diagnostics(
+            module_diagnostics_path, start_epoch)
         print(f"[RESUME] epoch={start_epoch} step={step} best_f1={best_f1:.6f} "
-              f"track_bests={json.dumps(track_bests)}", flush=True)
+              f"track_bests={json.dumps(track_bests)} "
+              f"diagnostics_rows={kept_diagnostics}", flush=True)
     else:
+        if module_diagnostics_path.exists():
+            module_diagnostics_path.unlink()
         arch = dict(
             arch="CASA-DualStream", protocol=PROTOCOL,
             dataset_name=dataset_name, arm=arm,
@@ -1227,6 +1667,9 @@ def main():
             supervision_split=supervision_split,
             guide_weight=active_guide_weight,
             evidence_weight=active_evidence_weight,
+            requested_evidence_weight=requested_evidence_weight,
+            evidence_weight_source=evidence_weight_source,
+            segmentation_objective=segmentation_objective,
             evidence_objective=(EVIDENCE_OBJECTIVE
                                 if active_evidence_weight > 0 else None),
             use_ema=use_ema, ema_decay=ema_decay if use_ema else None,
@@ -1245,6 +1688,9 @@ def main():
         independent_test=args.selection_split == "val",
         test_primary_threshold=0.5,
         evidence_weight=active_evidence_weight,
+        requested_evidence_weight=requested_evidence_weight,
+        evidence_weight_source=evidence_weight_source,
+        segmentation_objective=segmentation_objective,
         evidence_objective=(EVIDENCE_OBJECTIVE
                             if active_evidence_weight > 0 else None),
         deep_supervision_weights=list(ds_weights),
@@ -1261,7 +1707,7 @@ def main():
     print(f"[DATASET] {dataset_name}", flush=True)
     print(f"[AUGMENTATION-CONFIG] {json.dumps(dataset_config)}", flush=True)
     print(f"[GUIDE-OBJECTIVE] {GUIDE_OBJECTIVE if uses_attention else 'none'}", flush=True)
-    print(f"[SEGMENTATION-OBJECTIVE] {SEGMENTATION_OBJECTIVE}", flush=True)
+    print(f"[SEGMENTATION-OBJECTIVE] {segmentation_objective}", flush=True)
     print(f"[SUPERVISION-SPLIT] {json.dumps(supervision_split)}", flush=True)
     print(f"[DEEP-SUPERVISION-WEIGHTS] {list(ds_weights)}", flush=True)
     print(f"[GUIDE-WEIGHT] {active_guide_weight}", flush=True)
@@ -1276,11 +1722,21 @@ def main():
           f"epochs={epochs} train_batches={len(train_loader)}", flush=True)
     started = time.time()
     torch.cuda.reset_peak_memory_stats() if device.type == "cuda" else None
+    encoder_parameters = [
+        parameter for name, parameter in model.named_parameters()
+        if name.startswith("encoder.")]
+    attention_parameters = [
+        parameter for name, parameter in model.named_parameters()
+        if name.startswith("attention.")]
     for epoch in range(start_epoch, epochs):
         model.train()
-        epoch_loss, segmentation_sum, guide_sum, evidence_sum = 0.0, 0.0, 0.0, 0.0
+        epoch_loss = _zero64(device)
+        segmentation_sum = _zero64(device)
+        guide_sum = _zero64(device)
+        evidence_sum = _zero64(device)
         tick = time.time()
-        last_gradient = {}
+        gradient_accumulator = (
+            _new_gradient_accumulator(device) if uses_attention else None)
         for (image, target, crop_tags, photo_tags,
              crop_before, crop_after) in train_loader:
             augmentation_counts["samples"] += len(crop_tags)
@@ -1297,37 +1753,73 @@ def main():
             update_learning_rate(optimizer, lr)
             optimizer.zero_grad(set_to_none=True)
             outputs, auxiliary = model(image[:, :3], image[:, 3:], return_aux=True)
-            if not all(torch.isfinite(x).all() for x in outputs):
-                raise FloatingPointError(f"non-finite prediction at step {step}")
             loss, segmentation_loss, guide_loss_value, evidence_loss_value = training_losses(
                 outputs, auxiliary, target, ds_weights,
                 guide_weight=active_guide_weight,
                 evidence_weight=active_evidence_weight)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"non-finite loss at step {step}")
+            next_step = step + 1
+            sample_now = (
+                next_step % GRADIENT_SAMPLE_INTERVAL == 0
+                or next_step == actual_steps)
+            probe_relations = None
+            if sample_now:
+                finite = all(
+                    bool(torch.isfinite(x.detach()).all()) for x in outputs)
+                finite = finite and all(
+                    bool(torch.isfinite(x.detach()).all())
+                    for x in (loss, segmentation_loss,
+                              guide_loss_value, evidence_loss_value))
+                if not finite:
+                    raise FloatingPointError(
+                        f"non-finite prediction or loss at step {next_step}")
+                if uses_attention and active_evidence_weight > 0:
+                    weighted_evidence = (
+                        float(active_evidence_weight) * evidence_loss_value)
+                    proto_ratio, proto_cosine = _gradient_relation(
+                        weighted_evidence, segmentation_loss,
+                        [model.attention.prototypes])
+                    proj_ratio, proj_cosine = _gradient_relation(
+                        weighted_evidence, segmentation_loss,
+                        [model.attention.proj_m.weight,
+                         model.attention.proj_d.weight])
+                    probe_relations = dict(
+                        proto_ratio=proto_ratio, proto_cosine=proto_cosine,
+                        proj_ratio=proj_ratio, proj_cosine=proj_cosine)
             loss.backward()
-            if uses_attention:
-                encoder_grad = parameter_grad_norm(model, "encoder.")
-                attention_grad = parameter_grad_norm(model, "attention.")
-                last_gradient = dict(
-                    encoder_norm=encoder_grad,
-                    attention_norm=attention_grad,
-                    attention_to_encoder=float(
-                        attention_grad / (encoder_grad + 1e-12)),
-                )
-            torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"),
-                                            error_if_nonfinite=True, foreach=True)
+            if uses_attention and sample_now and gradient_accumulator is not None:
+                encoder_norm = _square_grad_norm(encoder_parameters)
+                attention_norm = _square_grad_norm(attention_parameters)
+                if encoder_norm is not None and attention_norm is not None:
+                    gradient_accumulator["sampled_steps"] += 1
+                    if gradient_accumulator["first_step"] is None:
+                        gradient_accumulator["first_step"] = next_step
+                    gradient_accumulator["last_step"] = next_step
+                    gradient_accumulator["encoder_norm_sum"].add_(encoder_norm)
+                    gradient_accumulator["attention_norm_sum"].add_(
+                        attention_norm)
+                    gradient_accumulator["attention_to_encoder_sum"].add_(
+                        attention_norm / (encoder_norm + 1e-12))
+                    if probe_relations is not None:
+                        gradient_accumulator["probe_steps"] += 1
+                        gradient_accumulator["prototype_ratio_sum"].add_(
+                            probe_relations["proto_ratio"])
+                        gradient_accumulator["prototype_cosine_sum"].add_(
+                            probe_relations["proto_cosine"])
+                        gradient_accumulator["projection_ratio_sum"].add_(
+                            probe_relations["proj_ratio"])
+                        gradient_accumulator["projection_cosine_sum"].add_(
+                            probe_relations["proj_cosine"])
             optimizer.step()
-            step += 1
+            step = next_step
             if use_ema:
                 if step == EMA_START_STEP:
                     ema = ModelEMA(model, ema_decay)
                 elif step > EMA_START_STEP:
                     ema.update(model)
-            epoch_loss += float(loss.detach())
-            segmentation_sum += float(segmentation_loss.detach())
-            guide_sum += float(guide_loss_value.detach())
-            evidence_sum += float(evidence_loss_value.detach())
+            epoch_loss.add_(loss.detach().double())
+            segmentation_sum.add_(segmentation_loss.detach().double())
+            guide_sum.add_(guide_loss_value.detach().double())
+            evidence_sum.add_(evidence_loss_value.detach().double())
             if step % 100 == 0:
                 print(f"[TRAIN] step={step}/{actual_steps} loss={float(loss.detach()):.5f} "
                       f"seg={float(segmentation_loss.detach()):.5f} "
@@ -1335,26 +1827,29 @@ def main():
                       f"ev={float(evidence_loss_value.detach()):.5f} "
                       f"lr={lr:.8f} encoder_lr={lr * encoder_lr_mult:.8f}", flush=True)
         batches = len(train_loader)
-        print(f"[TRAIN-EPOCH] epoch={epoch} loss={epoch_loss / batches:.6f} "
-              f"segmentation={segmentation_sum / batches:.6f} "
-              f"guide={guide_sum / batches:.6f} "
-              f"evidence={evidence_sum / batches:.6f} "
+        epoch_loss_value = float((epoch_loss / batches).item())
+        segmentation_epoch = float((segmentation_sum / batches).item())
+        guide_epoch = float((guide_sum / batches).item())
+        evidence_epoch = float((evidence_sum / batches).item())
+        if not all(math.isfinite(value) for value in (
+                epoch_loss_value, segmentation_epoch, guide_epoch,
+                evidence_epoch)):
+            raise FloatingPointError(f"non-finite epoch loss at epoch {epoch}")
+        loss_values = dict(
+            total=epoch_loss_value, segmentation=segmentation_epoch,
+            guide=guide_epoch, evidence=evidence_epoch)
+        print(f"[TRAIN-EPOCH] epoch={epoch} loss={epoch_loss_value:.6f} "
+              f"segmentation={segmentation_epoch:.6f} "
+              f"guide={guide_epoch:.6f} "
+              f"evidence={evidence_epoch:.6f} "
               f"lr={lr:.8f} encoder_lr={lr * encoder_lr_mult:.8f}", flush=True)
-        augmentation_report = write_augmentation_report(
-            augmentation_path, augmentation_counts,
-            augmentation_counts["samples"], dataset_name)
-        print("[AUG-BRANCH] epoch={} scope={} samples={} crop={} crop_ratios={} "
-              "photo={} photo_ratios={} fg={}".format(
-                  epoch, augmentation_report["scope"],
-                  augmentation_report["counted_samples"],
-                  augmentation_report["crop_counts"],
-                  augmentation_report["crop_ratios"],
-                  augmentation_report["photo_counts"],
-                  augmentation_report["photo_ratios"],
-                  augmentation_report["crop_foreground"]),
-            flush=True)
+        gradient_state = (
+            finalize_gradient_state(
+                gradient_accumulator, active_evidence_weight)
+            if uses_attention else {})
         eval_loss, score, _ = evaluate(
             model, select_loader, device, loss_weights=ds_weights)
+        last_epoch_val_f1 = {"online": float(score["F1"]), "ema": None}
         print(f"Epoch {epoch}/{epochs} | Loss={eval_loss:.6f} | "
               f"Recall={score['recall']:.6f} | Precision={score['precision']:.6f} | "
               f"OA={score['OA']:.6f} | F1={score['F1']:.6f} | IoU={score['IoU']:.6f} | "
@@ -1370,6 +1865,7 @@ def main():
                   f"IoU={ema_score['IoU']:.6f} | "
                   f"Kappa={ema_score['Kappa']:.6f}", flush=True)
             candidates.append(("ema", ema_score))
+            last_epoch_val_f1["ema"] = float(ema_score["F1"])
         best_updated = False
         for kind, candidate_score in candidates:
             candidate_f1 = float(candidate_score["F1"])
@@ -1386,22 +1882,24 @@ def main():
               f"best_kind={best_kind} best_f1={best_f1:.6f} "
               f"updated={best_updated} "
               f"track_bests={json.dumps(track_bests)}", flush=True)
-        diagnostics = module_diagnostics_record(
-            model, arm, uses_attention, epoch, step,
-            dict(total=epoch_loss / batches,
-                 segmentation=segmentation_sum / batches,
-                 guide=guide_sum / batches,
-                 evidence=evidence_sum / batches),
-            last_gradient, val_loader, device)
-        with (args.output_dir / "module_diagnostics.jsonl").open(
-                "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(diagnostics) + "\n")
+        fixed_batch = next(iter(val_loader))
+        diagnostic_records = [module_diagnostics_record(
+            model, arm, uses_attention, epoch, step, loss_values,
+            gradient_state, fixed_batch, device, "online")]
+        if ema is not None:
+            diagnostic_records.append(module_diagnostics_record(
+                ema.module, arm, uses_attention, epoch, step, loss_values,
+                gradient_state, fixed_batch, device, "ema"))
+        with module_diagnostics_path.open("a", encoding="utf-8") as handle:
+            for record in diagnostic_records:
+                handle.write(json.dumps(record) + "\n")
         save_checkpoint(dict(
             epoch=epoch + 1, step=step, model=model.state_dict(),
             optimizer=optimizer.state_dict(),
             ema=ema.state_dict() if ema is not None else None,
             best_f1=best_f1, best_epoch=best_epoch, best_kind=best_kind,
             best_weights=best_weights, track_bests=copy.deepcopy(track_bests),
+            last_epoch_val_f1=dict(last_epoch_val_f1),
             manifest=manifest,
             rng_state=rng_state(),
             loader_rng_state=train_loader.generator.get_state(),
@@ -1410,6 +1908,19 @@ def main():
         ), checkpoint_path)
         if best_updated:
             save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
+        augmentation_report = write_augmentation_report(
+            augmentation_path, augmentation_counts,
+            augmentation_counts["samples"], dataset_name)
+        print("[AUG-BRANCH] epoch={} scope={} samples={} crop={} crop_ratios={} "
+              "photo={} photo_ratios={} fg={}".format(
+                  epoch, augmentation_report["scope"],
+                  augmentation_report["counted_samples"],
+                  augmentation_report["crop_counts"],
+                  augmentation_report["crop_ratios"],
+                  augmentation_report["photo_counts"],
+                  augmentation_report["photo_ratios"],
+                  augmentation_report["crop_foreground"]),
+            flush=True)
 
     if best_weights is None:
         best_weights = _state_copy(model)
@@ -1420,7 +1931,7 @@ def main():
             augmentation_path, augmentation_counts,
             augmentation_counts["samples"], dataset_name)
     model.load_state_dict(best_weights)
-    _, last_val_score, _ = evaluate(
+    _, selected_val_score, _ = evaluate(
         model, val_loader, device, loss_weights=ds_weights)
     image, _ = next(iter(val_loader))
     image = image[:1].to(device).float()
@@ -1428,6 +1939,12 @@ def main():
     difference, disagreement = deployment["max_diff"], deployment["binary_disagreement"]
     (args.output_dir / "deploy_check.json").write_text(
         json.dumps(deployment, indent=2), encoding="utf-8")
+    selected_val_f1 = float(selected_val_score["F1"])
+    selected_evidence = None
+    if uses_attention:
+        selected_evidence = paired_evidence_statistics(
+            model, val_loader, device, best_kind)
+        selected_evidence["scope"] = "full_val_loaded_best_weights"
     operating_point = ThresholdCounts()
     deploy_val_loss, deploy_val_score, _ = evaluate(
         deploy, val_loader, device, operating_point=operating_point,
@@ -1456,6 +1973,9 @@ def main():
         evidence_weight=active_evidence_weight,
         best_epoch=best_epoch, best_selection_source=best_kind,
         best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
+        selected_val_f1=selected_val_f1,
+        last_epoch_val_f1=dict(last_epoch_val_f1),
+        selected_evidence=selected_evidence,
         validation=validation_curve,
         validation_loss=deploy_val_loss, validation_metrics=deploy_val_score,
         test=dict(threshold=0.5, loss=test_loss, metrics=score),
@@ -1463,6 +1983,9 @@ def main():
     evaluation_manifest.update(dict(
         best_selection_source=best_kind, best_epoch=best_epoch,
         best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
+        selected_val_f1=selected_val_f1,
+        last_epoch_val_f1=dict(last_epoch_val_f1),
+        selected_evidence=selected_evidence,
         evidence_weight=active_evidence_weight,
         validation_workpoint=dict(best=validation_curve["best"],
                                   default=validation_curve["default"],
@@ -1487,7 +2010,9 @@ def main():
         selection_split=args.selection_split,
         independent_test=args.selection_split == "val",
         best_selection_f1=best_f1, track_bests=copy.deepcopy(track_bests),
-        last_val_f1=last_val_score["F1"],
+        selected_val_f1=selected_val_f1,
+        last_epoch_val_f1=dict(last_epoch_val_f1),
+        selected_evidence=selected_evidence,
         test_primary_threshold=0.5,
         metrics=score, optimizer_steps=step, test_loss=test_loss,
         total_params_m=params, deploy_params_m=deploy_params,

@@ -1,12 +1,16 @@
-"""Run6 preflight: runtime snapshot, CPU audit/tests, one-step smoke, fold checks."""
+"""Run6 preflight: runtime snapshot, audit/tests, data smoke, fold checks."""
 import argparse
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import cv2
+import numpy as np
 
 import config as C
 
@@ -27,7 +31,9 @@ sys.path.insert(0, str(MODELS))
 
 from model.casa_net import CASANet  # noqa: E402
 from train_CASA import (  # noqa: E402
-    ModelEMA, make_optimizer, training_losses, verify_deployment,
+    CROP_BRANCH_KEYS, DEEP_SUPERVISION_WEIGHTS, ENCODER_LR_MULT,
+    PHOTO_BRANCH_KEYS, ModelEMA, evaluate_test_once, make_loader,
+    make_optimizer, training_losses, verify_deployment,
 )
 
 
@@ -144,21 +150,159 @@ def run_local_tests():
         print(f"[PREPARE] test {name} passed")
 
 
-def smoke(arm, device_name="cpu"):
+SPLITS = ("train", "val", "test")
+
+
+def _layout_ok(root):
+    if not all((root / folder).is_dir() for folder in ("A", "B", "label")):
+        return False
+    for split in SPLITS:
+        path = root / "list" / f"{split}.txt"
+        if not path.is_file() or not path.read_text(encoding="utf-8").strip():
+            return False
+    return True
+
+
+def _write_fixture(root, dataset_name):
+    """Write a tiny A/B/label/list fixture in the official on-disk layout."""
+    if root.exists():
+        shutil.rmtree(root)
+    for folder in ("A", "B", "label", "list"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    rng = np.random.RandomState(C.SEED)
+    for split_index, split in enumerate(SPLITS):
+        names = []
+        for index in range(2):
+            name = f"{split}_{index}.png"
+            first = rng.randint(0, 256, (256, 256, 3), dtype=np.uint8)
+            second = rng.randint(0, 256, (256, 256, 3), dtype=np.uint8)
+            target = np.zeros((256, 256), dtype=np.uint8)
+            target[48 + 16 * index:112 + 16 * index, 32:96 + 32 * index] = 255
+            if index == 1:
+                second[:] = first
+                second[112:176, 96:160] = 220
+                target[:, :] = 0
+                target[112:176, 96:160] = 255
+            cv2.imwrite(str(root / "A" / name), cv2.cvtColor(first, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(root / "B" / name), cv2.cvtColor(second, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(root / "label" / name), target)
+            names.append(name)
+        (root / "list" / f"{split}.txt").write_text(
+            "\n".join(names) + "\n", encoding="utf-8")
+    print(f"[PREPARE] synthetic fixture written for local wiring check: "
+          f"{dataset_name} -> {root}")
+
+
+def _dataset_root(dataset_name, allow_synthetic):
+    root = C.DATA / dataset_name
+    if _layout_ok(root):
+        return root, "real", _layout_summary(root, dataset_name, "real")
+    if not allow_synthetic:
+        raise SystemExit(
+            f"real dataset is missing or incomplete: {root} "
+            "(expected A/, B/, label/ and non-empty list/{train,val,test}.txt); "
+            "for local CPU wiring validation only, pass --allow-synthetic-data")
+    fixture = C.ROOT / "preflight_fixture" / dataset_name
+    _write_fixture(fixture, dataset_name)
+    if not _layout_ok(fixture):
+        raise SystemExit(f"failed to build fixture dataset: {fixture}")
+    return fixture, "synthetic_fixture", _layout_summary(
+        fixture, dataset_name, "synthetic_fixture")
+
+
+def _layout_summary(root, dataset_name, source):
+    counts = {}
+    files_checked = 0
+    for split in SPLITS:
+        names = [
+            line.strip() for line in
+            (root / "list" / f"{split}.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+        if not names:
+            raise SystemExit(f"empty split list: {root / 'list' / (split + '.txt')}")
+        checked = sorted({names[0], names[-1], names[len(names) // 2]})
+        for name in checked:
+            for folder in ("A", "B", "label"):
+                path = root / folder / name
+                if not path.is_file():
+                    raise SystemExit(f"missing dataset file: {path}")
+                files_checked += 1
+        counts[split] = len(names)
+    return dict(root=str(root), dataset=dataset_name, source=source,
+                samples=counts, files_checked=files_checked)
+
+
+def load_data_batches(dataset_name, root, source, device_name):
+    """Load the first real/fixture batch of each split without full epochs."""
+    batch_size = 2
+    random.seed(C.SEED)
+    np.random.seed(C.SEED)
+    torch.manual_seed(C.SEED)
+    train_loader = make_loader(
+        root, "train", batch_size=batch_size, workers=0, seed=C.SEED,
+        dataset_name=dataset_name, track_branches=True)
+    val_loader = make_loader(
+        root, "val", batch_size=batch_size, workers=0, seed=C.SEED + 1,
+        dataset_name=dataset_name, track_branches=False)
+    test_loader = make_loader(
+        root, "test", batch_size=batch_size, workers=0, seed=C.SEED + 2,
+        dataset_name=dataset_name, track_branches=False)
+    train_batch = next(iter(train_loader))
+    val_batch = next(iter(val_loader))
+    test_batch = next(iter(test_loader))
+    images, target, crop_tags, photo_tags, before_fg, after_fg = train_batch
+    if images.shape[1:] != (6, 256, 256) or target.shape[1:] != (1, 256, 256):
+        raise SystemExit(
+            f"unexpected data shapes for {dataset_name}: "
+            f"image={tuple(images.shape)} target={tuple(target.shape)}")
+    if not set(crop_tags) <= set(CROP_BRANCH_KEYS):
+        raise SystemExit(f"unknown crop branch tags: {crop_tags}")
+    if not set(photo_tags) <= set(PHOTO_BRANCH_KEYS):
+        raise SystemExit(f"unknown photo branch tags: {photo_tags}")
+    dataset = train_loader.dataset
+    if sum(dataset.crop_branch.counts.values()) != len(crop_tags):
+        raise SystemExit(f"crop branch count mismatch for {dataset_name}")
+    if sum(dataset.photo_branch.counts.values()) != len(photo_tags):
+        raise SystemExit(f"photo branch count mismatch for {dataset_name}")
+    report = dict(
+        dataset=dataset_name, source=source, batch_size=batch_size,
+        device=device_name,
+        first_batch=dict(
+            images=list(images.shape), target=list(target.shape),
+            crop_tags=list(crop_tags), photo_tags=list(photo_tags),
+            crop_branch_counts=dict(dataset.crop_branch.counts),
+            photo_branch_counts=dict(dataset.photo_branch.counts),
+            crop_before_fg=[float(x) for x in before_fg.tolist()],
+            crop_after_fg=[float(x) for x in after_fg.tolist()]))
+    return dict(train=train_batch, val=val_batch, test=test_batch,
+                loaders=dict(train=train_loader, val=val_loader, test=test_loader),
+                report=report)
+
+
+def _one_batch(loader):
+    for batch in loader:
+        return batch
+    raise RuntimeError("loader produced no batches")
+
+
+def smoke(arm, dataset_name, batch, device_name="cpu"):
+    """One real/fixture-data training step with the formal job configuration."""
     device = torch.device(device_name)
     spec = C.ARMS[arm]
     torch.manual_seed(C.seed_for(arm))
     model = CASANet(None, arm=arm, attention_seed=C.seed_for(arm)).to(device).train()
-    optimizer = make_optimizer(model)
-    a = torch.randn(2, 3, 256, 256, device=device)
-    b = torch.randn(2, 3, 256, 256, device=device)
-    target = (torch.rand(2, 1, 256, 256, device=device) > 0.9).float()
-    logits, auxiliary = model(a, b, return_aux=True)
+    encoder_lr_mult = float(ENCODER_LR_MULT[dataset_name])
+    optimizer = make_optimizer(model, encoder_lr_mult=encoder_lr_mult)
+    _image, _target, _crop_tags, _photo_tags, _before, _after = batch
+    images = _image.to(device).float()
+    target = _target.to(device).float()
+    logits, auxiliary = model(images[:, :3], images[:, 3:], return_aux=True)
     attention_on = model.attention is not None
     guide_weight = C.GUIDE_WEIGHT if attention_on else 0.0
     evidence_weight = C.evidence_weight(arm)
+    deep_weights = list(DEEP_SUPERVISION_WEIGHTS[dataset_name])
     loss, primary, guide_loss, evidence_loss_value = training_losses(
-        logits, auxiliary, target, [1.5, 1.0, 1.0, 0.5],
+        logits, auxiliary, target, deep_weights,
         guide_weight=guide_weight, evidence_weight=evidence_weight)
     loss.backward()
     optimizer.step()
@@ -171,6 +315,8 @@ def smoke(arm, device_name="cpu"):
     payload = dict(arm=arm, dualstream=spec["dualstream"], mccd=spec["mccd"],
                    attention=spec["attention"], attention_mode=spec["attention_mode"],
                    joint=spec["joint"], tied=spec["tied"], seed=C.seed_for(arm),
+                   dataset=dataset_name, encoder_lr_mult=encoder_lr_mult,
+                   deep_supervision_weights=deep_weights,
                    device=device_name, optimizer_steps=1, loss=float(loss.detach()),
                    primary_loss=float(primary.detach()),
                    guide_loss=float(guide_loss.detach()),
@@ -181,16 +327,46 @@ def smoke(arm, device_name="cpu"):
                    trainable_params=count(model), deploy_params=count(deploy))
     assert payload["trainable_params"] == C.TRAINABLE_PARAMS[arm], payload
     assert payload["deploy_params"] == C.DEPLOY_PARAMS[arm], payload
-    print(f"[PREPARE] smoke {arm} on {device_name}: loss={loss.item():.4f} "
+    print(f"[PREPARE] smoke {arm}/{dataset_name} on {device_name}: loss={loss.item():.4f} "
           f"ev={evidence_loss_value.item():.4f} "
           f"params={count(model)}/{count(deploy)}")
-    del model, deploy, ema, a, b, target, logits, auxiliary
+    del model, deploy, ema, images, target, logits, auxiliary
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return payload
 
 
-def fold_on_device(device_name):
+def evaluate_smoke(dataset_name, test_loader, device_name):
+    device = torch.device(device_name)
+    torch.manual_seed(C.seed_for("ALL"))
+    model = CASANet(None, arm="ALL", attention_seed=C.seed_for("ALL")).to(device).eval()
+    loss, score, rows = evaluate_test_once(
+        model, _one_batch_wrapper(test_loader), device,
+        loss_weights=list(DEEP_SUPERVISION_WEIGHTS[dataset_name]))
+    if not rows or not torch.isfinite(torch.tensor(loss)):
+        raise SystemExit(f"evaluation smoke failed for {dataset_name}")
+    row = dict(dataset=dataset_name, loss=float(loss), rows=len(rows),
+               per_image_tp_fn=[[int(item[1]), int(item[2]), int(item[3])]
+                                for item in rows],
+               f1=float(score["F1"]), precision=float(score["precision"]),
+               recall=float(score["recall"]))
+    del model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return row
+
+
+def _one_batch_wrapper(loader):
+    """Feed only one batch to evaluate_test_once for bounded preflight time."""
+    class _FirstBatch:
+        def __iter__(self):
+            for batch in loader:
+                yield batch
+                break
+    return _FirstBatch()
+
+
+def fold_on_device(device_name, image_batch):
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("requested CUDA folding but no device is visible")
@@ -198,7 +374,7 @@ def fold_on_device(device_name):
     for arm in C.ARM_ORDER:
         torch.manual_seed(C.seed_for(arm))
         model = CASANet(None, arm=arm, attention_seed=C.seed_for(arm)).to(device).eval()
-        image = torch.randn(2, 6, 256, 256, device=device)
+        image = image_batch.to(device).float()
         # Reuse the training-time verification path so preflight and the
         # end-of-training check share strict FP32 settings and report schema.
         folded, verification = verify_deployment(model, image)
@@ -233,6 +409,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fold-device", default=os.environ.get("DUAL_FOLD_DEVICE", "cpu"))
     parser.add_argument("--smoke-device", default=None)
+    parser.add_argument("--allow-synthetic-data", action="store_true",
+                        help="local CPU wiring check only; never enables server-ready readiness")
     parser.add_argument("--skip-runtime", action="store_true")
     args = parser.parse_args()
     smoke_device = args.smoke_device or args.fold_device
@@ -242,8 +420,30 @@ def main():
         build_runtime()
     subprocess.run([sys.executable, str(C.SCRIPTS / "validate.py")], check=True)
     run_local_tests()
-    results = [smoke(arm, smoke_device) for arm in C.ARM_ORDER]
-    folds = fold_on_device(args.fold_device)
+    datasets = []
+    loaded = {}
+    for dataset_name in C.DATASETS:
+        root, source, layout = _dataset_root(dataset_name, args.allow_synthetic_data)
+        batch_pack = load_data_batches(dataset_name, root, source, smoke_device)
+        datasets.append(dict(layout=layout, smoke=batch_pack["report"]))
+        loaded[dataset_name] = batch_pack
+    results = [
+        smoke(arm, dataset_name, loaded[dataset_name]["train"], smoke_device)
+        for arm in C.ARM_ORDER for dataset_name in C.DATASETS]
+    evaluations = [
+        evaluate_smoke(dataset_name, loaded[dataset_name]["loaders"]["test"],
+                       smoke_device)
+        for dataset_name in C.DATASETS]
+    first_dataset = C.DATASETS[0]
+    fold_image = loaded[first_dataset]["test"][0]
+    folds = fold_on_device(args.fold_device, fold_image)
+    real_data_checked = all(
+        item["layout"]["source"] == "real" for item in datasets)
+    per_image_checked = all(
+        item["rows"] > 0
+        and len(item["per_image_tp_fn"]) == item["rows"]
+        and all(len(row) == 3 for row in item["per_image_tp_fn"])
+        for item in evaluations)
     total = gpu_total_mib()
     schedule = dict(
         protocol=C.PROTOCOL, slots_per_gpu=C.SLOTS, free_headroom_mib=C.HEADROOM,
@@ -264,14 +464,21 @@ def main():
         datasets=list(C.DATASETS), jobs=[f"{arm}/{dataset}" for arm, dataset in C.experiments()],
         attention_seed=C.seed_for("ALL"),
         smoke=results, smoke_device=smoke_device,
+        data_smoke=datasets, evaluation_smoke=evaluations,
+        real_data_checked=real_data_checked,
+        allow_synthetic_data=bool(args.allow_synthetic_data),
+        jobs_checked=[f"{arm}/{dataset}" for arm, dataset in C.experiments()],
         accelerated_folding=folds, fold_device=args.fold_device,
         evidence_weight={arm: C.evidence_weight(arm) for arm in C.ARM_ORDER},
-        per_image_metrics=True, noop_guards=True, gradient_checks=True,
+        per_image_metrics=per_image_checked,
+        noop_guards=True, gradient_checks=True,
         trainable_params={arm: C.TRAINABLE_PARAMS[arm] for arm in C.ARM_ORDER},
         deploy_params={arm: C.DEPLOY_PARAMS[arm] for arm in C.ARM_ORDER})
     write(C.ROOT / "readiness.json", readiness)
-    print(f"[READY] CASA-DualStream Run6 audit and smoke tests passed: "
-          f"{len(results)} arms, {len(C.experiments())} jobs on GPUs {C.GPUS}")
+    level = "SERVER-READY" if real_data_checked else "LOCAL-ONLY(synthetic fixture)"
+    print(f"[READY-{level}] CASA-DualStream Run6 preflight passed: "
+          f"{len(results)} jobs ({len(C.ARM_ORDER)} arms x {len(C.DATASETS)} datasets), "
+          f"real_data_checked={real_data_checked}, GPUs {C.GPUS}")
 
 
 if __name__ == "__main__":

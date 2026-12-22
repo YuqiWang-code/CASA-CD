@@ -51,8 +51,12 @@ from train_CASA import (
     learning_rate,
     loss_function,
     make_optimizer,
+    module_diagnostics_record,
+    read_augmentation_report,
     read_checkpoint_elapsed,
+    reconcile_module_diagnostics,
     restore_resume_augmentation_counts,
+    restore_last_epoch_val_f1,
     restore_track_bests,
     prototype_geometry,
     resolve_dataset_name,
@@ -62,6 +66,8 @@ from train_CASA import (
     update_track_best,
     update_learning_rate,
     verify_deployment,
+    build_parser,
+    paired_evidence_statistics,
     write_augmentation_report,
 )
 
@@ -254,7 +260,7 @@ def test_hyperbolic_attention_geometry_and_function():
         assert torch.allclose(
             module._query_radii(), torch.ones(4, 2))
         norms = module.prototypes.detach().norm(dim=-1)
-        assert not torch.allclose(norms, torch.ones_like(norms), atol=1e-3)
+        assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
         assert 0.20 < float(module.prototypes.detach().std()) < 0.30
         assert (module.match_log_scale is not None) == (
             arm in ("R6_MATCH", "R6_SCALE", "ALL"))
@@ -349,7 +355,8 @@ def test_hyperbolic_attention_geometry_and_function():
         for key in ("attention_entropy", "neutral_probability",
                     "positive_probability", "negative_probability",
                     "evidence_abs_mean", "evidence_std", "evidence_mean",
-                    "prototype_count", "arm"):
+                    "conditional_entropy", "content_probability",
+                    "content_balance", "prototype_count", "arm"):
             assert key in diag
         assert diag["prototype_count"] == 24 and diag["arm"] == arm
         assert len(diag["attention_entropy"]) == 4
@@ -357,6 +364,22 @@ def test_hyperbolic_attention_geometry_and_function():
         assert len(diag["evidence_mean"]) == 4
         assert all(math.isfinite(v) for v in diag["evidence_mean"])
         assert all(0.0 < v < 1.0 for v in diag["neutral_probability"])
+        assert len(diag["conditional_entropy"]) == 4
+        assert all(0.0 <= v <= math.log(2 * module.groups) + 1e-6
+                   for v in diag["conditional_entropy"])
+        assert len(diag["content_probability"]) == 4
+        assert all(0.0 <= v <= 1.0 for v in diag["content_probability"])
+        for index in range(4):
+            assert math.isclose(
+                diag["content_probability"][index],
+                diag["positive_probability"][index]
+                + diag["negative_probability"][index],
+                rel_tol=1e-6, abs_tol=1e-7)
+            assert math.isclose(
+                diag["content_balance"][index],
+                diag["positive_probability"][index]
+                - diag["negative_probability"][index],
+                rel_tol=1e-6, abs_tol=1e-7)
     # All arms share the same initial geometry and neutral closed-form readout.
     for arm in ("R6_MATCH", "R6_SCALE", "ALL"):
         assert all(torch.allclose(a, b, atol=1e-6)
@@ -937,6 +960,28 @@ def test_run6_dataset_recipes_and_training_helpers():
             arm in ("R6_SCALE", "ALL"))
         assert config["attention"]["evidence_weight"] == (
             0.1 if arm == "ALL" else 0.0)
+        assert config["attention"]["evidence_average"] == (
+            "E=sum_s w_s*Up_bilinear(e_s); "
+            "equal 1/4 weights on R6_QNORM/R6_MATCH")
+        assert config["attention"]["fusion"] == "z=z0+E; no centering, no detach"
+        assert config["attention"]["prototype_init"].startswith(
+            "Run5-style one-time unit-length initialization")
+        readout = config["attention"]["readout"]
+        if arm in ("R6_MATCH", "R6_SCALE", "ALL"):
+            assert "a_g^pm=exp(bias_s-beta_s*c_g^pm)" in readout
+            assert "exp(-c_g^pm)" not in readout.replace(
+                "exp(bias_s-beta_s*c_g^pm)", "")
+            assert ("beta_s=exp(clamp(match_log_scale_s,-ln4,ln4))"
+                    in config["attention"]["matching"])
+            assert ("bias_s=2*tanh(match_bias_s/2)"
+                    in config["attention"]["matching"])
+        else:
+            assert "a_g^pm=exp(-c_g^pm)" in readout
+            assert "fixed beta_s=1, bias_s=0" in config["attention"]["matching"]
+        if arm in ("R6_SCALE", "ALL"):
+            assert "w_s=softmax(scale_logits_s), init logits=0" in readout
+        else:
+            assert "fixed scale weights 1/4" in readout
         assert config["evidence_objective"] == (
             "evidence_bce_mean_four_upsampled_scales"
             if arm == "ALL" else None)
@@ -960,6 +1005,46 @@ def test_run6_dataset_recipes_and_training_helpers():
     plain = build_module_config("WO_ATTN")
     assert plain["attention"] is None and plain["guide_objective"] is None
     assert plain["evidence_objective"] is None
+    assert plain["requested_evidence_weight"] == 0.0
+    assert plain["evidence_weight_source"] == "arm_default"
+    default_all = build_module_config("ALL")
+    assert default_all["requested_evidence_weight"] == 0.1
+    assert default_all["evidence_weight"] == 0.1
+    assert default_all["evidence_weight_source"] == "arm_default"
+    assert default_all["attention"]["evidence_weight"] == 0.1
+    assert "0.1 * mean_s" in default_all["objective"]["evidence"]
+    explicit_scale = build_module_config("R6_SCALE", 0.25)
+    assert explicit_scale["requested_evidence_weight"] == 0.25
+    assert explicit_scale["evidence_weight"] == 0.25
+    assert explicit_scale["evidence_weight_source"] == "explicit"
+    assert explicit_scale["attention"]["evidence_weight"] == 0.25
+    assert "0.25 * mean_s" in explicit_scale["objective"]["evidence"]
+    explicit_zero = build_module_config("ALL", 0.0)
+    assert explicit_zero["requested_evidence_weight"] == 0.0
+    assert explicit_zero["evidence_weight"] == 0.0
+    assert explicit_zero["evidence_weight_source"] == "explicit"
+    assert explicit_zero["evidence_objective"] is None
+    assert explicit_zero["attention"]["evidence_weight"] == 0.0
+    for invalid_arm, invalid_weight in (
+            ("WO_ATTN", 0.1), ("WO_ATTN", 0.0001),
+            ("ALL", -0.1), ("ALL", float("nan")),
+            ("R6_MATCH", float("inf"))):
+        try:
+            build_module_config(invalid_arm, invalid_weight)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"invalid evidence weight accepted: {invalid_arm} {invalid_weight}")
+    parser = build_parser()
+    parsed = parser.parse_args([
+        "--dataset-root", "/data/LEVIR-CD-256",
+        "--output-dir", "out", "--checkpoint-dir", "ckpt",
+        "--pretrained", "weights.pth", "--arm", "ALL",
+    ])
+    assert parsed.evidence_weight is None
+    assert build_module_config(parsed.arm, parsed.evidence_weight)[
+        "evidence_weight"] == 0.1
     for arm in ARMS:
         config_text = json.dumps(build_module_config(arm)).lower()
         assert "calibration_decision" not in config_text
@@ -1060,16 +1145,209 @@ def test_track_best_selection_and_resume_report_validation():
             checkpoint, report_path, "LEVIR-CD-256") == expected_counts
         assert restore_resume_augmentation_counts(
             checkpoint, Path(tmp) / "missing.json", "LEVIR-CD-256") == expected_counts
-        mismatched = serialized_counts
-        mismatched["crop"]["hit"] = 3
-        mismatched["crop"]["original"] = 1
+        # A report written at N+1 (or from an interrupted validation) is
+        # derived output and must be rebuilt from the N-epoch checkpoint.
+        later_counts = copy.deepcopy(counts)
+        later_counts["samples"] += 4
+        later_counts["crop"]["hit"] += 2
+        later_counts["crop"]["original"] += 2
+        later_counts["photo"]["shared"] += 2
+        later_counts["photo"]["none"] += 2
+        write_augmentation_report(
+            report_path, later_counts, later_counts["samples"],
+            "LEVIR-CD-256")
+        restored = restore_resume_augmentation_counts(
+            checkpoint, report_path, "LEVIR-CD-256")
+        assert restored == expected_counts
+        assert read_augmentation_report(
+            report_path, "LEVIR-CD-256") == expected_counts
+        mismatched = copy.deepcopy(serialized_counts)
+        mismatched["samples"] += 1
         try:
             restore_resume_augmentation_counts(
                 {"augmentation_counts": mismatched}, report_path, "LEVIR-CD-256")
         except RuntimeError as error:
-            assert "does not match checkpoint" in str(error)
+            assert "invalid augmentation_counts in checkpoint" in str(error)
         else:
-            raise AssertionError("mismatched augmentation report accepted")
+            raise AssertionError("invalid checkpoint counts accepted")
+
+
+def test_run6_review_regressions():
+    torch.set_num_threads(4)
+    assert restore_last_epoch_val_f1(None) == {"online": None, "ema": None}
+    assert restore_last_epoch_val_f1(
+        {"online": 0.75, "ema": None}) == {"online": 0.75, "ema": None}
+    assert restore_last_epoch_val_f1(
+        {"online": 0.0, "ema": 1.0}) == {"online": 0.0, "ema": 1.0}
+    for bad in (
+            [], "online", {"unknown": 0.5}, {"online": True},
+            {"online": float("nan")}, {"ema": 1.1}, {"ema": -0.1},
+            {"online": object()}):
+        try:
+            restore_last_epoch_val_f1(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"invalid last_epoch_val_f1 accepted: {bad!r}")
+
+    # Non-uniform learned scale weights: compare final z, raw training target
+    # and deploy-folded output against explicit formulas after a real step.
+    torch.manual_seed(37)
+    device = torch.device("cpu")
+    a = torch.randn(1, 3, 64, 64)
+    b = torch.randn(1, 3, 64, 64)
+    target = torch.randint(0, 2, (1, 1, 64, 64)).float()
+    if float(target.mean()) < 0.1:
+        target[0, 0, :16, :16] = 1.0
+    model = CASANet(None, arm="R6_SCALE").train()
+    with torch.no_grad():
+        model.attention.scale_logits.copy_(
+            torch.tensor([-1.4, 0.3, 1.8, 0.1]))
+    optimizer = make_optimizer(model, encoder_lr_mult=0.5)
+    ds_weights = DEEP_SUPERVISION_WEIGHTS["LEVIR-CD-256"]
+    optimizer.zero_grad(set_to_none=True)
+    logits_train, aux_train = model(a, b, return_aux=True)
+    total, segmentation, _, evidence_zero = training_losses(
+        logits_train, aux_train, target, ds_weights,
+        guide_weight=0.1, evidence_weight=0.0)
+    manual_segmentation = ds_weights[0] * (
+        0.8 * binary_segmentation_loss(logits_train[0], target)
+        + 0.2 * binary_segmentation_loss(aux_train["z0"], target))
+    manual_segmentation += sum(
+        weight * binary_segmentation_loss(logit, target)
+        for logit, weight in zip(logits_train[1:], ds_weights[1:]))
+    assert torch.allclose(segmentation, manual_segmentation, atol=1e-6)
+    assert float(evidence_zero) == 0.0
+    total.backward()
+    for name in ("scale_logits", "match_log_scale", "match_bias",
+                 "prototypes", "query_log_radius"):
+        parameter = dict(model.named_parameters())[f"attention.{name}"]
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name
+        assert float(parameter.grad.abs().sum()) > 0.0, name
+    optimizer.step()
+    model.eval()
+    with torch.no_grad():
+        logits, auxiliary = model(a, b, return_aux=True)
+        probabilities = model(a, b, return_aux=False)
+        weights = auxiliary["evidence_weights"]
+        assert weights.shape == (4,)
+        assert float((weights.max() - weights.min()).detach()) > 0.05
+        assert torch.allclose(
+            weights, torch.softmax(model.attention.scale_logits.detach().float(), 0),
+            atol=1e-7)
+        manual_evidence = sum(
+            weights[index] * F.interpolate(
+                evidence, size=a.shape[-2:], mode="bilinear",
+                align_corners=False)
+            for index, evidence in enumerate(auxiliary["evidence_logits"]))
+        manual_z = auxiliary["z0"].float() + manual_evidence
+        assert torch.allclose(auxiliary["evidence_mean"], manual_evidence, atol=1e-6)
+        assert torch.allclose(logits[0], manual_z, atol=1e-6)
+        assert torch.allclose(probabilities[0], torch.sigmoid(manual_z), atol=1e-6)
+        deploy = copy.deepcopy(model).eval().switch_to_deploy()
+        deploy_logits, deploy_aux = deploy(a, b, return_aux=True)
+        deploy_weights = torch.softmax(
+            deploy.attention.scale_logits.detach().float(), 0)
+        manual_deploy_evidence = sum(
+            deploy_weights[index] * F.interpolate(
+                evidence, size=a.shape[-2:], mode="bilinear",
+                align_corners=False)
+            for index, evidence in enumerate(deploy_aux["evidence_logits"]))
+        manual_deploy_z = deploy_aux["z0"].float() + manual_deploy_evidence
+        assert torch.allclose(deploy_aux["evidence_mean"],
+                              manual_deploy_evidence, atol=1e-6)
+        assert torch.allclose(deploy_logits[0], manual_deploy_z, atol=1e-6)
+        deploy_probability = deploy(a, b, return_aux=False)[0]
+        assert torch.allclose(deploy_probability,
+                              torch.sigmoid(manual_deploy_z), atol=1e-6)
+        assert float((deploy_probability - probabilities[0]).abs().max()) < 2e-4
+        assert deploy.attention.guide is None
+        del deploy
+    del model, optimizer
+
+    # Paired diagnostics must use the fixed validation batch and one model.
+    torch.manual_seed(53)
+    diagnostics_model = CASANet(None, arm="ALL").train()
+    stale_image = torch.randn(1, 6, 64, 64)
+    with torch.no_grad():
+        diagnostics_model(
+            stale_image[:, :3], stale_image[:, 3:], return_aux=True)
+    fixed_images = torch.randn(2, 6, 64, 64)
+    fixed_target = torch.randint(0, 2, (2, 1, 64, 64)).float()
+    fixed_images[:, :3, :16, :16] = 1.0
+    fixed_batch = (fixed_images, fixed_target)
+    was_training = diagnostics_model.training
+    was_collect = diagnostics_model.attention.collect_diag
+    record = module_diagnostics_record(
+        diagnostics_model, "ALL", True, epoch=3, step=120,
+        loss_values=dict(total=1.0, segmentation=0.7, guide=0.1, evidence=0.2),
+        gradient_state={"unit_test": True}, fixed_batch=fixed_batch,
+        device=device, model_kind="online")
+    assert record["schema"] == "run6_module_diagnostics_v2"
+    assert record["fixed_batch"] == {
+        "source": "val_loader_first_batch", "images": 2,
+        "recorded_model": "online"}
+    paired = record["paired_evidence"]
+    assert paired["scope"] == "fixed_val_batch"
+    assert paired["model"] == "online" and paired["images"] == 2
+    assert paired["batches"] == 1
+    assert sum(paired["z0_counts"].values()) == paired["pixels"]
+    assert sum(paired["fused_counts"].values()) == paired["pixels"]
+    for key in ("tn", "tp", "fused_tn", "fused_tp"):
+        value = paired["image_mean_counts"][key]
+        assert (math.isfinite(value) and 0.0 <= value
+                <= paired["pixels"] / paired["images"])
+    assert diagnostics_model.training is was_training
+    assert diagnostics_model.attention.collect_diag is was_collect
+    fresh = paired_evidence_statistics(
+        diagnostics_model, [fixed_batch], device, "online",
+        limit_batches=1, collect_attention=True)
+    record_attention = record["attention"]
+    fresh_attention = fresh["attention_diagnostics"]
+    for key in ("attention_entropy", "conditional_entropy",
+                "content_probability", "content_balance",
+                "evidence_mean", "neutral_probability"):
+        left = torch.tensor(record_attention[key], dtype=torch.float64)
+        right = torch.tensor(fresh_attention[key], dtype=torch.float64)
+        assert left.shape == right.shape
+        assert torch.allclose(left, right, atol=1e-7, rtol=1e-7), key
+    assert diagnostics_model.training is was_training
+    assert diagnostics_model.attention.collect_diag is was_collect
+    del diagnostics_model
+
+    # Interrupted diagnostics appends are reconciled against the committed
+    # checkpoint epoch: partial rows and post-checkpoint epochs are dropped,
+    # while duplicate online/EMA rows keep the last complete payload.
+    with tempfile.TemporaryDirectory() as temp_dir:
+        diagnostics_path = Path(temp_dir) / "module_diagnostics.jsonl"
+        rows = [
+            json.dumps({"epoch": 1, "step": 10, "model": "online", "v": 1}),
+            json.dumps({"epoch": 1, "step": 10, "model": "ema", "v": 1}),
+            json.dumps({"epoch": 1, "step": 10, "model": "online", "v": 2}),
+            json.dumps({"epoch": 2, "step": 20, "model": "online", "v": 3}),
+        ]
+        diagnostics_path.write_text(
+            "\n".join(rows) + "\n{\"epoch\": 3, \"step\": 0",
+            encoding="utf-8")
+        kept = reconcile_module_diagnostics(diagnostics_path, 2)
+        assert kept == 2
+        parsed = [
+            json.loads(line) for line in
+            diagnostics_path.read_text(encoding="utf-8").splitlines()]
+        assert parsed == [
+            {"epoch": 1, "step": 10, "model": "online", "v": 2},
+            {"epoch": 1, "step": 10, "model": "ema", "v": 1},
+        ]
+        assert reconcile_module_diagnostics(diagnostics_path, 2) == 2
+        missing = Path(temp_dir) / "missing.jsonl"
+        assert reconcile_module_diagnostics(missing, 2) == 0
+        try:
+            reconcile_module_diagnostics(diagnostics_path, -1)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("negative completed_epochs accepted")
 
 
 def main():
@@ -1080,6 +1358,7 @@ def main():
     test_model_arms_deploy_guards_and_gradients()
     test_optimizer_groups_and_loss()
     test_run6_dataset_recipes_and_training_helpers()
+    test_run6_review_regressions()
     test_metrics_and_operating_point()
     test_track_best_selection_and_resume_report_validation()
     print("CASA-DualStream Run6 model tests PASS")

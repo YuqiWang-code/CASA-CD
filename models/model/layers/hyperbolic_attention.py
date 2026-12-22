@@ -11,8 +11,10 @@ local to the query geometry and readout:
 * optional per-scale evidence weights combine the four scales
   (``scale_logits``).
 
-The 8 x 3 prototypes remain free 16-dimensional coordinates initialised from
-N(0, 1/16), with no prototype normalisation and no shared radius.
+The 8 x 3 prototypes remain free 16-dimensional coordinates.  They follow
+Run5's initialisation exactly: sample N(0, 1/16) once, unit-normalise each
+prototype vector, then optimise all coordinates freely (no forward-time
+prototype normalisation and no shared radius).
 """
 import math
 
@@ -97,11 +99,14 @@ class HyperbolicJointAttention(nn.Module):
         self.proj_m = nn.Conv2d(channels, dim, 1, bias=False)
         self.proj_d = nn.Conv2d(channels, dim, 1, bias=False)
 
-        # Free spatial coordinates, raw N(0, 1/16) initialisation.  There is
-        # deliberately no prototype normalisation at init or in the forward.
-        self.prototypes = nn.Parameter(torch.empty(scales, groups, 3, dim))
-        nn.init.normal_(self.prototypes, mean=0.0,
-                        std=math.sqrt(self.init_variance))
+        # Match Run5 and tied-radius arms: one Gaussian sample followed by a
+        # one-time unit normalisation.  Later optimisation is free in R^16;
+        # there is no prototype normalisation in the forward path.
+        initial = torch.empty(scales, groups, 3, dim)
+        nn.init.normal_(initial, mean=0.0, std=math.sqrt(self.init_variance))
+        initial = initial / initial.norm(dim=-1, keepdim=True).clamp_min(
+            1e-8)
+        self.prototypes = nn.Parameter(initial)
 
         # 8 bounded query-radius scalars; log(1.0) = 0 at initialisation.
         self.query_log_radius = nn.Parameter(torch.zeros(scales, 2))
@@ -200,6 +205,8 @@ class HyperbolicJointAttention(nn.Module):
         diag_entropy, diag_neutral = [], []
         diag_positive, diag_negative = [], []
         diag_abs, diag_std, diag_mean = [], [], []
+        diag_conditional_entropy, diag_content_mass = [], []
+        diag_content_balance = []
 
         reference = m_list[0]
         betas = self._betas(reference)
@@ -250,13 +257,27 @@ class HyperbolicJointAttention(nn.Module):
                         (probs, neutral.unsqueeze(-1)), dim=-1)
                     entropy = -(probs * probs.clamp_min(1e-12).log()).sum(
                         dim=-1)
-                    diag_entropy.append(float(entropy.mean()))
-                    diag_neutral.append(float(neutral.mean()))
-                    diag_positive.append(float(positive_mass.mean()))
-                    diag_negative.append(float(negative_mass.mean()))
-                    diag_abs.append(float(out.abs().mean()))
-                    diag_std.append(float(out.std(unbiased=False)))
-                    diag_mean.append(float(out.mean()))
+                    # Conditional (non-neutral) softmax entropy, and the
+                    # positive-minus-negative mass among non-neutral content.
+                    content = positive_mass + negative_mass
+                    content_probs = torch.cat(
+                        (a_plus, a_minus), dim=-1)
+                    conditional = content_probs / content_probs.sum(
+                        dim=-1, keepdim=True).clamp_min(1e-12)
+                    cond_entropy = -(
+                        conditional * conditional.clamp_min(1e-12).log()).sum(
+                        dim=-1)
+                    diag_entropy.append(entropy.mean())
+                    diag_neutral.append(neutral.mean())
+                    diag_positive.append(positive_mass.mean())
+                    diag_negative.append(negative_mass.mean())
+                    diag_abs.append(out.abs().mean())
+                    diag_std.append(out.std(unbiased=False))
+                    diag_mean.append(out.mean())
+                    diag_conditional_entropy.append(cond_entropy.mean())
+                    diag_content_mass.append(content.mean())
+                    diag_content_balance.append(
+                        (positive_mass - negative_mass).mean())
 
         auxiliary = {"evidence_weights": weights}
         if return_aux:
@@ -264,14 +285,26 @@ class HyperbolicJointAttention(nn.Module):
             if guide_logits:
                 auxiliary["guide_logits"] = tuple(guide_logits)
         if self.collect_diag:
+            summary = torch.stack((
+                torch.stack(diag_entropy), torch.stack(diag_neutral),
+                torch.stack(diag_positive), torch.stack(diag_negative),
+                torch.stack(diag_abs), torch.stack(diag_std),
+                torch.stack(diag_mean),
+                torch.stack(diag_conditional_entropy),
+                torch.stack(diag_content_mass),
+                torch.stack(diag_content_balance),
+            )).detach().cpu().tolist()
             self.last_diag = {
-                "attention_entropy": tuple(diag_entropy),
-                "neutral_probability": tuple(diag_neutral),
-                "positive_probability": tuple(diag_positive),
-                "negative_probability": tuple(diag_negative),
-                "evidence_abs_mean": tuple(diag_abs),
-                "evidence_std": tuple(diag_std),
-                "evidence_mean": tuple(diag_mean),
+                "attention_entropy": tuple(summary[0]),
+                "neutral_probability": tuple(summary[1]),
+                "positive_probability": tuple(summary[2]),
+                "negative_probability": tuple(summary[3]),
+                "evidence_abs_mean": tuple(summary[4]),
+                "evidence_std": tuple(summary[5]),
+                "evidence_mean": tuple(summary[6]),
+                "conditional_entropy": tuple(summary[7]),
+                "content_probability": tuple(summary[8]),
+                "content_balance": tuple(summary[9]),
                 "prototype_count": int(self.scales * self.groups * 3),
                 "arm": self.arm,
             }

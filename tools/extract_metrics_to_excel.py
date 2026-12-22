@@ -109,7 +109,11 @@ def main():
         rows.append((rel, info))
         print(f"[ok] {rel}: F1={info['F1'] * 100:.2f}")
 
-    # 整表重建前保护历史记录：本地 outputs/ 缺日志时不能静默丢掉旧行。
+    # 整表重建前保护历史记录：
+    # 1) 本地 outputs/ 缺日志时不能静默丢掉旧行；
+    # 2) GFLOPs 是独立实测值，重建日志表时若当前 TEST 块不含 FLOPs，
+    #    要沿用旧工作簿同一记录里的 FLOPs，不能把它清空。
+    preserved_flops = {}
     if os.path.isfile(OUT_XLSX):
         old_wb = load_workbook(OUT_XLSX, read_only=True, data_only=True)
         try:
@@ -118,6 +122,11 @@ def main():
                 tuple("" if value is None else value for value in row[:4]) for row in old_ws.iter_rows(min_row=2, values_only=True)
                 if any(value is not None for value in row[:4])
             }
+            for row in old_ws.iter_rows(min_row=2, values_only=True):
+                if not any(value is not None for value in row[:4]):
+                    continue
+                key = tuple("" if value is None else value for value in row[:4])
+                preserved_flops.setdefault(key, []).append(row[12] if len(row) > 12 else None)
         finally:
             old_wb.close()
         new_keys = {parse_path(rel) for rel, _ in rows}
@@ -141,12 +150,19 @@ def main():
 
     for rel, info in rows:
         tag, run, experiment, dataset = parse_path(rel)
+        key = (tag, run, experiment, dataset)
+        old_flops = None
+        if preserved_flops.get(key):
+            old_flops = preserved_flops[key].pop(0)
         metrics = [
             round(info[k] * 100, 2) if info.get(k) is not None else None
             for k in METRIC_KEYS
         ]
+        flops = info.get("FLOPs(G)")
+        if flops is None and old_flops is not None:
+            flops = old_flops
         row = [tag, run, experiment, dataset] + metrics + [
-            info.get("Params(M)"), info.get("Trainable(M)"), info.get("FLOPs(G)"),
+            info.get("Params(M)"), info.get("Trainable(M)"), flops,
             info.get("Mode"),
         ]
         ws.append(row)
