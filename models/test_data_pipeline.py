@@ -1,4 +1,4 @@
-"""Data pipeline tests for the clean CASA-DualStream Run5 tree.
+"""Data pipeline tests for the CASA-DualStream Run6 tree.
 
 Run from the repository root with:
 
@@ -535,4 +535,4 @@ if __name__ == "__main__":
     test_crop_augmentations()
     test_raw_dataset_and_loader()
     test_protocol_defaults_and_report()
-    print("CASA-DualStream Run5 data pipeline tests PASS")
+print("CASA-DualStream Run6 data pipeline tests PASS")

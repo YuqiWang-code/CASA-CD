@@ -1,6 +1,6 @@
 # CASA-CD
 
-普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前 `models/` 工作树与最近完成正式主线为 CASA-DualStream / Run5**（协议 `casa_dualstream_run5_v1`：四臂 `ALL/R4_SUP/TIED/WO_ATTN`，均保留 MCCD-GP 与 DCR；Run5 17 路联合双曲注意力两变体、Run4 GHPA-R4 对照、两库 EMA、分库深监督与 SYSU 前景点/LEVIR 目标裁剪的互斥增强）。8 个任务（seed 2334，`selection_split=val`、`independent_test=true`，test 主阈值 0.5）已于 2026-12-22 08:30（UTC+8）在服务器物理 GPU1 三槽并行完成（20:37 启动，约 11h53m）：**LEVIR 四臂 F1 90.76%–90.98%（ALL 最高 90.98%，极差 0.225 pp），SYSU WO_ATTN 最高 82.38%、ALL 81.93%（ALL−WO_ATTN −0.446 pp）；单 seed 下本轮不支持“联合双曲注意力优于关闭注意力”，两库均未达本轮阶段目标（LEVIR 91%、SYSU 83%），详见下文。** 完整模型、指标与 GFLOPs 归档见 [Run5 方案](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)、[Run5 TXT 快照](docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt) 与 [Run5 README](train_scripts/CASA-DualStream/Run5/README.md)。**上一轮已归档主线为 Run4**（协议 `casa_dualstream_run4_v1`，8/8 完成；代码保存于 git 历史，指标与快照在 `docs/temporary/CASA-DualStream/Run4/`）。更早 Run3（`casa_dualstream_run3_v1`）、Run2（`casa_dualstream_run2_v1`）、Run1（`casa_dualstream_run1_v1`）均为历史归档。
+普通 RGB 双时相影像的全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较精度与推理、可学习参数开销。**当前 `models/` 工作树为 CASA-DualStream / Run6**（协议 `casa_dualstream_run6_v1`：五臂 `WO_ATTN/R6_QNORM/R6_MATCH/R6_SCALE/ALL`，均保留 MCCD-GP 与 DCR，仅对 GHPA 做查询归一化/有界半径、β/b 匹配校准、尺度证据权重与 `ALL` 训练期 `L_ev` 修正；2026-12-22 已完成本地实现、`models/` 单测、`validate.py` 与 `prepare.py --fold-device cpu`，**尚未上传服务器、尚未做 GPU 预检/正式训练，暂无 Run6 正式指标与实测 GFLOPs**，见下文 [Run6 工作树小节](#当前工作树casa-dualstream--run6本地实现与预检通过尚未上机) 与 [Run6 方案](docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md)）。**最近完成正式主线为 CASA-DualStream / Run5**（协议 `casa_dualstream_run5_v1`：四臂 `ALL/R4_SUP/TIED/WO_ATTN`，均保留 MCCD-GP 与 DCR；Run5 17 路联合双曲注意力两变体、Run4 GHPA-R4 对照、两库 EMA、分库深监督与 SYSU 前景点/LEVIR 目标裁剪的互斥增强）。8 个任务（seed 2334，`selection_split=val`、`independent_test=true`，test 主阈值 0.5）已于 2026-12-22 08:30（UTC+8）在服务器物理 GPU1 三槽并行完成（20:37 启动，约 11h53m）：**LEVIR 四臂 F1 90.76%–90.98%（ALL 最高 90.98%，极差 0.225 pp），SYSU WO_ATTN 最高 82.38%、ALL 81.93%（ALL−WO_ATTN −0.446 pp）；单 seed 下本轮不支持“联合双曲注意力优于关闭注意力”，两库均未达本轮阶段目标（LEVIR 91%、SYSU 83%），详见下文。** 完整模型、指标与 GFLOPs 归档见 [Run5 方案](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)、[Run5 TXT 快照](docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt) 与 [Run5 README](train_scripts/CASA-DualStream/Run5/README.md)。**上一轮已归档主线为 Run4**（协议 `casa_dualstream_run4_v1`，8/8 完成；代码保存于 git 历史，指标与快照在 `docs/temporary/CASA-DualStream/Run4/`）。更早 Run3（`casa_dualstream_run3_v1`）、Run2（`casa_dualstream_run2_v1`）、Run1（`casa_dualstream_run1_v1`）均为历史归档。
 
 CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上没有任何机制门通过、注意力相对 REFINE ≈ 0、引导式原型分配没有可测收益；结果见 [Run1 结果快照](docs/temporary/CASA-STRAC_Run1_results/)，其 `train_scripts/`、`tools/` 目录仅作归档，不能对当前 `models/` 直接运行（模型需从 `392f2db` 取回）。
 
@@ -16,14 +16,22 @@ CASA-STRAC / Run1（`casa_strac_run1_v1`）已按用户决定停训：SYSU 上�
 
 | 内容 | 位置 |
 |---|---|
-| 当前模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前仅保留 Run5 工作树，8/8 已完成训练归档；见 [models/README.md](models/README.md) 与 [Run5 方案](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md)） |
-| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run5/](train_scripts/CASA-DualStream/Run5/)（最近完成归档）、[train_scripts/CASA-DualStream/Run4/](train_scripts/CASA-DualStream/Run4/)（上一轮归档）、[train_scripts/CASA-DualStream/Run3/](train_scripts/CASA-DualStream/Run3/)、[train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（历史归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
+| 当前模型 / 训练 / 测试 | [models/](models/)，入口 `model/casa_net.py` 与 `train_CASA.py`（当前保留 Run6 工作树，本地验证通过、待上机；见 [models/README.md](models/README.md) 与 [Run6 方案](docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md)） |
+| 各轮实验矩阵与调度 | [train_scripts/CASA-DualStream/Run6/](train_scripts/CASA-DualStream/Run6/)（当前实现、待上机）、[train_scripts/CASA-DualStream/Run5/](train_scripts/CASA-DualStream/Run5/)（最近完成归档）、[train_scripts/CASA-DualStream/Run4/](train_scripts/CASA-DualStream/Run4/)（上一轮归档）、[train_scripts/CASA-DualStream/Run3/](train_scripts/CASA-DualStream/Run3/)、[train_scripts/CASA-DualStream/Run2/](train_scripts/CASA-DualStream/Run2/)、[train_scripts/CASA-DualStream/Run1/](train_scripts/CASA-DualStream/Run1/)（历史归档）、[train_scripts/CASA-MinorGoal/](train_scripts/CASA-MinorGoal/)、[train_scripts/CASA-Pyramid/](train_scripts/CASA-Pyramid/) 下的 `RunN/` |
 | 服务器与环境 | [.codex/STATE.md](.codex/STATE.md)、[.codex/SERVER.md](.codex/SERVER.md)、`.codex/status.py` |
 | 指标、曲线、冻结源码 | `outputs/<tag>/<Run>/`，[指标表](docs/experiment_metrics.xlsx)、[TXT 快照](docs/temporary/) |
 | 下载 / 汇表 / 导出工具 | [tools/](tools/) |
 | MoE 探索线 | [models_MoE/](models_MoE/)、[README_MoE.md](models_MoE/README_MoE.md) |
 
 代码仓库 [YuqiWang-code/CASA-CD](https://github.com/YuqiWang-code/CASA-CD)，训练服务器 RSML-3。工作约定见 [AGENTS.md](AGENTS.md)。
+
+## 当前工作树：CASA-DualStream / Run6（本地实现与预检通过，尚未上机）
+
+- **状态**：2026-12-22 按 [Run6 方案](docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md)（§6 已同步实现状态、§8 记录本地验证）完成 `models/` 修改与 [train_scripts/CASA-DualStream/Run6/](train_scripts/CASA-DualStream/Run6/) 的 11 个脚本/README 填充；已通过 `models/test_CASA.py`、`models/test_data_pipeline.py`、`Run6/validate.py` 与 `Run6/prepare.py --fold-device cpu`（5 arms、10 jobs、本地 staged runtime 28 文件）。**尚未上传 runtime、尚未做服务器 GPU 预检、尚未开始正式训练**，因此本树没有 Run6 正式 `TEST RESULTS`/逐图指标，也没有实测 Run6 GFLOPs；服务器 Run5 runtime 与归档保持冻结未动。
+- **模型改动**：MobileNetV2 四尺度特征 → MCCD-GP（全部五臂保留）→ 可关闭的 GHPA-R6：`WO_ATTN` 关闭注意力与 guide；`R6_QNORM` 对内容/差分投影先 `unit()` 归一化方向再乘有界可学习半径（`query_log_radius` 初值 0 即半径 1.0，clamp ±1.5；差分仍乘 MCCD 能量半径 `r_s`），无 β/b/w；`R6_MATCH` 加每尺度可学习逆温度 β=exp(clamp(raw, ±ln4)) 与中性偏移 b=2·tanh(raw/2)；`R6_SCALE` 加每尺度证据权重 softmax w（初值 1/4），`E=Σ_s w_s·Up(e_s)`；`ALL` 参数与 `R6_SCALE` 相同，仅训练损失加 `0.1 L_ev`（四尺度 `e_s` 上采样后的 BCE，不增推理参数/分支）。原型仍为每尺度 8 组三原型共 96 个自由 16 维坐标（初始 N(0,1/16)，不归一化），17 项联合 softmax 读出（±4 有界），无旧外部证据校准链。训练沿用 Run5：AdamW、两库 EMA（decay .997、step 200 起，online/EMA 各自最佳 `track_bests`）、val 选模、`independent_test=true`、test 主阈值 0.5、SYSU 前景点裁剪/LEVIR 目标裁剪互斥增强、无测试参与选模。
+- **参数与本地检查**：五臂训练/部署参数 `WO_ATTN` 1,988,943/1,951,364、`R6_QNORM` 1,993,112/1,955,468、`R6_MATCH` 1,993,120/1,955,476、`R6_SCALE`/`ALL` 1,993,124/1,955,480（`ALL` 与 `R6_SCALE` 参数逐项相同）；`validate.py` 五臂折叠最大差均 2.384e-7（≤2e-4，二值差 0），MCCD/注意力/S4 守卫与梯度、AdamW、EMA 等全部通过；`prepare.py --fold-device cpu` 五臂 smoke loss `WO_ATTN 6.4867`、`R6_QNORM/R6_MATCH/R6_SCALE 6.7916`、`ALL 6.8620`，fold 最大差 2.682e-7–2.980e-7。详见 [models/README.md](models/README.md) 与 [Run6 scripts README](train_scripts/CASA-DualStream/Run6/README.md)。
+- **待办**：服务器上传/GPU1 预检/10 组正式训练未获本轮执行；正式跑完后才按项目约定采集完整 `TEST RESULTS` 与逐图 TP/FP/FN、测部署 GFLOPs、回填 xlsx/生成 Run6 TXT 快照并更新 Run6 方案 §8 与根 README 结果小节。本节不提前写 Run6 正式指标。
+- **命名区分**：下方历史实验中的 CASA-MinorGoal `Run6` 是“边缘梯度落点”探针，与当前 CASA-DualStream / Run6 无关。
 
 ## 最近完成主线：CASA-DualStream / Run5（已完成，2026-12-22）
 
@@ -387,7 +395,7 @@ Run13 诊断把 128² 主预测的问题定位为：证据只有"stem 差值 + D
 
 **Run3（归因）**：`ARM_C/SYSU` 83.3700（对同 seed SPP **+1.101**、对 CTRL +1.28），而 `ARM_C/WHU` 93.5646（−0.289）——符号随库翻转，且只有 seed 2334。`--support pixel` 82.4219（−0.948，R/P 双降，不是阈值偏移）。`DETAIL/LEVIR` 总 F1 91.2611 过门、内部 F1 96.7172 过门，但 **≤0 px 边界 F1 60.6399 < 62.486 未过**：128² 双时相拼接支路对边界无效。
 
-**Run6（梯度落点）**：`EDGE_ALL` 与逐位同配置的 `EDGE_TAP_CUT` 复跑差 **0.832 pp**，所以"切断边缘梯度回写"方向可信（`EDGE_FULL` 82.006 为五条最低），幅度（+1.1 pp）不可信；尺度与几何都不是杠杆（EDGE_FINE +0.093、EUCLID_ALL +0.246，噪声内）。LEVIR 同配置 91.009，与 Run5 三条同 seed 相差 0.02 pp——作用域只有 SYSU 边界带。`models/` 默认改为 `edge_detach="retrieval"`。[Run6](train_scripts/CASA-MinorGoal/Run6/)
+**Run6（CASA-MinorGoal 历史边缘梯度落点探针，与当前 CASA-DualStream Run6 无关）**：`EDGE_ALL` 与逐位同配置的 `EDGE_TAP_CUT` 复跑差 **0.832 pp**，所以"切断边缘梯度回写"方向可信（`EDGE_FULL` 82.006 为五条最低），幅度（+1.1 pp）不可信；尺度与几何都不是杠杆（EDGE_FINE +0.093、EUCLID_ALL +0.246，噪声内）。LEVIR 同配置 91.009，与 Run5 三条同 seed 相差 0.02 pp——作用域只有 SYSU 边界带。`models/` 默认改为 `edge_detach="retrieval"`。[Run6](train_scripts/CASA-MinorGoal/Run6/)
 
 **Run8（CD²-TAR 解耦）**：SYSU `CTRL` 81.41 → `TAR_ONLY` 82.06（+0.64）→ `HRA_ONLY` 81.85（+0.44）→ `TAR_HRA` **82.15（+0.74）**；LEVIR 三项都在噪声内。小目标（<1k px）SYSU F1 0.332 → 0.389 全部来自精度（P 0.29→0.39），LEVIR 则来自召回（0.574→0.610）。
 
