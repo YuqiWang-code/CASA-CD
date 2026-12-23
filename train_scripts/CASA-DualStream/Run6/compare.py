@@ -288,8 +288,11 @@ def validate_job(arm, dataset, directory):
                 issues.append(
                     f"{arm}/{dataset}: run_manifest config.{key}="
                     f"{config.get(key)!r} != {expected!r}")
+        # train_CASA.py stores protocol inside manifest["config"]; verify the
+        # config copy above and the result/config agreement below instead of
+        # requiring a duplicate top-level field that real runs never write.
         for key, expected in (
-                ("protocol", C.PROTOCOL), ("dataset_name", dataset),
+                ("dataset_name", dataset),
                 ("selection_split", C.SELECTION),
                 ("independent_test", C.SELECTION == "val"),
                 ("guide_weight", 0.0 if arm == "WO_ATTN" else C.GUIDE_WEIGHT)):
