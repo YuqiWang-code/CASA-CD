@@ -367,7 +367,7 @@ def validate_job(arm, dataset, directory):
         protocol=metadata["protocol"], selection=metadata["selection"],
         seed=metadata["seed"], attention_seed=metadata["attention_seed"],
         evidence_weight=metadata["evidence_weight"],
-        f1=None if f1_raw is None else round(f1_raw * 100, 3),
+        f1=None if f1_raw is None else round(f1_raw * 100, 2),
         f1_raw=f1_raw,
         best_epoch=block["best_epoch"] if block is not None else
         (result.get("best_epoch") if result is not None else None),
@@ -381,9 +381,10 @@ def validate_job(arm, dataset, directory):
 
 
 def delta(a, b):
+    """Difference in percentage points from two F1 fractions."""
     if a is None or b is None:
         return None
-    return round(a - b, 3)
+    return round((a - b) * 100.0, 3)
 
 
 def main():

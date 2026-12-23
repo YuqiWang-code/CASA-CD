@@ -3,7 +3,7 @@
 项目定位与研究原则见 `README.md`。当前任务和服务器状态见 `.codex/STATE.md`，服务器操作见 `.codex/SERVER.md`。完整项目结构、模块接口、运行/复核方法与踩坑见下文交接文档（原 `docs/HANDOVER.md` 已并入本文件并删除）。
 
 - 面向普通 RGB、全监督遥感二值变化检测，在 LEVIR、SYSU、WHU、CDD 上比较准确率与推理、可学习参数开销。模块设计须对应可验证的问题，保持完整 Q、压缩 KV，优先简洁且收益可归因的结构。
-- 当前 `models/` 工作树是 CASA-DualStream / Run6（协议 `casa_dualstream_run6_v1`；五臂 `WO_ATTN/R6_QNORM/R6_MATCH/R6_SCALE/ALL`，均保留 MCCD-GP 与 DCR，仅在 GHPA 上做按通道查询方向归一化/有界半径、每尺度 β/b、尺度证据权重与 `ALL` 训练期证据 BCE（`L_ev` 0.1）的局部修正；沿用 AdamW、两库 EMA/双轨最佳、val 选模、深监督权重与互斥增强。2026-12-22 按用户审核意见完成初始化/诊断/续训/元数据/同步/预检与收集修复；2026-12-23 又按[复审意见](docs/temporary/CASA-DualStream/Run6/Run6_方案与代码复审意见.txt)完成第二轮代码/调度/工具/文档修订，本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`tools/tests`（18 项）、`Run6/validate.py`、`prepare.py --fold-device cpu --allow-synthetic-data` 通过；Run6 runtime 已上传服务器（base commit `e185190`，28 文件），`wait_and_start.sh` 等待外部 GPU1 实验结束后自动做真实数据 CUDA 预检并启动 `pipeline.py`（10 组、3 槽，仅 GPU1），**尚未完成 GPU 预检/正式训练**，暂无 Run6 正式指标与实测 GFLOPs；实现、参数、说明见 `models/README.md`、`train_scripts/CASA-DualStream/Run6/README.md`、`docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md` 与根 `README.md`）。最近完成并归档的正式主线是 Run5（协议 `casa_dualstream_run5_v1`；2026-12-22 08:30 UTC+8 完成 seed 2334 下 LEVIR/SYSU 8 组，参数/GFLOPs/逐图与汇总指标见 `docs/temporary/CASA-DualStream/Run5/`、`docs/experiment_metrics.xlsx` 和根 `README.md`）。更早 Run4（`casa_dualstream_run4_v1`）、Run3（`casa_dualstream_run3_v1`）、Run2（`casa_dualstream_run2_v1`）已完成归档，Run1（`casa_dualstream_run1_v1`）及更早的 Run7/MinorGoal、CASA-STRAC / CurvedTriOp 已停训或归档，历史材料在 `docs/temporary/`（旧想法与快照归档于 `docs/temporary/过去的想法和快照/`）；旧脚本不能对当前 `models/` 直接运行，需要时从 git 历史取回对应模型；MoE 探索线在 `models_MoE/`，RepH/仿真历史归档在 `models_RepH/`。改模型前先确认属于哪一条线、哪一轮，运行中的源码不直接覆盖。
+- 当前 `models/` 工作树是 CASA-DualStream / Run6（协议 `casa_dualstream_run6_v1`；五臂 `WO_ATTN/R6_QNORM/R6_MATCH/R6_SCALE/ALL`，均保留 MCCD-GP 与 DCR，仅在 GHPA 上做按通道查询方向归一化/有界半径、每尺度 β/b、尺度证据权重与 `ALL` 训练期证据 BCE（`L_ev` 0.1）的局部修正；沿用 AdamW、两库 EMA/双轨最佳、val 选模、深监督权重与互斥增强）。2026-12-22/23 按两轮用户审核意见完成代码/调度/工具/文档修订，并通过本地 `models/test_CASA.py`、`models/test_data_pipeline.py`、`tools/tests`（18 项）、`Run6/validate.py`、`prepare.py --fold-device cpu --allow-synthetic-data`（合成仅本地接线）以及服务器真实数据 CUDA 预检（run6 runtime base commit `e185190`、28 文件、bundle 221,781 bytes，2026-12-23 02:31 上传，05:13:50 UTC+8 通过）。正式 10 组于 2026-12-23 21:04:24 完成（05:13:50–21:04:24，墙钟 15h50m34s，3 槽、仅物理 GPU1，全部 exit_code=0、每任务 1 个完整 `TEST RESULTS` 块，逐图 per_image_cm.npz/result/manifest 齐全），已归档；Run6 runtime `e185190` 保持冻结。正式 test F1（LEVIR/SYSU，val 选模、`independent_test=true`、主阈值 0.5）：`WO_ATTN` 90.79/81.75%、`R6_QNORM` 90.79/81.69%、`R6_MATCH` 90.99/81.69%、`R6_SCALE` 90.90/81.70%、`ALL` 90.78/81.53%；同轮极差 0.208/0.226 pp，SYSU 各注意力结构臂均未超过 `WO_ATTN`，两库均未达 91%/83% 阶段目标，单 seed/仅两库，不能作显著性/机制收益证明。实测部署 GFLOPs：`WO_ATTN` 0.9423，其余四臂 0.9566（fvcore 支持算子口径；`unsupported_count` 17/21/22/23/23）；参数 `WO_ATTN` 1,988,943/1,951,364、`R6_QNORM` 1,993,112/1,955,468、`R6_MATCH` 1,993,120/1,955,476、`R6_SCALE`/`ALL` 1,993,124/1,955,480。远端旧 runtime 的 compare 顶层 protocol 校验 bug 曾让 `pipeline_status.json` 把全部成功任务列入 failed；当前工作树已修复并用下载产物复核 `complete=true`/`issues=[]`（F1 百分点显示也修正）。完整指标、归档/路径与限制见根 `README.md`、`models/README.md`、Run6 方案 §8、`train_scripts/CASA-DualStream/Run6/README.md`、`docs/temporary/CASA-DualStream/Run6/models_and_metrics_CASA-DualStream_Run6.txt`、`docs/experiment_metrics.xlsx`（590 条数据行/137 行 FLOPs）与 `.codex/STATE.md`。
 - 每个新臂必须同时给出：训练/部署参数、部署折叠一致性（≤2e-4）、no-op 守卫（改动后的输出必须与对照不同）、被替换层梯度非零，以及 test 侧的 per-image TP/FP/FN。缺任一项不算跑过。
 - 选模口径由 `--selection-split {test,val}` 决定，manifest 记 `selection_split` / `independent_test`。test 选模的结果必须写明"test 参与选模"，不得称独立盲测；跨轮比较只用同一口径，不同口径只作参考。
 - 使用本项目 `tools/` 处理日志下载、指标汇表和源码快照。正式指标只取完整 `TEST RESULTS` 区块；保留全部历史记录，直接比较已有单元格。中断留下的 `.dup-*` 目录没有 TEST 块，汇表时会跳过，不要手工补行。
@@ -19,20 +19,20 @@
 
 # CASA-CD 交接文档（原 `docs/HANDOVER.md`）
 
-> 更新于 2026-12-22，§0 已同步当前 `models/` 工作树为 CASA-DualStream / Run6（本地实现与预检通过，尚未上传/训练）以及 Run5 最近完成并归档、Run4 上一轮归档状态。
-> `models/` 是仅保留 Run6 的当前工作树（协议 `casa_dualstream_run6_v1`）；最近完成正式训练并归档的是 Run5，Run4 为更早归档主线。远端 `origin/main` 以 `git log -1` 为准。
+> 更新于 2026-12-23，§0 已同步当前 `models/` 工作树为 CASA-DualStream / Run6（正式 10 组完成并归档，Run6 runtime 服务器预检通过且冻结；实测 F1 与 GFLOPs 见下）以及 Run5 上一轮归档、Run4 更早归档状态。
+> `models/` 是仅保留 Run6 的当前工作树（协议 `casa_dualstream_run6_v1`）；最近完成正式训练并归档的是 Run6，Run5/Run4 为更早归档主线。远端 `origin/main` 以 `git log -1` 为准。
 > 更细的流水账在 `.codex/STATE.md`，对外叙述在 `README.md`；本文只讲「东西在哪、是干什么的、现在是什么状态、怎么用」。
 > 原 `docs/HANDOVER.md` 已于 2026-12-19 全文并入本文件并删除；以下为交接文档正文。
-> **归档说明**：§1–§11 的逐项说明写于 2026-12-19 Run2 完成时；其中 `Run2`/`casa_dualstream_run2_v1` 的旧接口、参数、命令和服务器路径仅作历史归档参考，不能直接驱动当前 `models/`。当前工作树以 Run6 方案、`models/README.md` 与 `train_scripts/CASA-DualStream/Run6/README.md` 为准；最近完成的 Run5 正式结果以 Run5 方案 §8 与 `train_scripts/CASA-DualStream/Run5/README.md` 为准；Run4 上一轮结果见根 `README.md` 的 Run4 小节。
+> **归档说明**：§1–§11 的逐项说明写于 2026-12-19 Run2 完成时；其中 `Run2`/`casa_dualstream_run2_v1` 的旧接口、参数、命令和服务器路径仅作历史归档参考，不能直接驱动当前 `models/`。当前工作树以 Run6 方案、`models/README.md` 与 `train_scripts/CASA-DualStream/Run6/README.md` 为准；最近完成并归档的 Run6 正式结果以 Run6 方案 §8、根 `README.md` 与 Run6 TXT 快照为准；Run5 上一轮结果见 Run5 方案 §8；Run4 更早结果见根 `README.md` 的 Run4 小节。
 
 ---
 
 ## 0. 一页速览
 
 - **做什么**：普通 RGB、全监督的遥感二值变化检测，四个库（LEVIR / SYSU / WHU / CDD），项目研究目标 SYSU 84 / LEVIR 92 / WHU 95 / CDD 97.5（项目目标，不是同协议 SOTA）。
-- **当前 `models/` 工作树（Run6，审核修订与本地验证完成，尚未上机）**：`CASA-DualStream / Run6`（协议 `casa_dualstream_run6_v1`）。`models/` 只保留这一版：MobileNetV2 四尺度特征 → MCCD-GP（五臂均保留）→ 可关闭的 GHPA-R6（`WO_ATTN` 关闭整条注意力与 guide；`R6_QNORM` 按通道归一化查询方向 + 有界可学习半径（初值 1.0，clamp ±1.5，差异流再乘能量半径 `r_s`）；`R6_MATCH` 加每尺度 β/b；`R6_SCALE` 加每尺度软性证据权重；`ALL` 与 `R6_SCALE` 参数相同，仅训练损失加 `0.1 L_ev`，对 `scale_logits` 的梯度为 0）→ DualStreamFusion → DCR。原型恢复 Run5 初始化语义：`N(0,1/16)` 抽样后逐原型归一到单位长度再自由学习，前向不归一化；诊断在固定 val 批/同次前向的同一模型标签（online/EMA）下记录内容平衡、条件熵、P0、paired TP/FP/FN/TN、原型几何等。五臂训练/部署参数 `WO_ATTN` `1,988,943/1,951,364`、`R6_QNORM` `1,993,112/1,955,468`、`R6_MATCH` `1,993,120/1,955,476`、`R6_SCALE`/`ALL` `1,993,124/1,955,480`。训练沿用 Run5 的 AdamW、两库 EMA（decay .997、step 200 起、online/EMA 各自 track_bests）、val 选模、分库深监督权重/编码器倍率、主损失最高尺度拆分 0.8/0.2 + guide 0.1、SYSU 前景点裁剪和 LEVIR 目标裁剪互斥增强；无旧外部证据校准链。2026-12-22 审核修订后已通过 `models/test_CASA.py`、`models/test_data_pipeline.py`、`Run6/validate.py`、`tools/tests/test_extract_metrics_flops.py` 与 `prepare.py --fold-device cpu --allow-synthetic-data`（合成仅作本地 CPU 接线，`real_data_checked=false`；五臂折叠最大差 WO_ATTN 2.682e-7、其余 2.384e-7、二值差 0；本地 runtime 28 文件）。**尚未上传服务器、尚未 GPU 预检/正式训练，无 Run6 正式指标与实测 GFLOPs**；详见 Run6 方案、`models/README.md`、`train_scripts/CASA-DualStream/Run6/README.md` 与审核意见 TXT。
-- **最近完成并归档主线（Run5，8/8 完成并归档）**：`CASA-DualStream / Run5`（协议 `casa_dualstream_run5_v1`）。`models/` 曾保留该版：MobileNetV2 四尺度特征 → MCCD-GP（四臂均保留）→ 可关闭的双曲注意力（`WO_ATTN` 关闭整条注意力与 guide；`R4_SUP` 为 Run4 GHPA-R4；`TIED`/`ALL` 为 Run5 17 路联合双曲检索，`TIED` 正负原型共享每对半径、`ALL` 原型自由坐标）→ DualStreamFusion → DCR。四臂训练/部署参数 `ALL` `1,993,112/1,955,468`、`R4_SUP` `1,993,124/1,955,480`、`TIED` `1,993,144/1,955,500`、`WO_ATTN` `1,988,943/1,951,364`。2026-12-21 20:37:15 服务器预检通过并启动，2026-12-22 08:30:41 在物理 GPU1 三槽完成（4 arms × LEVIR/SYSU，约 11h53m，`failed=[]`），并已归档（详见下）；Run5 runtime 保持冻结，不要覆盖。
-- **最近完成主线（Run5，8/8 完成并归档）**：seed 2334 下 LEVIR/SYSU × 四臂共 **8 组**仅用服务器物理 GPU1 三槽并行，2026-12-21 20:37:15 → 2026-12-22 08:30:41（约 11h53m，`pipeline_status.json` 为 `complete`、`failed=[]`；实际步数 LEVIR 40,182、SYSU 40,125）；`selection_split=val`、`independent_test=true`、test 主阈值 0.5，每任务 1 个完整 `TEST RESULTS` 块。正式指标、参数、GFLOPs 已写入 [Run5 TXT 快照](docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt)、[docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)（580 条数据行、127 行含 FLOPs）、[Run5 方案 §8](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md) 和 [根 README](README.md)。部署折叠最大差 4.77e-7–1.37e-6（≤2e-4），二值差 0。
+- **最近完成并归档主线（Run6，2026-12-23，10/10 完成并归档）**：`CASA-DualStream / Run6`（协议 `casa_dualstream_run6_v1`）。`models/` 工作树保留这一版：MobileNetV2 四尺度特征 → MCCD-GP（五臂均保留）→ 可关闭的 GHPA-R6（`WO_ATTN` 关闭整条注意力与 guide；`R6_QNORM` 按通道归一化查询方向+有界半径（初值 1.0，clamp ±1.5）；`R6_MATCH` 加每尺度 β/b；`R6_SCALE` 加每尺度 softmax 证据权重；`ALL` 与 `R6_SCALE` 参数相同，仅训练损失另加 0.1 `L_ev`）→ DualStreamFusion → DCR。原型恢复 Run5 单位范数初始化（N(0,1/16) 抽样后逐原型归一并自由学习）；诊断固定 val 批/同模型标签（online/EMA），含条件熵、中性 P0、paired TP/FP/FN/TN、尺度权重与几何等。五臂训练/部署参数：`WO_ATTN` 1,988,943/1,951,364、`R6_QNORM` 1,993,112/1,955,468、`R6_MATCH` 1,993,120/1,955,476、`R6_SCALE`/`ALL` 1,993,124/1,955,480。Run6 runtime base commit `e185190`（28 文件，221,781 bytes）于 2026-12-23 02:31 上传，05:13:50 真实数据 CUDA 预检通过（readiness passed、real_data_checked=true、server_ready=true、fold_device=cuda、10 jobs，仅物理 GPU1 三槽），10/10 于 21:04:24 完成（墙钟 15h50m34s，全部 exit_code=0、每任务 1 个完整 TEST RESULTS 块、部署折叠最大差 3.58e-7–1.13e-6/二值差 0、逐图 per_image_cm.npz 复算通过）。正式 test F1（LEVIR/SYSU）：`WO_ATTN` 90.79/81.75%、`R6_QNORM` 90.79/81.69%、`R6_MATCH` 90.99/81.69%、`R6_SCALE` 90.90/81.70%、`ALL` 90.78/81.53%；实测部署 GFLOPs 0.942338（`WO_ATTN`）/0.956617（其余四臂；fvcore 支持算子口径，unsupported_count 17/21/22/23/23）。最佳轮 LEVIR：`WO_ATTN` ema@114、`R6_QNORM` online@156、`R6_MATCH` ema@136、`R6_SCALE` ema@107、`ALL` online@112；SYSU：`WO_ATTN` ema@12、其余四臂 online@7/8。同轮 `ALL−WO_ATTN` −0.015/−0.226 pp，`R6_SCALE−WO_ATTN` +0.110/−0.050 pp；单 seed、仅 LEVIR/SYSU、val 选模，不能宣称显著性/机制因果或达到阶段目标。远端旧 runtime 的 compare 顶层 protocol 校验 bug 把 10 个成功任务记入 `pipeline_status.json` failed（均 exit_code=0）；当前工作树已修复该 bug 与百分点显示，下载复核 complete=true/issues=[]。完整指标/归档/限制见根 `README.md`、`models/README.md`、`docs/temporary/CASA-DualStream/Run6/DualStream_Run6_GHPA优化与两库训练方案.md` §8、`docs/temporary/CASA-DualStream/Run6/models_and_metrics_CASA-DualStream_Run6.txt`、`docs/experiment_metrics.xlsx`（590 条数据行/137 行 FLOPs）与 `.codex/STATE.md`。
+- **上一轮完成并归档主线（Run5，8/8 完成并归档）**：`CASA-DualStream / Run5`（协议 `casa_dualstream_run5_v1`）。`models/` 曾保留该版：MobileNetV2 四尺度特征 → MCCD-GP（四臂均保留）→ 可关闭的双曲注意力（`WO_ATTN` 关闭整条注意力与 guide；`R4_SUP` 为 Run4 GHPA-R4；`TIED`/`ALL` 为 Run5 17 路联合双曲检索，`TIED` 正负原型共享每对半径、`ALL` 原型自由坐标）→ DualStreamFusion → DCR。四臂训练/部署参数 `ALL` `1,993,112/1,955,468`、`R4_SUP` `1,993,124/1,955,480`、`TIED` `1,993,144/1,955,500`、`WO_ATTN` `1,988,943/1,951,364`。2026-12-21 20:37:15 服务器预检通过并启动，2026-12-22 08:30:41 在物理 GPU1 三槽完成（4 arms × LEVIR/SYSU，约 11h53m，`failed=[]`），并已归档（详见下）；Run5 runtime 保持冻结，不要覆盖。
+- **Run5 结果摘要（8/8 完成并归档）**：seed 2334 下 LEVIR/SYSU × 四臂共 **8 组**仅用服务器物理 GPU1 三槽并行，2026-12-21 20:37:15 → 2026-12-22 08:30:41（约 11h53m，`pipeline_status.json` 为 `complete`、`failed=[]`；实际步数 LEVIR 40,182、SYSU 40,125）；`selection_split=val`、`independent_test=true`、test 主阈值 0.5，每任务 1 个完整 `TEST RESULTS` 块。正式指标、参数、GFLOPs 已写入 [Run5 TXT 快照](docs/temporary/CASA-DualStream/Run5/models_and_metrics_CASA-DualStream_Run5.txt)、[docs/experiment_metrics.xlsx](docs/experiment_metrics.xlsx)（580 条数据行、127 行含 FLOPs）、[Run5 方案 §8](docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md) 和 [根 README](README.md)。部署折叠最大差 4.77e-7–1.37e-6（≤2e-4），二值差 0。
 - **成本口径与 Run5 实测**（训练/部署参数 / 部署 GFLOPs；部署折叠后，`fvcore 0.1.5.post20221221` CPU 支持算子口径，1 MAC=1 FLOP）：
 
   | 臂 | 配置要点 | 训练参数 | 部署参数 | 部署GFLOPs |
@@ -50,8 +50,8 @@
   - 相对 Run4（跨轮只作参考）：同名 `ALL` LEVIR 90.82→90.98（+0.162 pp）、SYSU 80.51→81.93（+1.422 pp）；Run5 同时改注意力/监督、两库 EMA、编码器学习率倍率、深监督与增强，无同配方单因子对照，不能单组件归因；两轮均单 seed，WHU/CDD 未做 Run5/Run4 端到端训练。
 - **代价**：`WO_ATTN` 与 `R4_SUP` 参数量同 Run4 同名臂；`ALL` 比 `WO_ATTN` 训练多 4,169、部署多 4,104 参数，部署 GFLOPs 多 0.0143（+1.52%）；`TIED` 比 `ALL` 训练/部署多 32 参数（共享对数半径标量）。`WO_ATTN` 部署 GFLOPs 0.9423 同 Run4/Run3；ALL/TIED/R4_SUP 的 0.9566 相同受 fvcore 支持算子集合差异影响，不作真实算术量或延迟结论。
 - **Run5 关键路径**：`docs/temporary/CASA-DualStream/Run5/DualStream_Run5_GHPA与两库训练方案.md`（§8 正式结果与结论）、`models_and_metrics_CASA-DualStream_Run5.txt`（14 源码 + 580 指标行快照，127 行含 FLOPs）、`outputs/CASA-DualStream/Run5/<ARM>/<DATASET>/` 与服务器 `/home/yqwang/outputs/CASA-CD/CASA-DualStream/Run5/`、`train_scripts/CASA-DualStream/Run5/`（11 文件，三槽调度，仅 GPU1）、本地/服务器 `Run5/analysis/flops/run5_deploy_flops.json`。Run5 8 组已完成，不要重复启动；本地/服务器预检与归档已冻结。
-- **上一轮完成主线（Run4，8/8 完成并归档）**：`CASA-DualStream / Run4`（协议 `casa_dualstream_run4_v1`，2026-12-20 22:21 → 2026-12-21 09:46，约 11h25m；四臂 `ALL / WO_ATTN / WO_MCCD / BASE`；结构为能量半径归一化 MCCD-GP → GHPA-R4 → DualStreamFusion → DCR）。正式 test F1（LEVIR / SYSU）：`ALL` 90.82/80.51、`WO_ATTN` 90.73/81.29、`WO_MCCD` 90.75/80.46、`BASE` 90.66/81.12；SYSU 本轮不支持 Run4 结构有正收益，LEVIR 四臂 0.16 pp 极差无结构结论。参数量/GFLOPs（0.9566/0.9423/0.9640/0.8781）与 Run3 同名臂一致；代码在 git 历史，归档见 [Run4 TXT 快照](docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt)、[Run4 方案](docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)（§10）与根 README。WHU/CDD 未做 Run4 端到端训练。
-- **入库范围**：源码、说明、文档与参考文献、指标表、源码快照进 git；数据集、权重、日志、`outputs/`、凭据不入库。2026-12-19 工作区清理提交（`7897012`）已把旧归档、参考文献 PDF 入库；Run4 与 Run5 归档均已提交推送；Run6 审核修订后的代码、训练脚本、测试与本地文档已纳入本轮提交/推送（不包含未生成的结果/快照）。工作区应保持 clean。
+- **更早完成主线（Run4，8/8 完成并归档）**：`CASA-DualStream / Run4`（协议 `casa_dualstream_run4_v1`，2026-12-20 22:21 → 2026-12-21 09:46，约 11h25m；四臂 `ALL / WO_ATTN / WO_MCCD / BASE`；结构为能量半径归一化 MCCD-GP → GHPA-R4 → DualStreamFusion → DCR）。正式 test F1（LEVIR / SYSU）：`ALL` 90.82/80.51、`WO_ATTN` 90.73/81.29、`WO_MCCD` 90.75/80.46、`BASE` 90.66/81.12；SYSU 本轮不支持 Run4 结构有正收益，LEVIR 四臂 0.16 pp 极差无结构结论。参数量/GFLOPs（0.9566/0.9423/0.9640/0.8781）与 Run3 同名臂一致；代码在 git 历史，归档见 [Run4 TXT 快照](docs/temporary/CASA-DualStream/Run4/models_and_metrics_CASA-DualStream_Run4.txt)、[Run4 方案](docs/temporary/CASA-DualStream/Run4/DualStream_Run4_四库分析与重构方案.md)（§10）与根 README。WHU/CDD 未做 Run4 端到端训练。
+- **入库范围**：源码、说明、文档与参考文献、指标表、源码快照进 git；数据集、权重、日志、`outputs/`、凭据不入库。2026-12-19 工作区清理提交（`7897012`）已把旧归档、参考文献 PDF 入库；Run4、Run5 与 Run6 的归档（含 Run6 正式 10 组结果后的根 README、Run6 方案 §8、README、AGENTS/STATE、xlsx 与 Run6 TXT 快照）均已提交推送。工作区应保持 clean。
 - **历史**：Run3、Run2、Run1、Run7/MinorGoal、CASA-STRAC、CurvedTriOp 已停训或归档；旧轮脚本不能直接对当前 `models/` 运行，需要对应代码时从 git 历史取回。Run7 的模型提交是 `0752b0f`，Run1 是 `8269647`，CASA-STRAC 是 `392f2db`，CurvedTriOp 是 `b462694`，TAR Ablation Run2 的 SymCGStage 是 `034c985`。
 
 ---
@@ -60,9 +60,9 @@
 
 ```text
 CASA-CD/
-├─ README.md             # 主文档：Run6 当前工作树说明 + Run5 最新正式结果 + 历史沿革
-├─ AGENTS.md             # 项目工作约定 + 交接文档（2026-12-22 §0 已同步 Run6 当前树与 Run5 归档，§1–§11 多保留历史细节）
-├─ models/               # 当前工作树唯一模型树（Run6 本地实现、待上机；Run5 已完成训练并归档）
+├─ README.md             # 主文档：Run6 最新正式结果与工作树说明 + Run5/Run4 归档结果 + 历史沿革
+├─ AGENTS.md             # 项目工作约定 + 交接文档（2026-12-23 §0 已同步 Run6 归档与结果，§1–§11 多保留历史细节）
+├─ models/               # 当前唯一模型树（Run6 最新实现，正式 10 组已完成并归档；Run5 及更早归档）
 ├─ models_MoE/           # MoE 探索线（原 models_v1 系列整理而来）
 ├─ models_RepH/          # RepH / Simulation / WDMF-Net 等历史模型归档
 ├─ train_scripts/        # 各轮训练/预检/调度/汇总脚本
@@ -189,7 +189,7 @@ python train_scripts/CASA-DualStream/Run2/prepare.py --fold-device cpu
 
 ```text
 train_scripts/
-├─ CASA-DualStream/        # Run6 当前实现工作树（待上机）；Run5/Run4/Run3/Run2/Run1 归档
+├─ CASA-DualStream/        # Run6 最新实现与正式归档；Run5/Run4/Run3/Run2/Run1 历史归档
 ├─ CASA/                   # 更早基线与实验脚本（历史）
 ├─ CASA-CurvedTriOp/       # 已停训归档
 ├─ CASA-LRepExpand/        # 历史探索
@@ -405,7 +405,7 @@ python train_scripts/CASA-DualStream/Run2/collect_results.py
 ## 9. 常见坑（Run2 后更新）
 
 1. **不要把当前 `models/` 当成 Run5 或更早代码**：接口已换成 `--arm {WO_ATTN,R6_QNORM,R6_MATCH,R6_SCALE,ALL}`；Run5 及更早脚本、README 的命令不能直接照抄。需要旧轮代码时从对应 git 提交或旧 runtime 取回。
-2. **不要修改冻结 runtime**：本地 Run6 的 `outputs/CASA-DualStream/Run6/runtime/` 已随 `readiness.json` 冻结；服务器 Run5 的 runtime 也保持冻结。原地改文件会导致 manifest 不一致。改模型须重新运行本地预检并记录 STATE；服务器上传/预检/训练尚未授权。
+2. **不要修改冻结 runtime**：Run6 runtime（base commit `e185190`，28 文件，服务器 2026-12-23 预检通过）已随预检/正式运行保持冻结；Run5 runtime 同样冻结。本地 `outputs/CASA-DualStream/Run6/runtime/` 与服务器 runtime 不得原地改动；确需改动须用新 runtime、新目录重跑预检并在 `.codex/STATE.md` 记录原因，不能覆盖本次归档。
 3. **不要覆盖/重复启动 GPU1 队列**：Run2 已 8/8 完成且 GPU1 已释放；若重新开跑先看 `pipeline_status.json`、GPU 与进程。
 4. **服务器只准用 GPU1**：GPU0 常被他人任务占用；不能因为想要“更快”切到 GPU0。启动必须经过 `run_one.py`/`pipeline.py` 的物理卡绑定。
 5. **显存/并行**：不要按旧轮预算拍脑袋并行；Run2 只验证了 GPU1 上两 job 并行。并行期间留意 OOM；失败保留日志/权重，先定位再重跑。
@@ -420,16 +420,16 @@ python train_scripts/CASA-DualStream/Run2/collect_results.py
 14. **不要动无关文件和他人进程**：GPU0 外部任务、其他使用者目录、`.vscode/sftp.json` 凭据、预存无关脏文件都不能碰/提交。清理提交已完成，后续只 stage 本次改动。
 15. **Git push**：`$env:GIT_TERMINAL_PROMPT='0'; git push origin main`；若用户没有要求部署/推送的明确范围，先确认只提交本次相关文件，不带 outputs 或权重。凭据助手失效时不要把密码/证书粘到日志。
 16. **数据口径**：四库原始数据不在 git；WHU/CDD 的 Run2 正式训练尚未做（本轮 8 组只有 LEVIR/SYSU）；Run2 文档中的四库分析是冻结特征/统计诊断，不是 WHU/CDD 的端到端结果。
-17. **`.codex/STATE.md` 与本文关系**：STATE 记录逐日操作流水，可能有旧路径/旧数字；当前 `models/` 状态以本文 §0、根 README 顶部、`models/README.md` 与 Run6 方案为准；已有正式结论、参数、GFLOPs 以 Run5 方案（§8）及最近完成的 Run5 TXT 快照和 xlsx 为准。`RUN7_TASK.md` 等是历史任务单，不再代表当前主线。
+17. **`.codex/STATE.md` 与本文关系**：STATE 记录逐日操作流水，可能有旧路径/旧数字；当前 `models/` 状态以本文 §0、根 README 顶部、`models/README.md` 与 Run6 方案为准；已有正式结论、参数、GFLOPs 以 Run6 方案 §8.1、Run6 TXT 快照与 xlsx 为准（Run5 为上一轮归档参考）。`RUN7_TASK.md` 等是历史任务单，不再代表当前主线。
 18. **不伪造指标**：只有 TEST 块/正式评估产物存在时才可写数字；单 seed、无方差/显著性结论必须保留不确定性表述，不得把冻结分析探针当端到端提升。
 
 ---
 
 ## 10. 未结事项与下一步
 
-- **说明**：以下为跨轮遗留事项；Run6 当前工作树（按审核意见修订、本地验证通过，尚未上传/训练）见 §0、根 README 当前工作树小节、`models/README.md` 与 Run6 方案；Run5 最新正式结果与限制见 §0、根 README 顶部与 Run5 方案 §8，Run4 上一轮结果见根 README 的 Run4 小节和 Run4 方案 §10.4。
-- **Run6 尚未上传/训练**：`models/` 与 `train_scripts/CASA-DualStream/Run6/` 已完成本地实现、审核修订与 CPU 预检（`--allow-synthetic-data` 为本地合成数据接线回归，非服务器真实数据预检），尚未上传 runtime、未做服务器真实数据/CUDA 预检、未启动正式训练；无 Run6 正式 `TEST RESULTS` 与实测 GFLOPs。后续若获授权，须先确认 Run5 冻结 runtime 不被覆盖，再单独上传 Run6 runtime 并仅使用物理 GPU1。
-- **WHU / CDD 尚未进行 Run6/Run5/Run4 端到端训练评估**：Run5 最近 8 组只覆盖 LEVIR、SYSU；Run6 当前只设计了两库 10 组；WHU/CDD 只在 Run2/Run4 分析阶段做了四库统计和冻结特征/检索诊断，不能写成模型效果。
+- **说明**：以下为跨轮遗留事项；Run6 最新正式结果（10/10 完成并归档、实测 GFLOPs、限制）见 §0、根 `README.md` Run6 小节、`models/README.md`、Run6 方案 §8.1 与 `train_scripts/CASA-DualStream/Run6/README.md`；Run5 上一轮结果见 §0、Run5 方案 §8，Run4 更早结果见根 `README.md` Run4 小节和 Run4 方案 §10.4。
+- **Run6 已完成正式训练并归档**：`models/` 与 `train_scripts/CASA-DualStream/Run6/` 已完成两轮审核修订、本地验证与服务器真实数据 CUDA 预检（runtime `e185190`），10/10 于 2026-12-23 21:04:24 完成并归档；正式 test F1 与实测 GFLOPs 见 §0 和 Run6 方案 §8.1。当前没有获授权的待跑 Run6 队列；不得覆盖冻结 runtime 或重复启动已有 10 组（重跑须新 runtime/新授权）。
+- **WHU / CDD 尚未进行 Run6/Run5/Run4 端到端训练评估**：Run6 本轮 10 组与 Run5 8 组都只覆盖 LEVIR、SYSU；WHU/CDD 只在 Run2/Run4 分析阶段做了四库统计和冻结特征/检索诊断，不能写成模型效果。
 - **多 seed 与统计显著性**：Run5 单 seed 下 LEVIR 四臂极差 0.225 pp、SYSU `ALL` 低于关闭注意力 `WO_ATTN` 0.446 pp，不支持注意力/自由原型有可辩护净收益；两库均未达本轮阶段目标（LEVIR 91%、SYSU 83%）。Run4 单 seed 下 SYSU 各注意力臂也均低于 `WO_ATTN`/`BASE`。若要把任何结构增益作为稳定结论，需要更多 seed（含初始化/训练方差）和同口径配对检验，并按现有泄露/口径约定报告。
 - **GFLOPs 自动回填/复测**：目前 GFLOPs 实测 JSON 只在服务器，xlsx 重建后需手工/脚本回填；后续可把 `extract_metrics_to_excel.py` 或 collect 流程扩展为读取 `analysis/flops/run2_deploy_flops.json`，避免重跑丢失，并把 flops 分析产物同步到本地 outputs（仍不入 git）。若更改 `fvcore` 版本、输入分辨率或部署折叠配置，需要重测。
 - **文档小修**：根 `README.md` 中 Run1 设计文档的旧链接仍指向 `docs/temporary/CASA-DualStream_Run1_models改造设计.md`，实际归档路径是 `docs/temporary/过去的想法和快照/CASA-DualStream_Run1_models改造设计.md`；后续顺手修正即可。
@@ -441,8 +441,8 @@ python train_scripts/CASA-DualStream/Run2/collect_results.py
 
 | 版本 | 用途/状态 | 备份位置 |
 |---|---|---|
-| Run6 (`casa_dualstream_run6_v1`) | **当前 `models/` 工作树**，审核修订与本地 CPU 预检（合成夹具）通过，尚未上传/训练 | `models/`、`train_scripts/CASA-DualStream/Run6/`、`docs/temporary/CASA-DualStream/Run6/`、本地 `outputs/CASA-DualStream/Run6/runtime`（`readiness.json` passed，`real_data_checked=false`） |
-| Run5 (`casa_dualstream_run5_v1`) | **最近完成并归档主线**，8/8 完成并归档；代码在 git 历史 | `train_scripts/CASA-DualStream/Run5/`、`docs/temporary/CASA-DualStream/Run5/`、`outputs/CASA-DualStream/Run5/`、git 历史 |
+| Run6 (`casa_dualstream_run6_v1`) | **当前 `models/` 工作树 / 最近完成并归档主线**：10/10 正式完成（2026-12-23 21:04:24），本地/服务器 CUDA 预检通过，runtime `e185190` 冻结，正式 F1 与 GFLOPs 见 §0 和 Run6 方案 §8.1 | `models/`、`train_scripts/CASA-DualStream/Run6/`、`docs/temporary/CASA-DualStream/Run6/`、`outputs/CASA-DualStream/Run6/`、服务器 runtime `e185190` |
+| Run5 (`casa_dualstream_run5_v1`) | **上一轮完成并归档主线**，8/8 完成并归档；代码在 git 历史 | `train_scripts/CASA-DualStream/Run5/`、`docs/temporary/CASA-DualStream/Run5/`、`outputs/CASA-DualStream/Run5/`、git 历史 |
 | Run4 (`casa_dualstream_run4_v1`) | 上一轮完成主线，8/8 完成并归档；代码在 git 历史 | `train_scripts/CASA-DualStream/Run4/`、`docs/temporary/CASA-DualStream/Run4/`、`outputs/CASA-DualStream/Run4/`、git 历史含提交记录 |
 | Run3 (`casa_dualstream_run3_v1`) | 上一轮主线，8/8 完成并归档 | `train_scripts/CASA-DualStream/Run3/`、`docs/temporary/CASA-DualStream/Run3/`、git 历史含提交记录 |
 | Run2 (`casa_dualstream_run2_v1`) | 上一轮主线，8/8 完成；被 Run3 取代并保留归档 | `train_scripts/CASA-DualStream/Run2/`、`docs/temporary/CASA-DualStream/Run2/`、`outputs/.../Run2/` |
