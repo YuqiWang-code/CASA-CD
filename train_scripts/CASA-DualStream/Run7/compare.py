@@ -17,11 +17,14 @@ METRIC_LINE = re.compile(
 BEST_EPOCH = re.compile(r"\[BEST-EPOCH\]\s*(\d+)")
 SELECTION_SOURCE = re.compile(r"\[SELECTION-SOURCE\]\s*(online|ema)")
 RANK_LINE = re.compile(r"\[RANK-WEIGHT\]\s*([^\s]+)")
-DEPLOY_LINE = re.compile(r"\[DEPLOY-CHECK\]\s*maxdiff=([^ ]+)")
+DEPLOY_LINE = re.compile(
+    r"\[DEPLOY-CHECK\]\s*maxdiff=([^\s]+)"
+    r"(?:\s+binary_disagreement=(\d+))?")
 TIME_SCOPE = re.compile(r"\[TIME-SCOPE\]\s*complete_run")
 REQUIRED_FILES = (
     "train_log.txt", "result.json", "run_manifest.json",
     "evaluation_manifest.json", "deploy_check.json", "per_image_cm.npz",
+    "validation_diagnostics.json",
 )
 
 
@@ -87,11 +90,24 @@ def parse_test_block(block, model_arm, dataset, expected_rank=None):
     if expected_rank is not None and abs(rank_value - float(expected_rank)) > 1e-9:
         return None, f"TEST block rank weight {rank_value} != expected {expected_rank}"
     deploy = DEPLOY_LINE.search(block)
+    if deploy is None:
+        return None, "TEST block lacks [DEPLOY-CHECK]"
+    try:
+        deploy_max_diff = float(deploy.group(1))
+    except ValueError:
+        return None, "TEST block deploy maxdiff is invalid"
+    if not math.isfinite(deploy_max_diff) or deploy_max_diff < 0.0:
+        return None, "TEST block deploy maxdiff is invalid"
+    if deploy.group(2) is None:
+        return None, "TEST block lacks binary_disagreement"
+    deploy_binary = int(deploy.group(2))
     return dict(
         metrics=metrics, best_epoch=int(epoch.group(1)),
         selection_source=source.group(1),
         rank_weight=rank_value,
-        deploy_max_diff=float(deploy.group(1)) if deploy else None,
+        deploy_max_diff=deploy_max_diff,
+        deploy_max_diff_text=deploy.group(1),
+        deploy_binary_disagreement=deploy_binary,
     ), None
 
 
@@ -103,6 +119,13 @@ def _finite_number(value):
 def _number_matches(value, expected, tol=1e-9):
     return (_finite_number(value)
             and abs(float(value) - float(expected)) <= tol)
+
+
+def _number_list_matches(value, expected, tol=1e-9):
+    return (isinstance(value, (list, tuple))
+            and len(value) == len(expected)
+            and all(_number_matches(item, target, tol)
+                    for item, target in zip(value, expected)))
 
 
 def _metadata(result, manifest, job, dataset, issues):
@@ -217,6 +240,216 @@ def _check_per_image(path, job, dataset, expected_rank, result_metrics,
                     f"does not match TEST log {log_metrics[key]:.6f}")
 
 
+def _check_validation_diagnostics(path, job, dataset, expected_rank,
+                                  result, issues):
+    """Validate full-val diagnostics and return a compact metric payload."""
+    payload = _load_json(path, "validation_diagnostics.json", issues)
+    if payload is None:
+        return None
+    model_arm = C.model_arm(job)
+    expected_fields = (
+        ("protocol", C.PROTOCOL), ("dataset_name", dataset),
+        ("arm", model_arm), ("evaluated_split", "val"),
+        ("selection_split", C.SELECTION), ("threshold", 0.5),
+        ("rank_objective",
+         C.RANK_OBJECTIVE if expected_rank > 0.0 else None),
+    )
+    for key, expected in expected_fields:
+        if payload.get(key) != expected:
+            issues.append(
+                f"{job}/{dataset}: validation_diagnostics {key}="
+                f"{payload.get(key)!r} != {expected!r}")
+    if not _number_matches(payload.get("rank_weight"), expected_rank):
+        issues.append(
+            f"{job}/{dataset}: validation_diagnostics rank_weight mismatch")
+    fixed = payload.get("fixed_threshold_metrics")
+    if not isinstance(fixed, dict):
+        issues.append(
+            f"{job}/{dataset}: validation_diagnostics fixed_threshold_metrics missing")
+        return None
+    for key in ("tp", "fp", "fn"):
+        value = fixed.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            issues.append(
+                f"{job}/{dataset}: validation diagnostics {key} is invalid")
+    tp, fp, fn = fixed.get("tp"), fixed.get("fp"), fixed.get("fn")
+    if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+           for v in (tp, fp, fn)):
+        precision = tp / max(tp + fp, 1)
+        recall = tp / max(tp + fn, 1)
+        f1 = 2.0 * precision * recall / max(precision + recall, 1e-12)
+        for key, expected in (("precision", precision), ("recall", recall),
+                              ("f1", f1)):
+            value = fixed.get(key)
+            if not _finite_number(value) or abs(float(value) - expected) > 2e-6:
+                issues.append(
+                    f"{job}/{dataset}: validation diagnostics fixed {key} "
+                    f"{value!r} != {expected:.9f}")
+    if result is not None:
+        selected_val = result.get("selected_val_f1")
+        best_val = result.get("best_selection_f1")
+        for key, value in (("selected_val_f1", selected_val),
+                           ("best_selection_f1", best_val)):
+            if not _finite_number(value) or not 0.0 <= float(value) <= 1.0:
+                issues.append(
+                    f"{job}/{dataset}: result.json {key} is invalid")
+        if _finite_number(selected_val) and _finite_number(best_val):
+            if abs(float(selected_val) - float(best_val)) > 2e-6:
+                issues.append(
+                    f"{job}/{dataset}: result selected/best val F1 disagree")
+        if (_finite_number(selected_val) and _finite_number(fixed.get("f1"))
+                and abs(float(selected_val) - float(fixed["f1"])) > 2e-6):
+            issues.append(
+                f"{job}/{dataset}: result selected_val_f1 differs from "
+                "validation_diagnostics fixed F1")
+    discrimination = payload.get("discrimination")
+    spatial = payload.get("spatial")
+    if not isinstance(discrimination, dict) or not isinstance(spatial, dict):
+        issues.append(
+            f"{job}/{dataset}: validation_diagnostics discrimination/spatial missing")
+        return None
+    for key in ("total_positive", "total_negative"):
+        value = discrimination.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            issues.append(
+                f"{job}/{dataset}: validation diagnostics {key} is invalid")
+    for key in ("ap", "p_at_r80", "p_at_r90", "peak_f1"):
+        value = discrimination.get(key)
+        if not _finite_number(value) or not 0.0 <= float(value) <= 1.0:
+            issues.append(
+                f"{job}/{dataset}: validation diagnostics {key} is invalid")
+    count = discrimination.get("total_negative")
+    for key in ("empty_images", "empty_image_fp_pixels", "small_components",
+                "small_components_missed", "large_components",
+                "deep_interior_pixels", "deep_interior_tp", "deep_interior_fn",
+                "outside_band_change_fn", "outside_band_background_fp"):
+        value = spatial.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            issues.append(
+                f"{job}/{dataset}: validation diagnostics spatial.{key} invalid")
+    peak_threshold = discrimination.get("peak_f1_threshold")
+    if (not _finite_number(peak_threshold)
+            or not -8.0 <= float(peak_threshold) <= 8.0):
+        issues.append(
+            f"{job}/{dataset}: validation diagnostics peak_f1_threshold is invalid")
+    boundary = spatial.get("boundary_band")
+    interior = spatial.get("interior")
+    if not isinstance(boundary, dict) or not isinstance(interior, dict):
+        issues.append(
+            f"{job}/{dataset}: validation diagnostics boundary/interior missing")
+        return None
+    for block, label in ((boundary, "boundary_band"), (interior, "interior")):
+        for key in ("tp", "fp", "fn"):
+            value = block.get(key)
+            if value is not None and (
+                    not isinstance(value, int) or isinstance(value, bool)
+                    or value < 0):
+                issues.append(
+                    f"{job}/{dataset}: validation diagnostics {label}.{key} invalid")
+    histogram = payload.get("histogram")
+    if not isinstance(histogram, dict):
+        issues.append(
+            f"{job}/{dataset}: validation_diagnostics histogram missing")
+        return None
+    bins = histogram.get("bins")
+    neg_hist = histogram.get("global_negative_hist")
+    deep_hist = histogram.get("deep_interior_positive_hist")
+    if (not isinstance(bins, int) or isinstance(bins, bool) or bins <= 0
+            or not isinstance(neg_hist, list) or len(neg_hist) != bins
+            or not isinstance(deep_hist, list) or len(deep_hist) != bins
+            or any(not isinstance(v, int) or isinstance(v, bool) or v < 0
+                   for v in neg_hist + deep_hist)):
+        issues.append(
+            f"{job}/{dataset}: validation diagnostics histogram is invalid")
+        return None
+    for key, expected in (
+            ("score_low", -8.0), ("score_high", 8.0), ("step", 0.002)):
+        if not _number_matches(histogram.get(key), expected, tol=1e-12):
+            issues.append(
+                f"{job}/{dataset}: validation diagnostics histogram {key} is invalid")
+    if (sum(neg_hist) != discrimination.get("total_negative")
+            or sum(deep_hist) != spatial.get("deep_interior_pixels")
+            or histogram.get("deep_interior_pixels")
+            != spatial.get("deep_interior_pixels")):
+        issues.append(
+            f"{job}/{dataset}: validation diagnostics histogram total mismatch")
+        return None
+    if count is not None and count <= 0:
+        issues.append(
+            f"{job}/{dataset}: validation diagnostics has no negative pixels")
+
+    def _safe_float(mapping, key):
+        value = mapping.get(key)
+        return float(value) if _finite_number(value) else None
+
+    def _safe_int(mapping, key):
+        value = mapping.get(key)
+        return (int(value) if isinstance(value, int)
+                and not isinstance(value, bool) else None)
+
+    boundary_tp = _safe_int(boundary, "tp")
+    boundary_fp = _safe_int(boundary, "fp")
+    boundary_net_tp = (boundary_tp - boundary_fp
+                       if boundary_tp is not None and boundary_fp is not None else None)
+    compact = dict(
+        fixed_tp=_safe_int(fixed, "tp"),
+        fixed_fp=_safe_int(fixed, "fp"),
+        fixed_fn=_safe_int(fixed, "fn"),
+        ap=_safe_float(discrimination, "ap"),
+        p_at_r80=_safe_float(discrimination, "p_at_r80"),
+        p_at_r90=_safe_float(discrimination, "p_at_r90"),
+        peak_f1=_safe_float(discrimination, "peak_f1"),
+        peak_f1_threshold=_safe_float(discrimination, "peak_f1_threshold"),
+        deep_interior_fn=_safe_int(spatial, "deep_interior_fn"),
+        large_components=_safe_int(spatial, "large_components"),
+        small_component_miss_rate=_safe_float(spatial, "small_component_miss_rate"),
+        boundary_net_tp=boundary_net_tp,
+        interior_net_tp=_safe_int(interior, "tp"),
+        equal_fp_deep_interior_fn=None,
+    )
+    return dict(summary=compact, histogram=histogram, spatial=spatial,
+                fixed=fixed)
+
+
+def equal_fp_deep_interior_fn(diagnostics, target_fp):
+    """Interpolate deep-interior FN at an external equal-FP budget.
+
+    The diagnostic histogram is a fixed -8..8 raw-logit grid (8000 bins).
+    ``target_fp`` is usually the B baseline's full-val FP count at 0.5.
+    """
+    if not isinstance(diagnostics, dict):
+        return None
+    fixed = diagnostics.get("fixed", {})
+    spatial = diagnostics.get("spatial", {})
+    histogram = diagnostics.get("histogram", {})
+    if not all(isinstance(part, dict) for part in (fixed, spatial, histogram)):
+        return None
+    if target_fp is None or not _finite_number(target_fp) or target_fp < 0:
+        return None
+    own_fp = fixed.get("fp")
+    own_deep_fn = spatial.get("deep_interior_fn")
+    if (isinstance(own_fp, int) and isinstance(own_deep_fn, int)
+            and int(round(float(target_fp))) == own_fp):
+        return int(own_deep_fn)
+    neg_hist = histogram.get("global_negative_hist")
+    deep_hist = histogram.get("deep_interior_positive_hist")
+    if (not isinstance(neg_hist, list) or not isinstance(deep_hist, list)
+            or len(neg_hist) != len(deep_hist) or not neg_hist):
+        return None
+    fp_levels = [0]
+    fn_levels = [int(sum(deep_hist))]
+    fp_total = 0
+    fn_total = fn_levels[0]
+    for neg, deep in zip(reversed(neg_hist), reversed(deep_hist)):
+        fp_total += int(neg)
+        fn_total -= int(deep)
+        fp_levels.append(fp_total)
+        fn_levels.append(fn_total)
+    if float(target_fp) >= fp_levels[-1]:
+        return float(fn_levels[-1])
+    return float(np.interp(float(target_fp), fp_levels, fn_levels))
+
+
 def validate_job(job, dataset, directory):
     """Validate one Run7 job's complete artifact set and return a report row."""
     directory = Path(directory)
@@ -300,17 +533,51 @@ def validate_job(job, dataset, directory):
                     f"!= log={block['best_epoch']}")
             if result.get("best_selection_source") != block["selection_source"]:
                 issues.append(f"{job}/{dataset}: best selection source mismatch")
-            if (block["deploy_max_diff"] is not None
-                    and _finite_number(result.get("deploy_max_diff"))
-                    and abs(float(result["deploy_max_diff"])
-                            - block["deploy_max_diff"]) > 1e-9):
-                issues.append(f"{job}/{dataset}: deploy maxdiff differs from log")
+            if not _finite_number(result.get("deploy_max_diff")):
+                issues.append(f"{job}/{dataset}: result deploy_max_diff is invalid")
+            elif f"{float(result['deploy_max_diff']):.3e}" != block["deploy_max_diff_text"]:
+                issues.append(
+                    f"{job}/{dataset}: result deploy maxdiff="
+                    f"{float(result['deploy_max_diff']):.3e} differs from log "
+                    f"{block['deploy_max_diff_text']} at log precision")
+            if result.get("deploy_binary_disagreement") != block["deploy_binary_disagreement"]:
+                issues.append(
+                    f"{job}/{dataset}: binary disagreement result="
+                    f"{result.get('deploy_binary_disagreement')!r} != "
+                    f"log={block['deploy_binary_disagreement']}")
             if not _number_matches(block["rank_weight"], expected_rank):
                 issues.append(f"{job}/{dataset}: log rank weight mismatch")
         if result.get("deploy_verification") != "strict_fp32_fold_v1":
             issues.append(f"{job}/{dataset}: result deploy verification mismatch")
         if result.get("deploy_binary_disagreement") != 0:
             issues.append(f"{job}/{dataset}: result binary disagreement is nonzero")
+        for key, expected in (
+                ("max_steps_requested", C.MAX_STEPS[dataset]),
+                ("batch_size", C.BATCH_SIZE),
+                ("num_workers", C.NUM_WORKERS)):
+            value = result.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value != expected:
+                issues.append(
+                    f"{job}/{dataset}: result.json {key}={value!r} != {expected!r}")
+        if not _number_matches(result.get("encoder_lr_mult"),
+                               C.ENCODER_LR_MULT[dataset]):
+            issues.append(
+                f"{job}/{dataset}: result encoder_lr_mult="
+                f"{result.get('encoder_lr_mult')!r} != {C.ENCODER_LR_MULT[dataset]!r}")
+        if not _number_matches(result.get("ema_decay"), C.EMA_DECAY):
+            issues.append(f"{job}/{dataset}: result ema_decay mismatch")
+        if result.get("use_ema") is not True:
+            issues.append(f"{job}/{dataset}: result use_ema is not true")
+        if not _number_list_matches(result.get("deep_supervision_weights"),
+                                    C.DEEP_SUPERVISION_WEIGHTS[dataset]):
+            issues.append(
+                f"{job}/{dataset}: result deep_supervision_weights mismatch")
+        optimizer_steps = result.get("optimizer_steps")
+        if (not isinstance(optimizer_steps, int) or isinstance(optimizer_steps, bool)
+                or optimizer_steps < C.MAX_STEPS[dataset]):
+            issues.append(
+                f"{job}/{dataset}: result optimizer_steps={optimizer_steps!r} "
+                f"does not finish {C.MAX_STEPS[dataset]} steps")
 
     if manifest is not None:
         config = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
@@ -342,6 +609,56 @@ def validate_job(job, dataset, directory):
             issues.append(
                 f"{job}/{dataset}: run_manifest rank_weight="
                 f"{manifest.get('rank_weight')!r} != {expected_rank!r}")
+        for key, expected in (
+                ("max_steps_requested", C.MAX_STEPS[dataset]),
+                ("batch_size", C.BATCH_SIZE),
+                ("num_workers", C.NUM_WORKERS)):
+            value = config.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value != expected:
+                issues.append(
+                    f"{job}/{dataset}: run_manifest config.{key}={value!r} != {expected!r}")
+        if not _number_matches(config.get("encoder_lr_mult"),
+                               C.ENCODER_LR_MULT[dataset]):
+            issues.append(
+                f"{job}/{dataset}: run_manifest encoder_lr_mult mismatch")
+        if not _number_matches(config.get("ema_decay"), C.EMA_DECAY):
+            issues.append(f"{job}/{dataset}: run_manifest ema_decay mismatch")
+        if config.get("use_ema") is not True:
+            issues.append(f"{job}/{dataset}: run_manifest use_ema is not true")
+        if not _number_list_matches(config.get("deep_supervision_weights"),
+                                    C.DEEP_SUPERVISION_WEIGHTS[dataset]):
+            issues.append(
+                f"{job}/{dataset}: run_manifest deep_supervision_weights mismatch")
+        for key, expected in (
+                ("batch_size", C.BATCH_SIZE),
+                ("encoder_lr_mult", C.ENCODER_LR_MULT[dataset])):
+            if not _number_matches(manifest.get(key), expected):
+                issues.append(
+                    f"{job}/{dataset}: run_manifest {key}={manifest.get(key)!r} "
+                    f"!= {expected!r}")
+        if not _number_list_matches(manifest.get("deep_supervision_weights"),
+                                    C.DEEP_SUPERVISION_WEIGHTS[dataset]):
+            issues.append(
+                f"{job}/{dataset}: run_manifest deep_supervision_weights mismatch")
+        ema_meta = manifest.get("ema")
+        if not isinstance(ema_meta, dict) or ema_meta.get("enabled") is not True:
+            issues.append(f"{job}/{dataset}: run_manifest ema metadata invalid")
+        elif not _number_matches(ema_meta.get("decay"), C.EMA_DECAY):
+            issues.append(f"{job}/{dataset}: run_manifest ema decay mismatch")
+        actual_steps = manifest.get("actual_steps")
+        if (not isinstance(actual_steps, int) or isinstance(actual_steps, bool)
+                or actual_steps < C.MAX_STEPS[dataset]):
+            issues.append(
+                f"{job}/{dataset}: run_manifest actual_steps={actual_steps!r} "
+                f"does not finish {C.MAX_STEPS[dataset]} steps")
+        if result is not None:
+            steps = result.get("optimizer_steps")
+            if (isinstance(steps, int) and not isinstance(steps, bool)
+                    and isinstance(actual_steps, int) and not isinstance(actual_steps, bool)
+                    and steps != actual_steps):
+                issues.append(
+                    f"{job}/{dataset}: result optimizer_steps={steps} != "
+                    f"manifest actual_steps={actual_steps}")
         if result is not None:
             for key in ("protocol", "selection_split"):
                 if result.get(key) != config.get(key):
@@ -372,7 +689,8 @@ def validate_job(job, dataset, directory):
             "deploy_verification", "tolerance", "source_files",
             "selection_split", "independent_test", "test_primary_threshold",
             "deep_supervision_weights", "deep_supervision_keys", "ema",
-            "best_selection_source", "best_epoch")
+            "best_selection_source", "best_epoch", "best_selection_f1",
+            "selected_val_f1")
         missing = [key for key in required_eval if key not in evaluation]
         if missing:
             issues.append(
@@ -402,6 +720,17 @@ def validate_job(job, dataset, directory):
                     != result.get("deep_supervision_weights")):
                 issues.append(
                     f"{job}/{dataset}: evaluation_manifest does not match result.json")
+            for key in ("best_selection_f1", "selected_val_f1"):
+                a = evaluation.get(key)
+                b = result.get(key)
+                if not _number_matches(a, b, tol=2e-6):
+                    issues.append(
+                        f"{job}/{dataset}: evaluation_manifest {key}={a!r} "
+                        f"!= result {b!r}")
+
+    diagnostics = _check_validation_diagnostics(
+        directory / "validation_diagnostics.json", job, dataset, expected_rank,
+        result, issues)
 
     _check_per_image(
         directory / "per_image_cm.npz", job, dataset, expected_rank,
@@ -409,6 +738,7 @@ def validate_job(job, dataset, directory):
 
     values = result_metrics or {}
     f1_raw = values.get("F1")
+    val_f1_raw = result.get("selected_val_f1") if result is not None else None
     row = dict(
         job=job, model_arm=model_arm, dataset=dataset,
         rank_weight=metadata["rank_weight"],
@@ -416,6 +746,9 @@ def validate_job(job, dataset, directory):
         seed=metadata["seed"], interaction_seed=metadata["interaction_seed"],
         f1=None if f1_raw is None else round(f1_raw * 100, 2),
         f1_raw=f1_raw,
+        val_f1=(None if not _finite_number(val_f1_raw)
+                else round(float(val_f1_raw) * 100, 2)),
+        val_f1_raw=(float(val_f1_raw) if _finite_number(val_f1_raw) else None),
         best_epoch=block["best_epoch"] if block is not None else
         (result.get("best_epoch") if result is not None else None),
         best_selection_source=block["selection_source"] if block is not None else
@@ -425,6 +758,8 @@ def validate_job(job, dataset, directory):
         deploy_params_m=result.get("deploy_params_m") if result is not None else None,
         trainable_params_m=result.get("total_params_m") if result is not None else None,
         elapsed_seconds=result.get("elapsed_seconds") if result is not None else None,
+        validation=(diagnostics["summary"] if diagnostics is not None else None),
+        _diagnostics_payload=diagnostics,
         complete=not issues)
     return row, issues
 
@@ -447,6 +782,7 @@ PAIRS = (
     ("l_vs_b", "LEVIR-CD-256", "L", "B"),
     ("e_vs_l", "LEVIR-CD-256", "E", "L"),
     ("h_vs_e", "LEVIR-CD-256", "H", "E"),
+    ("h_vs_l", "LEVIR-CD-256", "H", "L"),
     ("e_vs_b", "LEVIR-CD-256", "E", "B"),
     ("h_vs_b", "LEVIR-CD-256", "H", "B"),
 )
@@ -480,23 +816,45 @@ def main():
     interaction_seed = unique_meta("interaction_seed")
 
     by_key = {(row["job"], row["dataset"]): row for row in rows}
+    diagnostic_payloads = {
+        (row["job"], row["dataset"]): row.pop("_diagnostics_payload", None)
+        for row in rows
+    }
     comparisons = {}
+    val_comparisons = {}
     names = []
     for name, _dataset, _left, _right in PAIRS:
         if name not in comparisons:
             comparisons[name] = {dataset: None for dataset in C.DATASETS}
+            val_comparisons[name] = {dataset: None for dataset in C.DATASETS}
             names.append(name)
     for name, dataset, left_job, right_job in PAIRS:
         left = by_key.get((left_job, dataset), {}).get("f1_raw")
         right = by_key.get((right_job, dataset), {}).get("f1_raw")
         comparisons[name][dataset] = delta(left, right)
+        left_val = by_key.get((left_job, dataset), {}).get("val_f1_raw")
+        right_val = by_key.get((right_job, dataset), {}).get("val_f1_raw")
+        val_comparisons[name][dataset] = delta(left_val, right_val)
+
+    for row in rows:
+        payload = diagnostic_payloads.get((row["job"], row["dataset"]))
+        summary = row.get("validation")
+        if payload is None or not isinstance(summary, dict):
+            continue
+        baseline = by_key.get(("B", row["dataset"]), {}).get("validation")
+        target_fp = baseline.get("fixed_fp") if isinstance(baseline, dict) else None
+        equal_fn = equal_fp_deep_interior_fn(payload, target_fp)
+        summary["equal_fp_deep_interior_fn"] = equal_fn
+        summary["equal_fp_target"] = target_fp
 
     complete = len(issues) == 0 and all(row["complete"] for row in rows)
     for row in rows:
         row.pop("f1_raw")
+        row.pop("val_f1_raw")
     payload = dict(protocol=protocol, selection=selection, seed=seed,
                    interaction_seed=interaction_seed, rows=rows,
-                   comparisons=comparisons, issues=issues, complete=complete)
+                   comparisons=comparisons, val_comparisons=val_comparisons,
+                   issues=issues, complete=complete)
     (root / "comparison.json").write_text(
         json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -509,28 +867,64 @@ def main():
                  seed if seed is not None else meta_text,
                  interaction_seed if interaction_seed is not None else meta_text),
              "",
-             "| job | model arm | R weight | dataset | F1 (%) | R / P (%) | best epoch | source | deploy (M) | complete |",
-             "|---|---|---:|---|---:|---|---:|---|---:|---|"]
+             "| job | model arm | R weight | dataset | Test F1 (%) | Val F1 (%) | R / P (%) | best epoch | source | deploy (M) | complete |",
+             "|---|---|---:|---|---:|---:|---|---:|---|---:|---|"]
     for row in rows:
         rw = row["rank_weight"]
-        lines.append("| {job} | {arm} | {rw} | {ds} | {f1} | {rp} | {ep} | {src} | {p} | {ok} |".format(
+        lines.append("| {job} | {arm} | {rw} | {ds} | {f1} | {valf1} | {rp} | {ep} | {src} | {p} | {ok} |".format(
             job=row["job"], arm=row["model_arm"],
             rw="—" if rw is None else f"{rw:.2f}", ds=row["dataset"],
             f1="—" if row["f1"] is None else f"{row['f1']:.2f}",
+            valf1="—" if row.get("val_f1") is None else f"{row['val_f1']:.2f}",
             rp="—" if row["recall"] is None else f"{row['recall']:.2f} / {row['precision']:.2f}",
             ep="—" if row["best_epoch"] is None else row["best_epoch"],
             src="—" if row["best_selection_source"] is None else row["best_selection_source"],
             p="—" if row["deploy_params_m"] is None else f"{row['deploy_params_m']:.4f}",
             ok="yes" if row["complete"] else "NO",
         ))
+    lines += ["", "## Full-val diagnostics (post-selection, threshold 0.5)", "",
+              "| job | dataset | fixed TP/FP/FN | AP | P@R80 | P@R90 | peak F1 | deep interior FN | equal-FP deep interior FN | small miss | boundary net TP | interior net TP |",
+              "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+
+    def _fmt_validation(value, spec):
+        return "—" if not _finite_number(value) else format(float(value), spec)
+
+    for row in rows:
+        v = row.get("validation")
+        if not isinstance(v, dict):
+            lines.append(f"| {row['job']} | {row['dataset']} | — | — | — | — | — | — | — | — | — | — |")
+            continue
+        lines.append(
+            "| {job} | {ds} | {tp}/{fp}/{fn} | {ap:.4f} | {p80:.4f} | {p90:.4f} | "
+            "{peak:.4f} | {deep} | {eq} | {miss} | {bn} | {it} |".format(
+                job=row["job"], ds=row["dataset"],
+                tp="—" if v.get("fixed_tp") is None else v["fixed_tp"],
+                fp="—" if v.get("fixed_fp") is None else v["fixed_fp"],
+                fn="—" if v.get("fixed_fn") is None else v["fixed_fn"],
+                ap=_fmt_validation(v.get("ap"), ".4f"),
+                p80=_fmt_validation(v.get("p_at_r80"), ".4f"),
+                p90=_fmt_validation(v.get("p_at_r90"), ".4f"),
+                peak=_fmt_validation(v.get("peak_f1"), ".4f"),
+                deep=v.get("deep_interior_fn"),
+                eq=("—" if v.get("equal_fp_deep_interior_fn") is None
+                    else f"{v['equal_fp_deep_interior_fn']:.3f}"),
+                miss=("—" if v.get("small_component_miss_rate") is None
+                      else f"{v['small_component_miss_rate']:.4f}"),
+                bn=("—" if v.get("boundary_net_tp") is None else v["boundary_net_tp"]),
+                it=("—" if v.get("interior_net_tp") is None else v["interior_net_tp"]),
+            ))
     lines += ["", "## Paired deltas (pp, left − right)", "",
-              "| contrast | " + " | ".join(C.DATASETS) + " |",
-              "|---|" + "|".join("---:" for _ in C.DATASETS) + "|"]
+              "| contrast | dataset | ΔTest F1 | ΔVal F1 |",
+              "|---|---|---:|---:|"]
     for name in names:
-        values = comparisons[name]
-        cells = ["—" if values.get(ds) is None else f"{values[ds]:+.3f}"
-                 for ds in C.DATASETS]
-        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+        for _name, dataset, _left, _right in PAIRS:
+            if _name != name:
+                continue
+            test_value = comparisons[name].get(dataset)
+            val_value = val_comparisons[name].get(dataset)
+            test_cell = "—" if test_value is None else f"{test_value:+.3f}"
+            val_cell = "—" if val_value is None else f"{val_value:+.3f}"
+            lines.append(f"| {name} | {dataset} | {test_cell} | {val_cell} |")
     missing = [f"{row['job']}/{row['dataset']}" for row in rows
                if not row["complete"] or row["f1"] is None]
     if missing:

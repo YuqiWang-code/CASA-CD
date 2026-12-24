@@ -38,9 +38,9 @@ def main():
         *C.model_options(args.job),
         "--seed", str(C.seed_for(args.job)),
         "--interaction-seed", str(C.seed_for(args.job)),
-        "--batch-size", "32",
+        "--batch-size", str(C.BATCH_SIZE),
         "--max-steps", str(C.max_steps(args.dataset)),
-        "--num-workers", "1",
+        "--num-workers", str(C.NUM_WORKERS),
         "--selection-split", C.SELECTION,
         "--device", "cuda",
     ]

@@ -326,6 +326,42 @@ def _one_batch(loader):
     raise RuntimeError("loader produced no batches")
 
 
+def _grad_nonzero(parameter):
+    return (parameter.grad is not None
+            and bool(torch.isfinite(parameter.grad).all())
+            and torch.count_nonzero(parameter.grad).item() > 0)
+
+
+def _interaction_bypass(model, images, arm):
+    """Compare the updated model with its learned interaction residual gated off."""
+    if arm == "B":
+        return True, 0.0
+    with torch.no_grad():
+        full = model(images[:, :3], images[:, 3:], return_aux=True)[0]
+    saved = []
+    try:
+        with torch.no_grad():
+            for interaction in model.interactions.values():
+                w_ctx = getattr(interaction, "w_ctx", None)
+                parameters = [interaction.w_loc.weight]
+                if w_ctx is not None:
+                    parameters.append(w_ctx.weight)
+                for parameter in parameters:
+                    if parameter is None:
+                        continue
+                    saved.append((parameter, parameter.detach().clone()))
+                    parameter.zero_()
+            bypassed = model(images[:, :3], images[:, 3:], return_aux=True)[0]
+    finally:
+        with torch.no_grad():
+            for parameter, value in saved:
+                parameter.copy_(value)
+    diff = max(float((a - b).abs().max()) for a, b in zip(full, bypassed))
+    if not torch.isfinite(torch.tensor(diff)) or diff <= 0.0:
+        raise RuntimeError(f"updated interaction bypass is a no-op: diff={diff}")
+    return True, diff
+
+
 def smoke(job, dataset_name, batch, source="synthetic_fixture",
           device_name="cpu"):
     """One real/fixture-data training step for one planned Run7 job."""
@@ -376,6 +412,57 @@ def smoke(job, dataset_name, batch, source="synthetic_fixture",
     for value in ema.state_dict().values():
         if value.is_floating_point() and not torch.isfinite(value).all():
             raise RuntimeError(f"non-finite EMA state for {job}/{dataset_name}")
+
+    # P0-3: check gradients on a second backward pass through the updated
+    # interactions, then evaluate bypass and deployment folding on this same
+    # updated model (not a fresh zero-gate initialization).
+    optimizer.zero_grad()
+    model.train()
+    logits2, _aux2 = model(images[:, :3], images[:, 3:], return_aux=True)
+    loss2, segmentation2, rank2 = training_losses(
+        logits2, target, deep_weights, rank_weight)
+    if not all(torch.isfinite(value).all()
+               for value in (loss2, segmentation2, rank2)):
+        raise RuntimeError(
+            f"non-finite second smoke loss for {job}/{dataset_name}")
+    loss2.backward()
+    for name, parameter in model.named_parameters():
+        if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
+            raise RuntimeError(
+                f"non-finite second smoke gradient for {job}/{dataset_name}: {name}")
+    if model_arm != "B":
+        for stage, interaction in model.interactions.items():
+            required = [
+                ("phi1.conv.weight", interaction.phi1.conv.weight),
+                ("phi3.conv.weight", interaction.phi3.conv.weight),
+                ("w_loc.weight", interaction.w_loc.weight),
+            ]
+            if model_arm in ("E", "H"):
+                required.extend([
+                    ("w_m.weight", interaction.w_m.weight),
+                    ("w_ctx.weight", interaction.w_ctx.weight),
+                ])
+            for name, parameter in required:
+                if not _grad_nonzero(parameter):
+                    raise RuntimeError(
+                        f"missing/nonzero gradient after update for "
+                        f"{job}/{dataset_name} {stage}.{name}")
+    gradient_checks = True
+    model.eval()
+    updated_deploy, updated_report = verify_deployment(
+        model, images.to(device).float())
+    updated_deployable = count(updated_deploy)
+    if updated_deployable != C.DEPLOY_PARAMS[job]:
+        raise RuntimeError(
+            f"updated deploy parameter mismatch for {job}: "
+            f"{updated_deployable} != {C.DEPLOY_PARAMS[job]}")
+    if (float(updated_report["max_diff"]) > 2e-4
+            or int(updated_report["binary_disagreement"]) != 0):
+        raise RuntimeError(f"updated deployment fold failed for {job}")
+    bypass_passed, bypass_diff = _interaction_bypass(
+        model, images.to(device).float(), model_arm)
+    model.train()
+
     deploy = CASANet(
         None, arm=model_arm,
         interaction_seed=C.seed_for(job)).eval().switch_to_deploy()
@@ -396,7 +483,17 @@ def smoke(job, dataset_name, batch, source="synthetic_fixture",
         scheduled_base_lr=float(scheduled_base_lr),
         optimizer_group_lrs=group_lrs, pretrained=pretrained,
         ema_step=True, trainable_params=trainable,
-        deploy_params=deployable)
+        deploy_params=deployable, optimizer_steps_completed=1,
+        second_loss=float(loss2.detach()),
+        gradient_checks=gradient_checks,
+        updated_deploy_max_diff=float(updated_report["max_diff"]),
+        updated_deploy_per_scale_max_diff=list(
+            updated_report["per_scale_max_diff"]),
+        updated_deploy_binary_disagreement=int(
+            updated_report["binary_disagreement"]),
+        updated_deploy_params=updated_deployable,
+        interaction_bypass_passed=bool(bypass_passed),
+        interaction_bypass_max_diff=float(bypass_diff))
     if trainable != C.TRAINABLE_PARAMS[job]:
         raise RuntimeError(f"trainable parameter mismatch for {job}: "
                            f"{trainable} != {C.TRAINABLE_PARAMS[job]}")
@@ -404,10 +501,12 @@ def smoke(job, dataset_name, batch, source="synthetic_fixture",
         raise RuntimeError(f"deploy parameter mismatch for {job}: "
                            f"{deployable} != {C.DEPLOY_PARAMS[job]}")
     print(f"[PREPARE] smoke {job}/{dataset_name} (arm {model_arm}, r={rank_weight}) "
-          f"on {device_name}: loss={loss.item():.4f} "
-          f"seg={segmentation_loss.item():.4f} rank={rank_loss.item():.4f} "
-          f"params={trainable}/{deployable}")
-    del model, deploy, ema, images, target, logits, _aux
+           f"on {device_name}: loss={loss.item():.4f} "
+           f"seg={segmentation_loss.item():.4f} rank={rank_loss.item():.4f} "
+           f"params={trainable}/{deployable} "
+           f"updated_fold={updated_report['max_diff']:.3e} "
+           f"bypass_diff={bypass_diff:.3e}")
+    del model, deploy, ema, images, target, logits, _aux, updated_deploy
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return payload
@@ -575,6 +674,7 @@ def main():
     C.ROOT.mkdir(parents=True, exist_ok=True)
     if not args.skip_runtime:
         build_runtime()
+    runtime_prepared = not args.skip_runtime
     subprocess.run([sys.executable, str(C.SCRIPTS / "validate.py")], check=True)
     run_local_tests()
     datasets = []
@@ -618,10 +718,24 @@ def main():
                 for key in ("per_image_summary", "evaluation_manifest",
                             "per_image_npz"))
         for item in evaluations)
+    gradient_checks = all(bool(item.get("gradient_checks")) for item in results)
+    noop_guards = all(
+        bool(item.get("interaction_bypass_passed"))
+        if C.model_arm(item.get("arm")) != "B" else True
+        for item in results)
+    updated_folding_ok = all(
+        item.get("updated_deploy_max_diff") is not None
+        and float(item["updated_deploy_max_diff"]) <= 2e-4
+        and item.get("updated_deploy_binary_disagreement") == 0
+        for item in results)
     server_ready = (
         real_data_checked
         and smoke_device.startswith("cuda")
-        and args.fold_device.startswith("cuda"))
+        and args.fold_device.startswith("cuda")
+        and runtime_prepared
+        and updated_folding_ok
+        and gradient_checks
+        and noop_guards)
     total = gpu_total_mib()
     schedule = dict(
         protocol=C.PROTOCOL, slots_per_gpu=C.SLOTS,
@@ -651,8 +765,10 @@ def main():
             for dataset in C.DATASETS},
         preflight_artifacts=str(preflight_root),
         server_ready=server_ready,
+        runtime_prepared=runtime_prepared,
         per_image_metrics=per_image_checked,
-        noop_guards=True, gradient_checks=True,
+        noop_guards=noop_guards, gradient_checks=gradient_checks,
+        updated_folding_ok=updated_folding_ok,
         trainable_params={job: C.TRAINABLE_PARAMS[job]
                           for job in C.ARM_ORDER},
         deploy_params={job: C.DEPLOY_PARAMS[job] for job in C.ARM_ORDER},

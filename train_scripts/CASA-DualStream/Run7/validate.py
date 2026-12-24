@@ -66,7 +66,7 @@ EXPECTED_JOBS = (
 EXPECTED_TRAINABLE = {
     "B": 1_988_943, "L": 2_052_687, "E": 2_058_831, "H": 2_058_831}
 EXPECTED_DEPLOY = {
-    "B": 1_951_364, "L": 2_014_980, "E": 2_021_124, "H": 2_021_124}
+    "B": 1_951_364, "L": 2_015_108, "E": 2_021_252, "H": 2_021_252}
 EXPECTED_RANK = {
     "B": 0.0, "B_R": 0.05, "L": 0.0, "E": 0.0, "E_R": 0.05,
     "H": 0.0, "H_R": 0.05,
@@ -88,6 +88,7 @@ def audit_config():
     assert C.SEED == 2334 and C.SELECTION == "val"
     assert C.GPUS == (1,), C.GPUS
     assert C.SLOTS == 3 and C.HEADROOM == 1024
+    assert C.NUM_WORKERS == 1 and C.BATCH_SIZE == 32
     assert C.RANK_WEIGHT == 0.05 and T.RANK_WEIGHT == 0.05
     assert C.RANK_OBJECTIVE == RANK_OBJECTIVE == T.RANK_OBJECTIVE
     assert C.ARM_ORDER == ("B", "B_R", "L", "E", "E_R", "H", "H_R")
@@ -182,6 +183,8 @@ def audit_cli():
     assert actions["device"].default == "cuda"
     assert actions["rank_weight"].default == 0.0
     assert actions["use_ema"].default is None
+    assert actions["batch_size"].default == 32
+    assert actions["num_workers"].default == 1
     for job in C.ARM_ORDER:
         argv = [
             "--dataset-root", "data", "--output-dir", "out",
@@ -374,6 +377,11 @@ def audit_model_arm(arm, base_outputs, image, target):
     optimizer.step()
     optimizer.zero_grad()
     model.eval()
+    updated_deploy, updated_report = verify_deployment(model, image)
+    assert updated_report["max_diff"] <= 2e-4, (arm, updated_report)
+    assert updated_report["binary_disagreement"] == 0, (arm, updated_report)
+    assert count(updated_deploy) == EXPECTED_DEPLOY[arm], (arm, count(updated_deploy))
+    del updated_deploy
     with torch.no_grad():
         updated = model(image[:, :3], image[:, 3:], return_aux=True)[0]
     changed = max(float((before - after).abs().max())
@@ -435,6 +443,34 @@ def audit_runtime_scripts():
     print("[VALIDATE] Run7 runtime scripts and pipeline --dry-run OK")
 
 
+def audit_pipeline_memory_regression():
+    """Guard fit() against counting neither external use nor unspent reserves."""
+    original = (P.free_memory, P.total_memory, P.process_memory)
+    try:
+        total, external, reserved = 32607, 6144, 10500
+        candidate = ("B", "SYSU-CD-256")
+        # Review scenario: external 6144 MiB, two active B jobs each actually
+        # using 2000 MiB of their 10500 MiB reservation, 1024 MiB headroom.
+        active = {101: dict(reserved=reserved), 102: dict(reserved=reserved)}
+        P.total_memory = lambda gpu: total
+        P.free_memory = lambda gpu: total - external - 2000 * len(active)
+        P.process_memory = lambda gpu: {pid: 2000 for pid in active}
+        chosen = P.fit([candidate], active, total, 1, {"B": reserved})
+        assert chosen is None, "fit() ignores external use/unspent reservations"
+
+        # One active job with 2000 MiB actually used leaves enough for a
+        # second B job after charging external use, unspent reservation and
+        # headroom.
+        active_one = {101: dict(reserved=reserved)}
+        P.free_memory = lambda gpu: total - external - 2000
+        P.process_memory = lambda gpu: {101: 2000}
+        chosen = P.fit([candidate], active_one, total, 1, {"B": reserved})
+        assert chosen == candidate, "fit() rejects a feasible second B job"
+    finally:
+        P.free_memory, P.total_memory, P.process_memory = original
+    print("[VALIDATE] Run7 pipeline memory scheduling regression OK")
+
+
 def main():
     torch.set_num_threads(4)
     audit_config()
@@ -442,6 +478,7 @@ def main():
     audit_formulas()
     audit_models()
     audit_runtime_scripts()
+    audit_pipeline_memory_regression()
     print("[VALIDATE] Run7 audit passed")
 
 

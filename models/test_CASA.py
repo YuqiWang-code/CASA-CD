@@ -24,9 +24,9 @@ from model.temporal_interaction import (
 
 PARAM_TARGETS = {
     "B": (1_988_943, 1_951_364),
-    "L": (2_052_687, 2_014_980),
-    "E": (2_058_831, 2_021_124),
-    "H": (2_058_831, 2_021_124),
+    "L": (2_052_687, 2_015_108),
+    "E": (2_058_831, 2_021_252),
+    "H": (2_058_831, 2_021_252),
 }
 
 
@@ -105,6 +105,30 @@ def test_shared_initialization_and_interaction_seed():
     assert any(
         not torch.equal(shared_state[key], other_state[key])
         for key in shared_state if key.startswith("interactions."))
+    # E/H consume extra RNG state for w_m/w_ctx; per-stage forked seeds must
+    # keep all common S2/S3 interaction parameters identical at construction.
+    states = {"L": shared_state}
+    for other_arm in ("E", "H"):
+        torch.manual_seed(123)
+        other = CASANet(None, arm=other_arm, interaction_seed=9).eval()
+        states[other_arm] = other.state_dict()
+    for left_arm, right_arm in (("L", "E"), ("L", "H"), ("E", "H")):
+        for stage in ("s2", "s3"):
+            prefix = f"interactions.{stage}."
+            left = {key[len(prefix):]: value
+                    for key, value in states[left_arm].items()
+                    if key.startswith(prefix)}
+            right = {key[len(prefix):]: value
+                     for key, value in states[right_arm].items()
+                     if key.startswith(prefix)}
+            common = set(left) & set(right)
+            assert {"phi1.conv.weight", "phi3.conv.weight",
+                    "w_loc.weight"} <= common
+            for key in sorted(common):
+                assert torch.equal(left[key], right[key]), (
+                    left_arm, right_arm, stage, key)
+            if (left_arm, right_arm) == ("E", "H"):
+                assert {"w_m.weight", "w_ctx.weight"} <= common
 
 
 def test_initial_output_and_update_gradients():
@@ -170,6 +194,10 @@ def test_temporal_interaction_symmetry_and_geometry():
 
     zero = torch.zeros(2, 3)
     assert torch.equal(unit_last_dim(zero), zero)
+    zero_grad = zero.clone().requires_grad_(True)
+    unit_last_dim(zero_grad).sum().backward()
+    assert zero_grad.grad is not None
+    assert torch.isfinite(zero_grad.grad).all()
     unit = unit_last_dim(torch.tensor([[3.0, 4.0, 0.0]]))
     assert torch.allclose(unit.norm(dim=-1), torch.ones(1))
     bounded = bounded_norm_map(torch.tensor([[3.0, 4.0]]))
@@ -253,6 +281,15 @@ def test_mccd_terms_and_fold_smoke():
     assert torch.allclose(c, torch.sign(m) * F.relu(m.abs() - 0.5 * d.abs()))
     assert torch.allclose(r, m - c)
 
+    from model.dual_tar import MultiScaleDualTAR
+    dual = MultiScaleDualTAR().eval()
+    probe = torch.randn(2, 64, 8, 8)
+    with torch.no_grad():
+        for conv in dual.align_convs:
+            assert torch.all(conv.weight[:, 0, 1, 1] == 1.0)
+            assert torch.count_nonzero(conv.weight[:, 0, 1, 1] - 1.0) == 0
+            assert torch.allclose(conv(probe), probe, atol=1e-6, rtol=0.0)
+
     torch.manual_seed(31)
     x = torch.randn(2, 6, 32, 32)
     for arm in ("B", "L", "E", "H"):
@@ -273,6 +310,29 @@ def test_mccd_terms_and_fold_smoke():
         # Deployment switch is idempotent and does not remove live parameters.
         deploy.switch_to_deploy()
         assert sum(p.numel() for p in deploy.parameters()) == PARAM_TARGETS[arm][1]
+
+
+def test_deployment_fold_preserves_device_and_dtype():
+    from model.str_reparam import RepDW3, RepPW1x1, RepPairFuse1x1
+    from model.temporal_interaction import ConvBNSiLU
+
+    modules = (
+        ("ConvBNSiLU", ConvBNSiLU(4, 4, 1)),
+        ("RepDW3", RepDW3(4)),
+        ("RepPW1x1", RepPW1x1(4)),
+        ("RepPairFuse1x1", RepPairFuse1x1(4)),
+    )
+    for name, module in modules:
+        module = module.to(device="meta")
+        module.switch_to_deploy()
+        parameters = list(module.parameters())
+        assert parameters, name
+        assert all(parameter.device.type == "meta"
+                   and parameter.dtype == torch.float32
+                   for parameter in parameters), name
+        count = len(parameters)
+        module.switch_to_deploy()
+        assert len(list(module.parameters())) == count, name
 
 
 def test_rank_loss_and_training_losses():

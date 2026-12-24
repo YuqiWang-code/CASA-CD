@@ -113,8 +113,9 @@ class MultiScaleDualTAR(nn.Module):
         for conv in self.align_convs:
             nn.init.zeros_(conv.weight)
             with torch.no_grad():
-                conv.weight[:, :, 1, 1].set_(torch.eye(
-                    dim, dtype=conv.weight.dtype, device=conv.weight.device))
+                # Depthwise kernel shape is (C, 1, 3, 3): initialize each
+                # channel's centre tap to one so the block starts as identity.
+                conv.weight[:, 0, 1, 1].fill_(1.0)
 
     def forward(self, pre_feats, post_feats):
         if len(pre_feats) != len(self.stages) or len(post_feats) != len(self.stages):

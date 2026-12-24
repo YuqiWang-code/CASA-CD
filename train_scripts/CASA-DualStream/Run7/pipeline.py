@@ -25,6 +25,35 @@ def free_memory(gpu):
          '--format=csv,noheader,nounits'], text=True).strip())
 
 
+def total_memory(gpu):
+    return int(subprocess.check_output(
+        ['nvidia-smi', '-i', str(gpu), '--query-gpu=memory.total',
+         '--format=csv,noheader,nounits'], text=True).strip())
+
+
+def process_memory(gpu):
+    """Return {pid: used MiB} for compute processes visible on this GPU."""
+    try:
+        output = subprocess.check_output(
+            ['nvidia-smi', '-i', str(gpu), '--query-compute-apps=pid,used_gpu_memory',
+             '--format=csv,noheader,nounits'], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    usage = {}
+    for line in output.splitlines():
+        fields = [field.strip() for field in line.split(',')]
+        if len(fields) != 2:
+            continue
+        try:
+            pid = int(fields[0])
+            mib = int(float(fields[1]))
+        except ValueError:
+            # Windows WDDM reports [N/A]; treat the exact usage as unknown.
+            continue
+        usage[pid] = usage.get(pid, 0) + max(mib, 0)
+    return usage
+
+
 def job_key(job):
     return '/'.join(job)
 
@@ -71,8 +100,22 @@ def active_run7_children():
 def fit(pending, active, budget, gpu, reservations):
     if not pending or len(active) >= SLOTS:
         return None
-    available = min(budget - sum(item['reserved'] for item in active.values()),
-                    free_memory(gpu) - HEADROOM)
+    free = free_memory(gpu)
+    try:
+        total = total_memory(gpu)
+    except (OSError, subprocess.CalledProcessError):
+        total = budget + HEADROOM
+    usage = process_memory(gpu)
+    own_used = sum(usage.get(pid, 0) for pid in active)
+    external_used = max(total - free - own_used, 0)
+    reserved_total = sum(int(item['reserved']) for item in active.values())
+    unspent_reserved = sum(
+        max(int(item['reserved']) - int(usage.get(pid, 0)), 0)
+        for pid, item in active.items())
+    available = min(
+        budget - external_used - reserved_total,
+        free - unspent_reserved - HEADROOM,
+    )
     for job in pending:
         if reservations.get(job[0], reservation_mib(job[0])) <= available:
             return job
@@ -132,6 +175,9 @@ def validate_readiness(readiness):
     if readiness.get('server_ready') is not True:
         raise RuntimeError(
             'Run7 requires server_ready=true (real data and CUDA smoke/fold)')
+    if readiness.get('runtime_prepared') is not True:
+        raise RuntimeError(
+            'Run7 requires a verified staged runtime before scheduling')
     for key in ('fold_device', 'smoke_device'):
         if not str(readiness.get(key, '')).startswith('cuda'):
             raise RuntimeError(
@@ -147,6 +193,16 @@ def validate_readiness(readiness):
     smoke = readiness.get('smoke', [])
     if {(item.get('arm'), item.get('dataset')) for item in smoke} != expected_pairs:
         raise RuntimeError('Run7 readiness smoke does not cover all 8 jobs')
+    for item in smoke:
+        label = f"{item.get('arm')}/{item.get('dataset')}"
+        if (item.get('updated_deploy_max_diff') is None
+                or item.get('updated_deploy_max_diff') > 2e-4
+                or item.get('updated_deploy_binary_disagreement') != 0
+                or item.get('gradient_checks') is not True
+                or (C.model_arm(item.get('arm')) != 'B'
+                    and item.get('interaction_bypass_passed') is not True)):
+            raise RuntimeError(
+                f'Run7 readiness updated-weight smoke incomplete: {label}')
     if (readiness.get('rank_weight') != expected_rank
             or readiness.get('trainable_params') != C.TRAINABLE_PARAMS
             or readiness.get('deploy_params') != C.DEPLOY_PARAMS):
@@ -261,7 +317,7 @@ def main():
                             continue
                         del per_gpu[gpu][pid]
                         name = job_key(item['job'])
-                        if not complete(item['job']):
+                        if code != 0 or not complete(item['job']):
                             failed.append(dict(run=name, gpu=gpu, exit_code=code))
                             print(f'[FAILED] {name} gpu={gpu} exit={code}; continuing', flush=True)
                         else:
@@ -300,6 +356,8 @@ def main():
             raise
         save('failed' if failed else 'complete')
         print(f'[QUEUE-END] {len(completed)} complete, {len(failed)} failed', flush=True)
+        if failed:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

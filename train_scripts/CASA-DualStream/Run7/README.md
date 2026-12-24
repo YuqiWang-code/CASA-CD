@@ -3,7 +3,7 @@
 当前 `models/` 工作树与 `train_scripts/CASA-DualStream/Run7/` 对应固定阈值 F1 优化与两库训练方案（协议 `casa_dualstream_run7_v1`）：
 
 - 方案文档：`docs/temporary/CASA-DualStream/Run7/DualStream_Run7_固定阈值F1优化与两库训练方案.md`（§2–§3 模型与互动结构；§4–§6 数据/训练/调度；§7–§8 基线、限制与待填正式结果）。
-- **状态（2026-12-24）**：Run7 的模型、数据、训练入口与 Run7 11 文件脚本已完成实现，本地验证全部通过：`models/test_CASA.py`、`models/test_data_pipeline.py`、`tools/tests`（18 项）、`Run7/validate.py`，以及独立临时目录下的 `Run7/prepare.py --fold-device cpu --allow-synthetic-data`（27 个 runtime 文件、8 个 smoke 任务、7 个 job label × 2 个数据集的合成折叠检查均通过）。**尚未上传服务器、未做真实数据 CUDA 预检、未启动正式训练、暂无 Run7 正式 test 指标或实测 GFLOPs**；不得把合成 CPU 预检当成服务器预检。Run6 正式结果与冻结 runtime（`e185190`）继续作为归档保留，不与本轮混用。
+- **状态（2026-12-25）**：Run7 的模型、数据、训练入口与 Run7 11 文件脚本已完成实现，并按审核意见完成修订与本地复验：`models/test_CASA.py`、`models/test_data_pipeline.py`、`tools/tests`（18 项）、`Run7/validate.py`，以及独立临时目录 `.tmp/run7_review_20261225` 下的 `Run7/prepare.py --fold-device cpu --allow-synthetic-data`（27 个 runtime 文件、8 个 smoke 任务、7 个 job label × 2 个数据集的合成折叠检查均通过）。审核修订包括：对齐卷积恒等初始化、部署折叠设备/dtype、S2/S3 交互保留 Conv+BN、逐交互阶段独立种子、`unit_last_dim` 零向量安全归一、正式任务完整性校验、val F1 配对与等 FP 误检/深部漏检诊断、pipeline 显存调度和结果归档次序。**尚未上传服务器、未做真实数据 CUDA 预检、未启动正式训练、暂无 Run7 正式 test 指标或实测 GFLOPs**；不得把合成 CPU 预检当成服务器预检。Run6 正式结果与冻结 runtime（`e185190`）继续作为归档保留，不与本轮混用。
 - 选模与测试：seed 2334、`selection_split=val`、`independent_test=true`；online 与 EMA 双轨按完整 val split 选模；test 固定主阈值 0.5，正式指标只从完整 `TEST RESULTS` 块取。若未来改用 `--selection-split test`，必须标注“test 参与选模”，不能称独立盲测。
 - 所有正式实验只在获授权时使用服务器物理 GPU1（计划三槽）；本轮实现/验证阶段不执行服务器操作、不启动队列。`DUAL_SLOTS=3` 是槽位上界，实际并发还受 `HEADROOM=1024 MiB` 的显存预算约束（见下）。
 
@@ -14,17 +14,17 @@
 | 模型臂 | 结构 | 训练参数 | 部署参数 | 说明 |
 |---|---|---:|---:|---|
 | `B` | MCCD-GP + `DualStreamFusion` + DCR，无时序交互 | 1,988,943 | 1,951,364 | 对照基线（Run3 `WO_ATTN` 风格） |
-| `L` | B + S2/S3 对称局部双时相残差交互 | 2,052,687 | 2,014,980 | `w_loc` 零初值，输出可解释为对称残差 |
-| `E` | L + 欧氏压缩 KV 分组检索聚合 | 2,058,831 | 2,021,124 | 8×8 池化 KV、4 组 ×8 维，组内 64 槽共享注意力权重 |
-| `H` | L + 同一注意力权重的三步 Lorentz 负曲率平行移动 | 2,058,831 | 2,021,124 | κ=1（单位负曲率）；与 E 同参数，仅几何聚合不同 |
+| `L` | B + S2/S3 对称局部双时相残差交互 | 2,052,687 | 2,015,108 | `w_loc` 零初值，输出可解释为对称残差 |
+| `E` | L + 欧氏压缩 KV 分组检索聚合 | 2,058,831 | 2,021,252 | 8×8 池化 KV、4 组 ×8 维，各组独立 softmax 注意力 |
+| `H` | L + 同一注意力权重的三步 Lorentz 负曲率平行移动 | 2,058,831 | 2,021,252 | κ=1（单位负曲率）；与 E 同参数，仅几何聚合不同 |
 
-参数在本地 CPU 实测核对：相对 B，`L` 训练/部署增量 63,744/63,616，`E`/`H` 增量 69,888/69,760。部署参数少于训练参数来自 `ConvBNSiLU` 的 BN 折叠；交互卷积、`w_m`、`w_loc`、`w_ctx` 均保留，**E/H 不使用独立 Q/K/V 投影**：查询、键、值由 `phi1`/`phi3` 输出与分组压缩直接得到。
+参数在本地 CPU 实测核对：相对 B，`L` 训练/部署增量均为 63,744，`E`/`H` 增量均为 69,888。部署参数少于训练参数 37,579 来自 DCR 的 BN 折叠；S2/S3 交互保留 `ConvBNSiLU` 的 Conv+BN（不做交互层 BN 折叠，以保证一步更新后部署折叠仍 ≤2e-4），交互卷积、`w_m`、`w_loc`、`w_ctx` 均保留，**E/H 不使用独立 Q/K/V 投影**：查询、键、值由 `phi1`/`phi3` 输出与分组压缩直接得到。
 
 TemporalInteraction（`models/model/temporal_interaction.py`）对称更新 `a'=a+r, b'=b-r`：
 
 - `phi1: [a;b]→[f;g]`（C→32，1×1）；`phi3: [m;|d|;±d]→plus/minus`（3×3）；`m=(f+g)/2`、`d=f-g`，局部残差 `v=(phi3(m,|d|,d)−phi3(m,|d|,−d))/2`，`r=w_loc(v)`。L 只使用局部残差。
-- E/H 另用 `n=w_m(m)`、`v`、`|v|` 按通道分组为 4 组×8 维，做 8×8 `adaptive_avg_pool2d` 得到每位置 64 个压缩 KV 槽；查询/键由 `bounded_norm_map(x)=2x/sqrt(4+‖x‖²)`（末维 8 维空间坐标）与 `unit_last_dim(|v|)` 拼接成 16 维，`alpha = softmax((q·k) * 4.0, dim=64槽)`，4 组共享同一 `alpha`；`E` 聚合压缩值 `d_k`；`H` 用同一 `alpha` 做三步单位负曲率（κ=1）Lorentz 平行移动聚合；`r += w_ctx(u)`。
-- 输出投影 `w_loc`（所有交互臂）与 `w_ctx`（E/H）零初始化，因此初始输出与 B 相同（no-op 对照）；`phi1`/`phi3`、`w_m` 正常初始化。本地 `validate.py` 检查打开输出投影后的输出与对照不同、被替换层梯度非零。折叠时 `phi1`/`phi3` 的 Conv+BN 合并，严格 FP32；交互层注册在 `interactions.` 下，优化器按名称只对 `encoder.` 前缀应用 `encoder_lr_mult`。
+- E/H 另用 `n=w_m(m)`、`v`、`|v|` 按通道分组为 4 组×8 维，做 8×8 `adaptive_avg_pool2d` 得到每位置 64 个压缩 KV 槽；查询/键由 `bounded_norm_map(x)=2x/sqrt(4+‖x‖²)`（末维 8 维空间坐标）与 `unit_last_dim(|v|)` 拼接成 16 维；`logits = einsum("bngd,bkgd->bgnk", q, k) * 4.0`，每组在 64 槽维独立 `softmax` 得 `alpha`。`w_m` 与 `w_ctx` 语义上是共享卷积参数，但各组独立计算 q/k 与注意力分布，不把同一 `alpha` 复制给四组；`unit_last_dim` 使用 `F.normalize(..., p=2, dim=-1, eps=1e-5)`，零输入安全且保持有限梯度。`E` 聚合压缩值 `d_k`；`H` 用同一 `alpha` 做三步单位负曲率（κ=1）Lorentz 平行移动聚合；`r += w_ctx(u)`。
+- 输出投影 `w_loc`（所有交互臂）与 `w_ctx`（E/H）零初始化，因此初始输出与 B 相同（no-op 对照）；`phi1`/`phi3`、`w_m` 正常初始化，交互阶段按 `interaction_seed` 加阶段偏移独立初始化并保持跨臂共享参数配对。本地 `validate.py` 检查对齐卷积恒等核、零向量归一化、打开输出投影后的输出与对照不同、被替换层梯度非零；`prepare.py` 用真实 bypass 路径验证交互贡献。折叠时 **S2/S3 交互层保留 Conv+BN、不合并 `phi1`/`phi3`**，仅 DCR 可折叠层合并，严格 FP32；初始折叠最大差 2.384e-7，一步更新后最大差 3.576e-7（均 ≤2e-4，二值差 0）；交互层注册在 `interactions.` 下，优化器按名称只对 `encoder.` 前缀应用 `encoder_lr_mult`。
 
 ## 计划任务与顺序
 
@@ -64,30 +64,30 @@ EMA 衰减 0.997、步数≥200 更新；每轮在完整 val split、固定阈�
 |---|---|
 | `config.py` | 唯一配置源：协议、8 任务顺序、7 job labels、参数预算、四库步数/LR/深监督、`DUAL_SLOTS=3`、GPU1、`FORECAST_HOURS` |
 | `run_one.py` | 单任务启动器：固定 `CUDA_VISIBLE_DEVICES`，以 `--arm <model_arm> --rank-weight <w>` 执行 `models/train_CASA.py`；不依赖默认阈值隐式行为 |
-| `validate.py` | 本地审计：协议/配置/CLI/公式/四臂参数/零初值 no-op/打开输出投影后差异与梯度/初始部署折叠≤2e-4/EMA/排序与深监督损失/逐图指标/pipeline dry-run/旧 Run6 token 与 CLI 选项清理 |
-| `prepare.py` | 预检器：staged runtime 逐文件 SHA-256 核对、8 任务 smoke（两模式严格区分）、四模型臂×两库折叠、逐图 `per_image_cm.npz`/`evaluation_manifest.json`、readiness/scheduling；本地 CPU 合成需 `--allow-synthetic-data`，真实数据+CUDA 才允许 `server_ready` |
+| `validate.py` | 本地审计：协议/配置/CLI/公式/四臂参数/逐阶段种子配对/对齐卷积恒等核/零向量归一化/零初值 no-op/打开输出投影后差异与梯度/初始与一步更新后部署折叠≤2e-4/EMA/排序与深监督损失/逐图指标/pipeline dry-run 与显存调度回归/旧 Run6 token 与 CLI 选项清理 |
+| `prepare.py` | 预检器：staged runtime 逐文件 SHA-256 核对、8 任务 smoke（先做一步更新后再次折叠，验证 `phi1`/`phi3`/`w_m` 梯度、比较更新后部署误差及真实 bypass）、7 个 job label×两库折叠、逐图 `per_image_cm.npz`/`evaluation_manifest.json`/`validation_diagnostics.json`、readiness/scheduling；本地 CPU 合成需 `--allow-synthetic-data`，真实数据+CUDA 且 `runtime_prepared` 才允许 `server_ready` |
 | `pipeline.py` | GPU1 调度：校验 readiness、按 priority/free memory budget/headroom 从 8 任务选就绪任务、写 `placement.json`/`pipeline_status.json`，支持 `--dry-run`/`--resume`、SIGTERM |
 | `bootstrap.py` | 本地打包已冻结 `runtime/`、bundle 与逐文件 SHA-256 manifest 并上传服务器；已有 readiness 时不覆盖冻结 runtime（仅授权后使用） |
 | `collect_results.py` | 下载产物、校验 8 任务完整性/部署/逐图证据、生成 comparison、增量 Excel 与 Run7 TXT 快照；默认要求全部任务完整后才归档 |
-| `compare.py` | 读取本地 `result.json`/manifest 生成 `comparison.md`/`comparison.json`：10 项计划配对差（含 `B_R−B`、`L−B`、`E−L`、`H−L`、`H_R−B_R`、`E_R−B_R` 等，按 `PAIRS` 顺序），校验协议、rank_weight、逐图/部署/manifest 字段 |
+| `compare.py` | 读取本地 `result.json`/manifest 生成 `comparison.md`/`comparison.json`：11 项计划配对差（SYSU 5 组 + LEVIR 6 组，含 `B_R−B`、`L−B`、`E−L`、`H−L`、`H_R−B_R`、`E_R−B_R` 等，按 `PAIRS` 顺序），同时输出 test F1 与 val F1(`best_selection_f1`)/ΔVal F1；校验协议、steps/batch/encoder_lr_mult/深监督/rank_weight、逐图/部署/manifest/诊断字段 |
 | `environment.sh` / `environment_probe.py` | 服务器环境激活/探测脚本（仅授权后使用；本轮不使用） |
 
-## 本地验证结果（2026-12-24）
+## 本地验证结果（2026-12-25）
 
 ```powershell
 python models/test_CASA.py
 python models/test_data_pipeline.py
 python -m unittest discover -s tools/tests
-$env:DUAL_ROOT = (Join-Path (Get-Location) '.tmp\run7_final_20261224_1752')
+$env:DUAL_ROOT = (Join-Path (Get-Location) '.tmp\run7_review_20261225')
 python train_scripts/CASA-DualStream/Run7/validate.py
 python train_scripts/CASA-DualStream/Run7/prepare.py --fold-device cpu --allow-synthetic-data
 ```
 
-- `test_CASA.py`：`CASA-DualStream Run7 model tests PASS`；覆盖四臂参数/结构、E/H 及 κ=0 退化、零初始化 no-op 和打开投影后的输出差/梯度、严格 FP32 折叠（各臂最大值约 2.98e-7/5.97e-7/2.09e-7）、EMA、ranking loss、深监督、逐图 TP/FP/FN 与 evaluation manifest。
+- `test_CASA.py`：`CASA-DualStream Run7 model tests PASS`；覆盖四臂参数/结构、对齐卷积恒等核、逐阶段种子、E/H 及 κ=0 退化、零向量安全归一化、零初始化 no-op 和打开投影后的输出差/梯度、严格 FP32 折叠（各臂最大 2.98e-7/3.58e-7/3.58e-7/2.38e-7，二值差 0）、EMA、ranking loss、深监督、逐图 TP/FP/FN 与 evaluation manifest。
 - `test_data_pipeline.py`：PASS；覆盖 `run7_v1` 四库配置、互斥增强与报告恢复、数据读取。
 - `tools/tests`：18 项通过（指标/FLOPs 解析工具）。
-- `validate.py`：四臂参数与 B/L/E/H 初始部署折叠最大差均为 `1.788e-7`（二值差 0）；`[VALIDATE] Run7 audit passed`。
-- `prepare.py --fold-device cpu --allow-synthetic-data`：独立目录生成 27 文件 runtime，8 个合成 smoke 通过（loss 6.5492/6.6561，rank 2.1397），各臂×两库合成折叠最大差 `2.980e-7`、二值差 0；写出 `readiness.json` 标记 `[READY-LOCAL-ONLY(requires real data + CUDA smoke/fold)]`、`real_data_checked=false`、`server_ready=false`。该结果只验证本地接线/公式/脚本契约，不代表真实数据预检或正式训练。
+- `validate.py`：四臂参数 B/L/E/H = 1,988,943/1,951,364、2,052,687/2,015,108、2,058,831/2,021,252、2,058,831/2,021,252；初始部署折叠最大差均 2.384e-7，一步更新后最大差 3.576e-7（二值差 0）；pipeline 显存调度回归通过；`[VALIDATE] Run7 audit passed`。
+- `prepare.py --fold-device cpu --allow-synthetic-data`：独立目录生成 27 文件 runtime，8 个合成 smoke 通过（更新后折叠 2.384e-7、二值差 0；各交互臂真实 bypass 输出差 0.5727–0.8067，B/B_R 为 0），7 个 job label×两库合成折叠最大差 `2.831e-7`、二值差 0；写出 `readiness.json` 标记 `[READY-LOCAL-ONLY(requires real data + CUDA smoke/fold)]`、`real_data_checked=false`、`server_ready=false`。该结果只验证本地接线/公式/脚本契约，不代表真实数据预检或正式训练。
 
 ## 目录与归档状态
 

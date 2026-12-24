@@ -29,6 +29,8 @@ BASE_LR = 5e-4
 RANK_WEIGHT = 0.05
 EMA_DECAY = 0.997
 EMA_START_STEP = 200
+BATCH_SIZE = 32
+NUM_WORKERS = 1
 GPUS = tuple(int(item) for item in os.environ.get("DUAL_GPUS", "1").split(","))
 SLOTS = int(os.environ.get("DUAL_SLOTS", "3"))
 HEADROOM = 1024
@@ -101,9 +103,9 @@ MODEL_TRAINABLE_PARAMS = {
 }
 MODEL_DEPLOY_PARAMS = {
     "B": 1951364,
-    "L": 2014980,
-    "E": 2021124,
-    "H": 2021124,
+    "L": 2015108,
+    "E": 2021252,
+    "H": 2021252,
 }
 TRAINABLE_PARAMS = {
     job: MODEL_TRAINABLE_PARAMS[ARMS[job]["model_arm"]] for job in ARMS}

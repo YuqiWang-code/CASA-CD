@@ -110,7 +110,9 @@ class RepDW3(nn.Module):
         if self.deploy:
             return self
         kernel, bias = self.get_equivalent_kernel_bias()
-        self.dw = nn.Conv2d(self.channels, self.channels, 3, 1, 1, groups=self.channels, bias=True)
+        self.dw = nn.Conv2d(
+            self.channels, self.channels, 3, 1, 1, groups=self.channels,
+            bias=True, device=kernel.device, dtype=torch.float32)
         self.dw.weight.data = kernel.float()
         self.dw.bias.data = bias.float()
         self.deploy = True
@@ -191,7 +193,9 @@ class RepPW1x1(nn.Module):
         if self.deploy:
             return self
         kernel, bias = self.get_equivalent_kernel_bias()
-        self.pw = nn.Conv2d(self.channels, self.channels, 1, bias=True)
+        self.pw = nn.Conv2d(
+            self.channels, self.channels, 1, bias=True,
+            device=kernel.device, dtype=torch.float32)
         self.pw.weight.data = kernel.float()
         self.pw.bias.data = bias.float()
         self.deploy = True
@@ -271,7 +275,9 @@ class RepPairFuse1x1(nn.Module):
         if self.deploy:
             return self
         kernel, bias = self.get_equivalent_kernel_bias()
-        self.fuse = nn.Conv2d(2 * self.channels, self.channels, 1, bias=True)
+        self.fuse = nn.Conv2d(
+            2 * self.channels, self.channels, 1, bias=True,
+            device=kernel.device, dtype=torch.float32)
         self.fuse.weight.data = kernel.float()
         self.fuse.bias.data = bias.float()
         self.deploy = True

@@ -21,6 +21,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 from torch.nn import functional as F
@@ -534,7 +535,7 @@ def strict_fold_precision():
 
 
 @torch.no_grad()
-def verify_deployment(model, image):
+def verify_deployment(model, image, report_path=None):
     model.eval()
     deploy = copy.deepcopy(model).switch_to_deploy().eval()
     with strict_fold_precision():
@@ -544,11 +545,20 @@ def verify_deployment(model, image):
             raise FloatingPointError("non-finite deployment verification output")
         differences = [float((a - b).abs().max()) for a, b in zip(original, folded)]
         disagreement = int(((original[0] > 0.5) != (folded[0] > 0.5)).sum())
-    report = dict(policy=DEPLOY_POLICY, tolerance=2e-4, max_diff=max(differences),
-                  per_scale_max_diff=differences, binary_disagreement=disagreement)
+    max_difference = max(differences)
+    passed = max_difference <= 2e-4 and disagreement == 0
+    report = dict(policy=DEPLOY_POLICY, tolerance=2e-4,
+                  max_diff=max_difference, per_scale_max_diff=differences,
+                  binary_disagreement=disagreement, binary_tolerance=0,
+                  passed=passed)
+    if report_path is not None:
+        Path(report_path).write_text(
+            json.dumps(report, indent=2), encoding="utf-8")
     print(f"[DEPLOY-VERIFICATION] {json.dumps(report)}", flush=True)
-    if max(differences) > 2e-4:
-        raise RuntimeError(f"deploy folding mismatch: {max(differences)}")
+    if max_difference > 2e-4 or disagreement:
+        raise RuntimeError(
+            f"deploy folding mismatch: max_diff={max_difference}, "
+            f"binary_disagreement={disagreement}")
     return deploy, report
 
 
@@ -902,6 +912,278 @@ def evaluate_test_once(model, loader, device, loss_weights=None):
                          int((hit & ~real).sum()), int((~hit & real).sum())))
     loss = sum(losses) / max(len(losses), 1)
     return loss, meter.get_scores(), rows
+
+
+DIAGNOSTIC_SCORE_LOW = -8.0
+DIAGNOSTIC_SCORE_HIGH = 8.0
+DIAGNOSTIC_BINS = 8000
+DIAGNOSTIC_SPATIAL_KERNEL = np.ones((5, 5), dtype=np.uint8)
+DIAGNOSTIC_COMPONENT_CONNECTIVITY = 8
+DIAGNOSTIC_SMALL_AREA = 1024
+DIAGNOSTIC_LARGE_AREA = 4096
+DIAGNOSTIC_DEEP_DISTANCE = 8.0
+DIAGNOSTIC_RATIO_BUCKETS = (
+    ("le_5pct", 0.0, 0.05),
+    ("5_25pct", 0.05, 0.25),
+    ("25_50pct", 0.25, 0.50),
+    ("gt_50pct", 0.50, 1.01),
+)
+
+
+def _empty_cm_counts():
+    return dict(tp=0, fp=0, fn=0)
+
+
+def _hist_precision_recall(pos_hist, neg_hist, edges):
+    total_pos = int(pos_hist.sum())
+    total_neg = int(neg_hist.sum())
+    tp = np.cumsum(pos_hist[::-1])[::-1]
+    fp = np.cumsum(neg_hist[::-1])[::-1]
+    predicted = tp + fp
+    precision = np.divide(
+        tp.astype(np.float64), predicted.astype(np.float64),
+        out=np.zeros(edges.size - 1, dtype=np.float64),
+        where=predicted > 0)
+    recall = (np.divide(
+        tp.astype(np.float64), float(total_pos),
+        out=np.zeros(edges.size - 1, dtype=np.float64),
+        where=total_pos > 0))
+    denom = precision + recall
+    f1 = np.divide(
+        2.0 * precision * recall, denom,
+        out=np.zeros_like(precision), where=denom > 0)
+    # Average precision over the binned score grid: thresholds descend from
+    # the highest score bin to the lowest; sum (delta recall * precision).
+    recall_desc = recall[::-1]
+    precision_desc = precision[::-1]
+    deltas = np.diff(np.concatenate(([0.0], recall_desc)))
+    ap = float(np.sum(deltas * precision_desc)) if total_pos else None
+
+    def at_recall(target):
+        if total_pos == 0:
+            return None
+        order = recall_desc
+        idx = int(np.searchsorted(order, target, side="left"))
+        if idx <= 0:
+            return float(precision_desc[0])
+        if idx >= len(order):
+            return float(precision_desc[-1])
+        r0, r1 = float(order[idx - 1]), float(order[idx])
+        p0, p1 = float(precision_desc[idx - 1]), float(precision_desc[idx])
+        if r1 <= r0:
+            return p1
+        weight = (target - r0) / (r1 - r0)
+        return float(p0 + weight * (p1 - p0))
+
+    peak_index = int(np.argmax(f1)) if f1.size else 0
+    peak_f1 = float(f1[peak_index]) if total_pos and total_neg else None
+    return dict(
+        ap=ap,
+        p_at_r80=at_recall(0.80),
+        p_at_r90=at_recall(0.90),
+        peak_f1=peak_f1,
+        peak_f1_threshold=float(edges[peak_index]),
+        total_positive=total_pos,
+        total_negative=total_neg,
+    )
+
+
+@torch.no_grad()
+def validation_diagnostics(model, loader, device, dataset_name,
+                           threshold=0.5):
+    """Full-val, fixed-threshold discrimination and spatial diagnostics.
+
+    This is diagnostic only: it never changes the primary threshold or model
+    selection.  The PR/AP quantities use a fixed raw-logit histogram grid
+    (range -8..8, 8000 bins, step 0.002); P@R uses linear interpolation of
+    that curve.  Spatial metrics use 8-connected truth components and a 5x5
+    dilation/erosion band; the deep-interior mask uses chessboard distance
+    > 8 from the truth boundary.
+    """
+    model.eval()
+    edges = np.linspace(DIAGNOSTIC_SCORE_LOW, DIAGNOSTIC_SCORE_HIGH,
+                        DIAGNOSTIC_BINS + 1)
+    pos_hist = np.zeros(DIAGNOSTIC_BINS, dtype=np.int64)
+    neg_hist = np.zeros(DIAGNOSTIC_BINS, dtype=np.int64)
+    deep_pos_hist = np.zeros(DIAGNOSTIC_BINS, dtype=np.int64)
+    fixed = _empty_cm_counts()
+    boundary = _empty_cm_counts()
+    interior = _empty_cm_counts()
+    strata = {
+        name: dict(images=0, tp=0, fp=0, fn=0)
+        for name, _, _ in DIAGNOSTIC_RATIO_BUCKETS
+    }
+    empty_images = 0
+    empty_image_fp_pixels = 0
+    small_components = 0
+    small_components_missed = 0
+    large_components = 0
+    deep_interior_pixels = 0
+    deep_interior_tp = 0
+    deep_interior_fn = 0
+    outside_band_change_fn = 0
+    outside_band_background_fp = 0
+    images_seen = 0
+
+    for batch in loader:
+        if len(batch) == 2:
+            image, target = batch
+        else:
+            image, target = batch[0], batch[1]
+        image = image.to(device).float()
+        target = target.to(device).float()
+        logits, _ = model(image[:, :3], image[:, 3:], return_aux=True)
+        if not all(torch.isfinite(x).all() for x in logits):
+            raise FloatingPointError("non-finite validation diagnostic prediction")
+        values = logits[0][:, 0].detach().float().cpu().numpy()
+        truth = (target[:, 0].detach().float().cpu().numpy() > 0.5)
+        values = np.clip(values, DIAGNOSTIC_SCORE_LOW, DIAGNOSTIC_SCORE_HIGH)
+        pos_values = values[truth]
+        neg_values = values[~truth]
+        if pos_values.size:
+            pos_hist += np.histogram(pos_values, bins=edges)[0]
+        if neg_values.size:
+            neg_hist += np.histogram(neg_values, bins=edges)[0]
+        prediction = values > math.log(threshold / (1.0 - threshold))
+
+        fixed["tp"] += int(np.logical_and(prediction, truth).sum())
+        fixed["fp"] += int(np.logical_and(prediction, ~truth).sum())
+        fixed["fn"] += int(np.logical_and(~prediction, truth).sum())
+
+        for index in range(truth.shape[0]):
+            gt = truth[index]
+            pred = prediction[index]
+            score = values[index]
+            images_seen += 1
+            if not gt.any():
+                empty_images += 1
+                empty_image_fp_pixels += int(pred.sum())
+
+            ratio = float(gt.mean())
+            bucket_name = None
+            for name, low, high in DIAGNOSTIC_RATIO_BUCKETS:
+                if low < ratio <= high or (low == 0.0 and ratio == 0.0):
+                    bucket_name = name
+                    break
+            if bucket_name is None:
+                bucket_name = DIAGNOSTIC_RATIO_BUCKETS[-1][0]
+            bucket = strata[bucket_name]
+            bucket["images"] += 1
+            bucket["tp"] += int(np.logical_and(pred, gt).sum())
+            bucket["fp"] += int(np.logical_and(pred, ~gt).sum())
+            bucket["fn"] += int(np.logical_and(~pred, gt).sum())
+
+            if gt.any():
+                gt_u8 = gt.astype(np.uint8)
+                grown = cv2.dilate(
+                    gt_u8, DIAGNOSTIC_SPATIAL_KERNEL,
+                    borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+                shrunk = cv2.erode(
+                    gt_u8, DIAGNOSTIC_SPATIAL_KERNEL,
+                    borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+                band = np.logical_xor(grown, shrunk)
+                interior_mask = shrunk
+                band_tp = int(np.logical_and(pred, np.logical_and(gt, band)).sum())
+                band_fp = int(np.logical_and(pred, np.logical_and(~gt, band)).sum())
+                band_fn = int(np.logical_and(~pred, np.logical_and(gt, band)).sum())
+                int_tp = int(np.logical_and(pred, interior_mask).sum())
+                int_fn = int(np.logical_and(~pred, interior_mask).sum())
+                boundary["tp"] += band_tp
+                boundary["fp"] += band_fp
+                boundary["fn"] += band_fn
+                interior["tp"] += int_tp
+                interior["fn"] += int_fn
+                outside_band_change_fn += int(
+                    np.logical_and(~pred, np.logical_and(gt, ~band)).sum())
+                outside_band_background_fp += int(
+                    np.logical_and(pred, np.logical_and(~gt, ~band)).sum())
+
+                count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                    gt_u8, connectivity=DIAGNOSTIC_COMPONENT_CONNECTIVITY,
+                    ltype=cv2.CV_32S)
+                distance = cv2.distanceTransform(
+                    gt_u8, cv2.DIST_C, 3)
+                for component in range(1, count):
+                    area = int(stats[component, cv2.CC_STAT_AREA])
+                    component_mask = labels == component
+                    if area < DIAGNOSTIC_SMALL_AREA:
+                        small_components += 1
+                        if not np.any(np.logical_and(pred, component_mask)):
+                            small_components_missed += 1
+                    if area >= DIAGNOSTIC_LARGE_AREA:
+                        large_components += 1
+                        deep = np.logical_and(
+                            component_mask, distance > DIAGNOSTIC_DEEP_DISTANCE)
+                        deep_pixels = int(deep.sum())
+                        if deep_pixels:
+                            deep_values = np.clip(
+                                score[deep], DIAGNOSTIC_SCORE_LOW,
+                                DIAGNOSTIC_SCORE_HIGH)
+                            deep_pos_hist += np.histogram(
+                                deep_values, bins=edges)[0]
+                            deep_interior_pixels += deep_pixels
+                            deep_tp = int(np.logical_and(pred, deep).sum())
+                            deep_interior_tp += deep_tp
+                            deep_interior_fn += deep_pixels - deep_tp
+
+    curves = _hist_precision_recall(pos_hist, neg_hist, edges)
+    fixed_precision = fixed["tp"] / max(fixed["tp"] + fixed["fp"], 1)
+    fixed_recall = fixed["tp"] / max(fixed["tp"] + fixed["fn"], 1)
+    fixed_f1 = (
+        2.0 * fixed_precision * fixed_recall /
+        max(fixed_precision + fixed_recall, 1e-12))
+    summary = dict(
+        protocol=PROTOCOL,
+        dataset_name=dataset_name,
+        evaluated_split="val",
+        selection_split=None,  # populated by the caller from args
+        best_epoch=None,
+        best_selection_source=None,
+        threshold=float(threshold),
+        evaluated_images=images_seen,
+        fixed_threshold_metrics=dict(
+            tp=fixed["tp"], fp=fixed["fp"], fn=fixed["fn"],
+            precision=float(fixed_precision), recall=float(fixed_recall),
+            f1=float(fixed_f1)),
+        discrimination=curves,
+        spatial=dict(
+            boundary_band=dict(
+                tp=boundary["tp"], fp=boundary["fp"], fn=boundary["fn"],
+                net_tp=boundary["tp"] - boundary["fp"]),
+            interior=dict(
+                tp=interior["tp"], fn=interior["fn"],
+                net_tp=interior["tp"]),
+            outside_band_change_fn=outside_band_change_fn,
+            outside_band_background_fp=outside_band_background_fp,
+            empty_images=empty_images,
+            empty_image_fp_pixels=empty_image_fp_pixels,
+            small_components=small_components,
+            small_components_missed=small_components_missed,
+            small_component_miss_rate=(
+                None if small_components == 0 else
+                float(small_components_missed / small_components)),
+            large_components=large_components,
+            deep_interior_pixels=deep_interior_pixels,
+            deep_interior_tp=deep_interior_tp,
+            deep_interior_fn=deep_interior_fn,
+            deep_interior_fn_rate=(
+                None if deep_interior_pixels == 0 else
+                float(deep_interior_fn / deep_interior_pixels)),
+        ),
+        change_ratio_strata=strata,
+        histogram=dict(
+            score_low=DIAGNOSTIC_SCORE_LOW,
+            score_high=DIAGNOSTIC_SCORE_HIGH,
+            bins=DIAGNOSTIC_BINS,
+            step=(DIAGNOSTIC_SCORE_HIGH - DIAGNOSTIC_SCORE_LOW)
+            / DIAGNOSTIC_BINS,
+            global_negative_hist=neg_hist.tolist(),
+            deep_interior_positive_hist=deep_pos_hist.tolist(),
+            deep_interior_pixels=deep_interior_pixels),
+        deploy_cost=dict(
+            measurement="local preflight; no measured deployment GFLOPs"),
+    )
+    return summary
 
 
 def build_parser():
@@ -1313,15 +1595,41 @@ def main():
             augmentation_path, augmentation_counts,
             augmentation_counts["samples"], dataset_name)
     model.load_state_dict(best_weights)
+    save_checkpoint(best_weights, args.checkpoint_dir / "best_model.pth")
     _, selected_val_score, _ = evaluate(
         model, val_loader, device, loss_weights=ds_weights)
     image, _ = next(iter(val_loader))
     image = image[:1].to(device).float()
-    deploy, deployment = verify_deployment(model, image)
+    deploy, deployment = verify_deployment(
+        model, image, report_path=args.output_dir / "deploy_check.json")
     difference, disagreement = deployment["max_diff"], deployment["binary_disagreement"]
-    (args.output_dir / "deploy_check.json").write_text(
-        json.dumps(deployment, indent=2), encoding="utf-8")
     selected_val_f1 = float(selected_val_score["F1"])
+    diagnostic_started = time.time()
+    validation_diagnostics_payload = validation_diagnostics(
+        model, val_loader, device, dataset_name, threshold=0.5)
+    validation_diagnostics_payload.update(dict(
+        arm=arm, rank_weight=active_rank_weight,
+        rank_objective=(RANK_OBJECTIVE if active_rank_weight > 0.0 else None),
+        selection_split=args.selection_split,
+        best_epoch=best_epoch, best_selection_source=best_kind,
+        best_selection_f1=best_f1, selected_val_f1=selected_val_f1,
+        test_primary_threshold=0.5,
+        diagnostic_role=(
+            "full val post-selection diagnostics; not used for model selection"),
+        deploy_cost=dict(
+            trainable_params=int(sum(p.numel() for p in model.parameters())),
+            deploy_params=int(sum(p.numel() for p in deploy.parameters())),
+            deploy_delta_params=int(
+                sum(p.numel() for p in model.parameters())
+                - sum(p.numel() for p in deploy.parameters())),
+            validation_diagnostics_seconds=float(time.time() - diagnostic_started),
+            deployment_gflops=None,
+            deployment_gflops_note=(
+                "not measured in local preflight; report only measured values"),
+        ),
+    ))
+    (args.output_dir / "validation_diagnostics.json").write_text(
+        json.dumps(validation_diagnostics_payload, indent=2), encoding="utf-8")
     deploy_val_loss, deploy_val_score, _ = evaluate(
         deploy, val_loader, device, loss_weights=ds_weights)
     test_loss, score, per_image_rows = evaluate_test_once(
@@ -1392,10 +1700,16 @@ def main():
         last_epoch_val_f1=dict(last_epoch_val_f1),
         test_primary_threshold=0.5,
         metrics=score, optimizer_steps=step, test_loss=test_loss,
+        max_steps_requested=int(args.max_steps),
+        batch_size=int(args.batch_size),
+        num_workers=int(args.num_workers),
+        encoder_lr_mult=float(encoder_lr_mult),
+        use_ema=bool(use_ema), ema_decay=float(ema_decay),
         total_params_m=params, deploy_params_m=deploy_params,
         elapsed_seconds=elapsed_seconds,
         deploy_verification=DEPLOY_POLICY, deploy_max_diff=difference,
         deploy_binary_disagreement=disagreement,
+        validation_diagnostics="validation_diagnostics.json",
         ema=manifest["ema"], augmentation=augmentation_report,
         module_config=module_config,
     )

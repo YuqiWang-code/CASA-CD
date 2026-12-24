@@ -54,12 +54,11 @@ class CASANet(nn.Module):
         if self.interaction_mode is not None:
             devices = (list(range(torch.cuda.device_count()))
                        if torch.cuda.is_available() else [])
-            with torch.random.fork_rng(devices=devices):
-                torch.manual_seed(interaction_seed)
-                self.interactions["s2"] = TemporalInteraction(
-                    32, mode=self.interaction_mode)
-                self.interactions["s3"] = TemporalInteraction(
-                    96, mode=self.interaction_mode)
+            for offset, (name, channels) in enumerate((("s2", 32), ("s3", 96))):
+                with torch.random.fork_rng(devices=devices):
+                    torch.manual_seed(interaction_seed + offset)
+                    self.interactions[name] = TemporalInteraction(
+                        channels, mode=self.interaction_mode)
         self.fuse = DualStreamFusion(channels=128, dim=64, scales=4)
         self.decoder = DCRDecoder(dim=64)
         self.head = nn.Conv2d(64, 1, 1)

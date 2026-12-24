@@ -67,40 +67,44 @@ def main():
     staging.mkdir(parents=True, exist_ok=True)
     source = staging / 'source_code.tar.gz'
     entries = list(payload())
-    with tarfile.open(source, 'w:gz') as tar:
-        for path, name in entries:
-            add(tar, path, name)
-
     commit = subprocess.check_output(
         ['git', 'rev-parse', '--short', 'HEAD'], cwd=REPO, text=True).strip()
-    manifest = dict(
-        protocol=PROTOCOL, base_commit=commit, source_archive='source_code.tar.gz',
-        runtime=str(RUNTIME), authorized_physical_gpus=list(GPUS),
-        datasets=list(DATASETS), arms=list(ARMS), jobs=['/'.join(job) for job in JOBS],
-        selection_split=SELECTION, seed=SEED,
-        test_primary_threshold=0.5,
-        initialized_from='fresh MobileNetV2 pretrained weights',
-        runtime_manifest='runtime_manifest.json', experiments=len(JOBS),
-    )
-    (staging / 'source_manifest.json').write_text(json.dumps(manifest, indent=2))
-    fingerprint = {name: digest(path) for path, name in entries}
-    (staging / 'runtime_manifest.json').write_text(json.dumps(dict(
-        protocol=PROTOCOL, base_commit=commit, files=fingerprint,
-        count=len(fingerprint)), indent=2))
-
-    bundle = staging / 'runtime_bundle.tar.gz'
-    with tarfile.open(bundle, 'w:gz') as tar:
-        for path, name in entries:
-            add(tar, path, f'runtime/{name}')
-        add(tar, source, 'source_code.tar.gz')
-        add(tar, staging / 'source_manifest.json', 'source_manifest.json')
-        add(tar, staging / 'runtime_manifest.json', 'runtime_manifest.json')
 
     with _conn() as client:
         remote_root = remote_path(REMOTE_ROOT)
         remote_runtime = remote_path(RUNTIME)
         remote_checkpoints = remote_path(CHECKPOINTS)
+        # Refuse before touching local staging if the remote runtime is frozen.
         run(client, f'test ! -f {remote_root}/readiness.json')
+
+        # Only after confirming the remote is still unfrozen do we overwrite
+        # the local source archive and manifests.
+        with tarfile.open(source, 'w:gz') as tar:
+            for path, name in entries:
+                add(tar, path, name)
+        manifest = dict(
+            protocol=PROTOCOL, base_commit=commit, source_archive='source_code.tar.gz',
+            runtime=str(RUNTIME), authorized_physical_gpus=list(GPUS),
+            datasets=list(DATASETS), arms=list(ARMS), jobs=['/'.join(job) for job in JOBS],
+            selection_split=SELECTION, seed=SEED,
+            test_primary_threshold=0.5,
+            initialized_from='fresh MobileNetV2 pretrained weights',
+            runtime_manifest='runtime_manifest.json', experiments=len(JOBS),
+        )
+        (staging / 'source_manifest.json').write_text(json.dumps(manifest, indent=2))
+        fingerprint = {name: digest(path) for path, name in entries}
+        (staging / 'runtime_manifest.json').write_text(json.dumps(dict(
+            protocol=PROTOCOL, base_commit=commit, files=fingerprint,
+            count=len(fingerprint)), indent=2))
+
+        bundle = staging / 'runtime_bundle.tar.gz'
+        with tarfile.open(bundle, 'w:gz') as tar:
+            for path, name in entries:
+                add(tar, path, f'runtime/{name}')
+            add(tar, source, 'source_code.tar.gz')
+            add(tar, staging / 'source_manifest.json', 'source_manifest.json')
+            add(tar, staging / 'runtime_manifest.json', 'runtime_manifest.json')
+
         run(client, f'mkdir -p {remote_root} {remote_runtime} {remote_checkpoints}')
         with client.open_sftp() as sftp:
             sftp.put(str(bundle), f'{remote_root}/runtime_bundle.tar.gz')
