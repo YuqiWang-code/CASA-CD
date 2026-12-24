@@ -1,0 +1,551 @@
+"""Rebuild the eight-job Run7 comparison from downloaded artifacts."""
+import argparse
+import json
+import math
+import re
+from pathlib import Path
+
+import numpy as np
+
+import config as C
+
+METRIC_KEYS = ("recall", "precision", "OA", "F1", "IoU", "Kappa")
+METRIC_LINE = re.compile(
+    r"Recall=(?P<recall>[0-9.]+)\s*\|\s*Precision=(?P<precision>[0-9.]+)"
+    r"\s*\|\s*OA=(?P<OA>[0-9.]+)\s*\|\s*F1=(?P<F1>[0-9.]+)"
+    r"\s*\|\s*IoU=(?P<IoU>[0-9.]+)\s*\|\s*Kappa=(?P<Kappa>[0-9.]+)")
+BEST_EPOCH = re.compile(r"\[BEST-EPOCH\]\s*(\d+)")
+SELECTION_SOURCE = re.compile(r"\[SELECTION-SOURCE\]\s*(online|ema)")
+RANK_LINE = re.compile(r"\[RANK-WEIGHT\]\s*([^\s]+)")
+DEPLOY_LINE = re.compile(r"\[DEPLOY-CHECK\]\s*maxdiff=([^ ]+)")
+TIME_SCOPE = re.compile(r"\[TIME-SCOPE\]\s*complete_run")
+REQUIRED_FILES = (
+    "train_log.txt", "result.json", "run_manifest.json",
+    "evaluation_manifest.json", "deploy_check.json", "per_image_cm.npz",
+)
+
+
+def _load_json(path, label, issues):
+    path = Path(path)
+    if not path.is_file():
+        issues.append(f"missing {label}: {path}")
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        issues.append(f"invalid {label} {path}: {error}")
+        return None
+    if not isinstance(data, dict):
+        issues.append(f"{label} {path} is not a JSON object")
+        return None
+    return data
+
+
+def split_complete_test_blocks(text):
+    """Return complete TEST blocks only; an unclosed block is discarded."""
+    blocks = []
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "=== TEST RESULTS ===":
+            current = []
+        elif line == "=== END TEST RESULTS ===":
+            if current is not None:
+                blocks.append("\n".join(current))
+                current = None
+        elif current is not None:
+            current.append(raw)
+    return blocks
+
+
+def parse_test_block(block, model_arm, dataset, expected_rank=None):
+    metrics = METRIC_LINE.findall(block)
+    if len(metrics) != 1:
+        return None, f"complete TEST block has {len(metrics)} six-metric lines"
+    values = METRIC_LINE.search(block).groupdict()
+    metrics = {key: float(values[key]) for key in METRIC_KEYS}
+    epoch = BEST_EPOCH.search(block)
+    source = SELECTION_SOURCE.search(block)
+    if epoch is None or source is None:
+        return None, "TEST block lacks [BEST-EPOCH] or [SELECTION-SOURCE]"
+    if f"[MODE] casa_dualstream_run7_{model_arm}" not in block.splitlines():
+        return None, "TEST block [MODE] mismatch"
+    if f"[DATASET] {dataset}" not in block.splitlines():
+        return None, "TEST block [DATASET] mismatch"
+    if not TIME_SCOPE.search(block):
+        return None, "TEST block lacks complete_run time scope"
+    rank = RANK_LINE.search(block)
+    rank_value = None
+    if rank is None:
+        return None, "TEST block lacks [RANK-WEIGHT]"
+    try:
+        rank_value = float(rank.group(1))
+    except ValueError:
+        return None, "TEST block [RANK-WEIGHT] is invalid"
+    if not math.isfinite(rank_value) or rank_value < 0.0:
+        return None, "TEST block [RANK-WEIGHT] is invalid"
+    if expected_rank is not None and abs(rank_value - float(expected_rank)) > 1e-9:
+        return None, f"TEST block rank weight {rank_value} != expected {expected_rank}"
+    deploy = DEPLOY_LINE.search(block)
+    return dict(
+        metrics=metrics, best_epoch=int(epoch.group(1)),
+        selection_source=source.group(1),
+        rank_weight=rank_value,
+        deploy_max_diff=float(deploy.group(1)) if deploy else None,
+    ), None
+
+
+def _finite_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)))
+
+
+def _number_matches(value, expected, tol=1e-9):
+    return (_finite_number(value)
+            and abs(float(value) - float(expected)) <= tol)
+
+
+def _metadata(result, manifest, job, dataset, issues):
+    model_arm = C.model_arm(job)
+    expected_rank = C.rank_weight(job)
+    if result is not None:
+        if not _number_matches(result.get("rank_weight"), expected_rank):
+            issues.append(f"{job}/{dataset}: result rank_weight is invalid")
+        if result.get("rank_objective") != (
+                C.RANK_OBJECTIVE if expected_rank > 0.0 else None):
+            issues.append(f"{job}/{dataset}: result rank_objective mismatch")
+    if manifest is None:
+        return dict(protocol=None, selection=None, seed=None,
+                    interaction_seed=None, rank_weight=None, arm=model_arm)
+    config = manifest.get("config")
+    if not isinstance(config, dict):
+        issues.append(f"{job}/{dataset}: run_manifest config is missing")
+        config = {}
+    return dict(
+        protocol=result.get("protocol") if result is not None else None,
+        selection=(result.get("selection_split") if result is not None
+                   else None),
+        seed=config.get("seed"),
+        interaction_seed=config.get("interaction_seed"),
+        rank_weight=(result.get("rank_weight") if result is not None
+                     else None),
+        arm=model_arm,
+    )
+
+
+def _per_image_summary(table):
+    eps = float(np.finfo(np.float32).eps)
+    tp = int(table[:, 1].sum())
+    fp = int(table[:, 2].sum())
+    fn = int(table[:, 3].sum())
+    recall = tp / (tp + fn + eps)
+    precision = tp / (tp + fp + eps)
+    f1 = 2.0 * recall * precision / (recall + precision + eps)
+    return dict(tp=tp, fp=fp, fn=fn, precision=float(precision),
+                recall=float(recall), F1=float(f1))
+
+
+def _check_per_image(path, job, dataset, expected_rank, result_metrics,
+                     log_metrics, issues):
+    if not path.is_file():
+        return
+    model_arm = C.model_arm(job)
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            required = ("index", "tp", "fp", "fn")
+            missing = [key for key in required if key not in data.files]
+            if missing:
+                issues.append(f"{job}/{dataset}: per_image_cm.npz missing {missing}")
+                return
+            table = np.stack([data[key] for key in required],
+                             axis=1).astype(np.int64, copy=False)
+            meta = {}
+            for key in data.files:
+                if key in required:
+                    continue
+                value = data[key]
+                meta[key] = value.item() if value.ndim == 0 else None
+    except (OSError, ValueError) as error:
+        issues.append(f"{job}/{dataset}: invalid per_image_cm.npz: {error}")
+        return
+    if table.ndim != 2 or table.shape[1] != 4 or len(table) == 0:
+        issues.append(f"{job}/{dataset}: invalid per-image row shape")
+        return
+    if not np.array_equal(table[:, 0], np.arange(len(table), dtype=np.int64)):
+        issues.append(f"{job}/{dataset}: per-image indices are not contiguous")
+    if np.any(table[:, 1:] < 0):
+        issues.append(f"{job}/{dataset}: per-image counts are negative")
+    if meta.get("protocol") != C.PROTOCOL:
+        issues.append(f"{job}/{dataset}: per-image protocol mismatch")
+    if meta.get("arm") != model_arm or meta.get("dataset") != dataset:
+        issues.append(f"{job}/{dataset}: per-image arm/dataset mismatch")
+    if meta.get("split") != "test":
+        issues.append(f"{job}/{dataset}: per-image split is not test")
+    if meta.get("threshold") != 0.5:
+        issues.append(f"{job}/{dataset}: per-image threshold is not 0.5")
+    if meta.get("selection_split") != C.SELECTION:
+        issues.append(f"{job}/{dataset}: per-image selection split mismatch")
+    if not _number_matches(meta.get("rank_weight"), expected_rank):
+        issues.append(f"{job}/{dataset}: per-image rank weight mismatch")
+    images = meta.get("images")
+    list_entries = meta.get("list_entries")
+    if images != len(table) or list_entries != len(table) or len(table) == 0:
+        issues.append(
+            f"{job}/{dataset}: per-image rows={len(table)} images={images} "
+            f"list_entries={list_entries}")
+    list_path = meta.get("list_path")
+    normalized = (
+        Path(list_path.replace("\\", "/")).as_posix()
+        if isinstance(list_path, str) else "")
+    if not normalized.endswith("/list/test.txt"):
+        issues.append(f"{job}/{dataset}: per-image list path is invalid")
+    digest = meta.get("list_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        issues.append(f"{job}/{dataset}: per-image list hash is invalid")
+    summary = _per_image_summary(table)
+    for key in ("precision", "recall", "F1"):
+        if result_metrics is not None:
+            value = result_metrics.get(key)
+            if not _finite_number(value) or abs(float(value) - summary[key]) > 2e-6:
+                issues.append(
+                    f"{job}/{dataset}: per-image {key}={summary[key]:.9f} "
+                    f"does not match result.json {value!r}")
+        if log_metrics is not None:
+            if abs(log_metrics[key] - summary[key]) > 2e-6:
+                issues.append(
+                    f"{job}/{dataset}: per-image {key}={summary[key]:.9f} "
+                    f"does not match TEST log {log_metrics[key]:.6f}")
+
+
+def validate_job(job, dataset, directory):
+    """Validate one Run7 job's complete artifact set and return a report row."""
+    directory = Path(directory)
+    issues = []
+    model_arm = C.model_arm(job)
+    expected_rank = C.rank_weight(job)
+    for name in REQUIRED_FILES:
+        if not (directory / name).is_file():
+            issues.append(f"missing artifact {job}/{dataset}/{name}")
+    result = _load_json(directory / "result.json", "result.json", issues)
+    manifest = _load_json(directory / "run_manifest.json", "run_manifest.json", issues)
+    evaluation = _load_json(
+        directory / "evaluation_manifest.json", "evaluation_manifest.json", issues)
+    deploy = _load_json(directory / "deploy_check.json", "deploy_check.json", issues)
+    metadata = _metadata(result, manifest, job, dataset, issues)
+
+    log_path = directory / "train_log.txt"
+    block = None
+    log_metrics = None
+    if log_path.is_file():
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        blocks = split_complete_test_blocks(text)
+        parsed = []
+        for candidate in blocks:
+            info, parse_issue = parse_test_block(
+                candidate, model_arm, dataset, expected_rank)
+            if info is not None:
+                parsed.append(info)
+            elif parse_issue:
+                issues.append(f"{job}/{dataset}: {parse_issue}")
+        if not parsed:
+            issues.append(f"{job}/{dataset}: no valid complete TEST RESULTS block")
+        else:
+            block = parsed[-1]
+            log_metrics = block["metrics"]
+    else:
+        issues.append(f"{job}/{dataset}: missing train_log.txt")
+
+    result_metrics = None
+    if result is not None:
+        expected_result = dict(
+            protocol=C.PROTOCOL, arm=model_arm, dataset_name=dataset,
+            selection_split=C.SELECTION, rank_weight=expected_rank,
+            rank_objective=(C.RANK_OBJECTIVE if expected_rank > 0.0 else None))
+        for key, expected in expected_result.items():
+            value = result.get(key)
+            if key == "rank_weight":
+                if not _number_matches(value, expected):
+                    issues.append(
+                        f"{job}/{dataset}: result.json {key}={value!r} != {expected!r}")
+            elif value != expected:
+                issues.append(
+                    f"{job}/{dataset}: result.json {key}={value!r} != {expected!r}")
+        if result.get("independent_test") is not (C.SELECTION == "val"):
+            issues.append(
+                f"{job}/{dataset}: result.json independent_test="
+                f"{result.get('independent_test')!r}")
+        if result.get("test_primary_threshold") != 0.5:
+            issues.append(f"{job}/{dataset}: result.json primary threshold != 0.5")
+        values = result.get("metrics")
+        if not isinstance(values, dict):
+            issues.append(f"{job}/{dataset}: result.json metrics is missing")
+        else:
+            result_metrics = {}
+            for key in METRIC_KEYS:
+                value = values.get(key)
+                if not _finite_number(value):
+                    issues.append(
+                        f"{job}/{dataset}: result.json metrics.{key} is invalid")
+                    continue
+                result_metrics[key] = float(value)
+                if log_metrics is not None and abs(
+                        float(value) - log_metrics[key]) > 1e-6:
+                    issues.append(
+                        f"{job}/{dataset}: metric {key} result={float(value):.9f} "
+                        f"!= log={log_metrics[key]:.6f}")
+        if block is not None:
+            if result.get("best_epoch") != block["best_epoch"]:
+                issues.append(
+                    f"{job}/{dataset}: best_epoch result={result.get('best_epoch')!r} "
+                    f"!= log={block['best_epoch']}")
+            if result.get("best_selection_source") != block["selection_source"]:
+                issues.append(f"{job}/{dataset}: best selection source mismatch")
+            if (block["deploy_max_diff"] is not None
+                    and _finite_number(result.get("deploy_max_diff"))
+                    and abs(float(result["deploy_max_diff"])
+                            - block["deploy_max_diff"]) > 1e-9):
+                issues.append(f"{job}/{dataset}: deploy maxdiff differs from log")
+            if not _number_matches(block["rank_weight"], expected_rank):
+                issues.append(f"{job}/{dataset}: log rank weight mismatch")
+        if result.get("deploy_verification") != "strict_fp32_fold_v1":
+            issues.append(f"{job}/{dataset}: result deploy verification mismatch")
+        if result.get("deploy_binary_disagreement") != 0:
+            issues.append(f"{job}/{dataset}: result binary disagreement is nonzero")
+
+    if manifest is not None:
+        config = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
+        expected_spec = dict(
+            protocol=C.PROTOCOL, arm=model_arm, dataset_name=dataset,
+            selection_split=C.SELECTION, seed=C.SEED, interaction_seed=C.SEED,
+            rank_weight=expected_rank,
+            rank_objective=(C.RANK_OBJECTIVE if expected_rank > 0.0 else None))
+        for key, expected in expected_spec.items():
+            value = config.get(key)
+            if key == "rank_weight":
+                if not _number_matches(value, expected):
+                    issues.append(
+                        f"{job}/{dataset}: run_manifest config.{key}="
+                        f"{value!r} != {expected!r}")
+            elif value != expected:
+                issues.append(
+                    f"{job}/{dataset}: run_manifest config.{key}="
+                    f"{value!r} != {expected!r}")
+        for key, expected in (
+                ("dataset_name", dataset),
+                ("selection_split", C.SELECTION),
+                ("independent_test", C.SELECTION == "val")):
+            if manifest.get(key) != expected:
+                issues.append(
+                    f"{job}/{dataset}: run_manifest {key}="
+                    f"{manifest.get(key)!r} != {expected!r}")
+        if not _number_matches(manifest.get("rank_weight"), expected_rank):
+            issues.append(
+                f"{job}/{dataset}: run_manifest rank_weight="
+                f"{manifest.get('rank_weight')!r} != {expected_rank!r}")
+        if result is not None:
+            for key in ("protocol", "selection_split"):
+                if result.get(key) != config.get(key):
+                    issues.append(
+                        f"{job}/{dataset}: result/run_manifest {key} disagree")
+            if not _number_matches(result.get("rank_weight"),
+                                   config.get("rank_weight")):
+                issues.append(
+                    f"{job}/{dataset}: result/run_manifest rank_weight disagree")
+
+    if deploy is not None:
+        if deploy.get("policy") != "strict_fp32_fold_v1":
+            issues.append(f"{job}/{dataset}: deploy policy mismatch")
+        if deploy.get("tolerance") != 2e-4:
+            issues.append(f"{job}/{dataset}: deploy tolerance mismatch")
+        max_diff = deploy.get("max_diff")
+        if not _finite_number(max_diff) or float(max_diff) > 2e-4:
+            issues.append(f"{job}/{dataset}: deploy max_diff is invalid")
+        if deploy.get("binary_disagreement") != 0:
+            issues.append(f"{job}/{dataset}: deploy binary disagreement is nonzero")
+        if result is not None and _finite_number(result.get("deploy_max_diff")):
+            if abs(float(result["deploy_max_diff"]) - float(max_diff)) > 1e-12:
+                issues.append(f"{job}/{dataset}: result/deploy_check max_diff disagree")
+
+    if evaluation is not None:
+        required_eval = (
+            "protocol", "dataset_name", "arm", "rank_weight", "rank_objective",
+            "deploy_verification", "tolerance", "source_files",
+            "selection_split", "independent_test", "test_primary_threshold",
+            "deep_supervision_weights", "deep_supervision_keys", "ema",
+            "best_selection_source", "best_epoch")
+        missing = [key for key in required_eval if key not in evaluation]
+        if missing:
+            issues.append(
+                f"{job}/{dataset}: evaluation_manifest missing {missing}")
+        for key, expected in (
+                ("protocol", C.PROTOCOL), ("dataset_name", dataset),
+                ("arm", model_arm),
+                ("rank_objective", (C.RANK_OBJECTIVE if expected_rank > 0.0 else None)),
+                ("selection_split", C.SELECTION),
+                ("independent_test", C.SELECTION == "val"),
+                ("test_primary_threshold", 0.5),
+                ("deploy_verification", "strict_fp32_fold_v1")):
+            if key in evaluation and evaluation.get(key) != expected:
+                issues.append(
+                    f"{job}/{dataset}: evaluation_manifest {key}="
+                    f"{evaluation.get(key)!r} != {expected!r}")
+        if "rank_weight" in evaluation and not _number_matches(
+                evaluation.get("rank_weight"), expected_rank):
+            issues.append(f"{job}/{dataset}: evaluation_manifest rank_weight mismatch")
+        if not isinstance(evaluation.get("source_files"), list) or not evaluation.get("source_files"):
+            issues.append(f"{job}/{dataset}: evaluation_manifest source_files invalid")
+        if result is not None:
+            if (evaluation.get("best_epoch") != result.get("best_epoch")
+                    or evaluation.get("best_selection_source")
+                    != result.get("best_selection_source")
+                    or evaluation.get("deep_supervision_weights")
+                    != result.get("deep_supervision_weights")):
+                issues.append(
+                    f"{job}/{dataset}: evaluation_manifest does not match result.json")
+
+    _check_per_image(
+        directory / "per_image_cm.npz", job, dataset, expected_rank,
+        result_metrics, log_metrics, issues)
+
+    values = result_metrics or {}
+    f1_raw = values.get("F1")
+    row = dict(
+        job=job, model_arm=model_arm, dataset=dataset,
+        rank_weight=metadata["rank_weight"],
+        protocol=metadata["protocol"], selection=metadata["selection"],
+        seed=metadata["seed"], interaction_seed=metadata["interaction_seed"],
+        f1=None if f1_raw is None else round(f1_raw * 100, 2),
+        f1_raw=f1_raw,
+        best_epoch=block["best_epoch"] if block is not None else
+        (result.get("best_epoch") if result is not None else None),
+        best_selection_source=block["selection_source"] if block is not None else
+        (result.get("best_selection_source") if result is not None else None),
+        recall=None if "recall" not in values else round(values["recall"] * 100, 2),
+        precision=None if "precision" not in values else round(values["precision"] * 100, 2),
+        deploy_params_m=result.get("deploy_params_m") if result is not None else None,
+        trainable_params_m=result.get("total_params_m") if result is not None else None,
+        elapsed_seconds=result.get("elapsed_seconds") if result is not None else None,
+        complete=not issues)
+    return row, issues
+
+
+def delta(a, b):
+    """Difference in percentage points from two F1 fractions."""
+    if a is None or b is None:
+        return None
+    return round((a - b) * 100.0, 3)
+
+
+# Paired contrasts required by plan 6.1.  Each pair is resolved only on the
+# dataset where both job labels exist.
+PAIRS = (
+    ("b_r_vs_b", "SYSU-CD-256", "B_R", "B"),
+    ("e_r_vs_b_r", "SYSU-CD-256", "E_R", "B_R"),
+    ("h_r_vs_e_r", "SYSU-CD-256", "H_R", "E_R"),
+    ("e_r_vs_b", "SYSU-CD-256", "E_R", "B"),
+    ("h_r_vs_b_r", "SYSU-CD-256", "H_R", "B_R"),
+    ("l_vs_b", "LEVIR-CD-256", "L", "B"),
+    ("e_vs_l", "LEVIR-CD-256", "E", "L"),
+    ("h_vs_e", "LEVIR-CD-256", "H", "E"),
+    ("e_vs_b", "LEVIR-CD-256", "E", "B"),
+    ("h_vs_b", "LEVIR-CD-256", "H", "B"),
+)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", default=str(C.ROOT))
+    parser.add_argument("--allow-incomplete", action="store_true",
+                        help="debug display only; return success despite issues")
+    args = parser.parse_args()
+    root = Path(args.root)
+    root.mkdir(parents=True, exist_ok=True)
+    rows, issues = [], []
+    for job, dataset in C.JOBS:
+        row, row_issues = validate_job(job, dataset, root / job / dataset)
+        rows.append(row)
+        issues.extend(row_issues)
+
+    def unique_meta(key):
+        values = {row[key] for row in rows if row[key] is not None}
+        if len(values) > 1:
+            issues.append(
+                f"inconsistent {key} across jobs: {sorted(map(str, values))}")
+            return None
+        return next(iter(values)) if values else None
+
+    protocol = unique_meta("protocol")
+    selection = unique_meta("selection")
+    seed = unique_meta("seed")
+    interaction_seed = unique_meta("interaction_seed")
+
+    by_key = {(row["job"], row["dataset"]): row for row in rows}
+    comparisons = {}
+    names = []
+    for name, _dataset, _left, _right in PAIRS:
+        if name not in comparisons:
+            comparisons[name] = {dataset: None for dataset in C.DATASETS}
+            names.append(name)
+    for name, dataset, left_job, right_job in PAIRS:
+        left = by_key.get((left_job, dataset), {}).get("f1_raw")
+        right = by_key.get((right_job, dataset), {}).get("f1_raw")
+        comparisons[name][dataset] = delta(left, right)
+
+    complete = len(issues) == 0 and all(row["complete"] for row in rows)
+    for row in rows:
+        row.pop("f1_raw")
+    payload = dict(protocol=protocol, selection=selection, seed=seed,
+                   interaction_seed=interaction_seed, rows=rows,
+                   comparisons=comparisons, issues=issues, complete=complete)
+    (root / "comparison.json").write_text(
+        json.dumps(payload, indent=2), encoding="utf-8")
+
+    meta_text = "—"
+    lines = ["# CASA-DualStream Run7: 8-job paired comparison", "",
+             "protocol `{}`, selection `{}`, seed `{}`, interaction seed `{}`, "
+             "test primary threshold 0.5".format(
+                 protocol if protocol is not None else meta_text,
+                 selection if selection is not None else meta_text,
+                 seed if seed is not None else meta_text,
+                 interaction_seed if interaction_seed is not None else meta_text),
+             "",
+             "| job | model arm | R weight | dataset | F1 (%) | R / P (%) | best epoch | source | deploy (M) | complete |",
+             "|---|---|---:|---|---:|---|---:|---|---:|---|"]
+    for row in rows:
+        rw = row["rank_weight"]
+        lines.append("| {job} | {arm} | {rw} | {ds} | {f1} | {rp} | {ep} | {src} | {p} | {ok} |".format(
+            job=row["job"], arm=row["model_arm"],
+            rw="—" if rw is None else f"{rw:.2f}", ds=row["dataset"],
+            f1="—" if row["f1"] is None else f"{row['f1']:.2f}",
+            rp="—" if row["recall"] is None else f"{row['recall']:.2f} / {row['precision']:.2f}",
+            ep="—" if row["best_epoch"] is None else row["best_epoch"],
+            src="—" if row["best_selection_source"] is None else row["best_selection_source"],
+            p="—" if row["deploy_params_m"] is None else f"{row['deploy_params_m']:.4f}",
+            ok="yes" if row["complete"] else "NO",
+        ))
+    lines += ["", "## Paired deltas (pp, left − right)", "",
+              "| contrast | " + " | ".join(C.DATASETS) + " |",
+              "|---|" + "|".join("---:" for _ in C.DATASETS) + "|"]
+    for name in names:
+        values = comparisons[name]
+        cells = ["—" if values.get(ds) is None else f"{values[ds]:+.3f}"
+                 for ds in C.DATASETS]
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    missing = [f"{row['job']}/{row['dataset']}" for row in rows
+               if not row["complete"] or row["f1"] is None]
+    if missing:
+        lines += ["", "Missing/incomplete jobs: " + ", ".join(missing) + "."]
+    if issues:
+        lines += ["", "## Artifact or metadata issues", ""]
+        lines += [f"- {issue}" for issue in issues]
+    (root / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    if issues or not complete:
+        if args.allow_incomplete:
+            print(f"[COMPARE-INCOMPLETE] {len(issues)} issue(s); debug mode", flush=True)
+            return
+        raise SystemExit("Run7 comparison validation failed")
+
+
+if __name__ == "__main__":
+    main()

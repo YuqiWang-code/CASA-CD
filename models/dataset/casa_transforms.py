@@ -6,13 +6,14 @@ import numpy as np
 import torch
 
 
-# Run5 training-augmentation configuration.  Common settings live in
-# AUGMENTATION_DEFAULTS; only the two spatial crop branches differ by dataset
-# and live in DATASET_AUGMENTATION.  All transform constructors and the
-# training manifest take their values from get_augmentation_config(), which
+# Run7 training-augmentation configuration.  Common settings live in
+# AUGMENTATION_DEFAULTS; only spatial crop settings differ by dataset and
+# live in DATASET_AUGMENTATION.  LEVIR/SYSU keep the Run6 recipe and WHU/CDD
+# add the Run7 per-dataset starting points.  All transform constructors and
+# the training manifest take values from get_augmentation_config(), which
 # merges these two tables (single source of truth).
 AUGMENTATION_DEFAULTS = {
-    "augmentation_version": "run5_v1",
+    "augmentation_version": "run7_v1",
     "crop_branch": "mutually_exclusive",
     "photometric_branch": "mutually_exclusive",
     "photometric_shared_p": 0.50,
@@ -57,6 +58,24 @@ DATASET_AUGMENTATION = {
         "target_area": [256, 1023],
         "zoom_scale": [0.90, 1.00],
     },
+    "WHU-CD-256": {
+        "target_crop_p": 0.20,
+        "zoom_crop_p": 0.25,
+        "original_crop_p": 0.55,
+        "target_kind": "foreground_point",
+        "target_window": [192, 224],
+        "target_area": None,
+        "zoom_scale": [0.90, 1.00],
+    },
+    "CDD-CD-256": {
+        "target_crop_p": 0.15,
+        "zoom_crop_p": 0.25,
+        "original_crop_p": 0.60,
+        "target_kind": "foreground_point",
+        "target_window": [192, 224],
+        "target_area": None,
+        "zoom_scale": [0.90, 1.00],
+    },
 }
 
 DATASET_NAMES = tuple(DATASET_AUGMENTATION)
@@ -65,10 +84,10 @@ PHOTO_BRANCH_KEYS = ("shared", "independent", "none")
 
 
 def get_augmentation_config(dataset_name):
-    """Return the merged Run5 augmentation configuration for one dataset."""
+    """Return the merged Run7 augmentation configuration for one dataset."""
     if dataset_name not in DATASET_AUGMENTATION:
         raise ValueError(
-            f"unknown dataset for Run5 augmentation: {dataset_name!r}; "
+            f"unknown dataset for Run7 augmentation: {dataset_name!r}; "
             f"expected one of {DATASET_NAMES}")
     config = copy.deepcopy(AUGMENTATION_DEFAULTS)
     config.update(copy.deepcopy(DATASET_AUGMENTATION[dataset_name]))

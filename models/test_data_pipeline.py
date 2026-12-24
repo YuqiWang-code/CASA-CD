@@ -1,4 +1,4 @@
-"""Data pipeline tests for the CASA-DualStream Run6 tree.
+"""Data pipeline tests for the CASA-DualStream Run7 tree.
 
 Run from the repository root with:
 
@@ -420,9 +420,11 @@ def test_raw_dataset_and_loader():
 
 def test_protocol_defaults_and_report():
     defaults = T.AUGMENTATION_DEFAULTS
+    assert T.DATASET_NAMES == (
+        "SYSU-CD-256", "LEVIR-CD-256", "WHU-CD-256", "CDD-CD-256")
     for dataset_name in T.DATASET_NAMES:
         config = T.get_augmentation_config(dataset_name)
-        assert DATA_PROTOCOL[dataset_name]["augmentation_version"] == "run5_v1"
+        assert DATA_PROTOCOL[dataset_name]["augmentation_version"] == "run7_v1"
         for key, value in defaults.items():
             assert config[key] == value, (dataset_name, key)
         assert (config["target_crop_p"] + config["zoom_crop_p"]
@@ -441,15 +443,27 @@ def test_protocol_defaults_and_report():
     assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_shared_p"] == 0.50
     assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_independent_p"] == 0.30
     assert DATA_PROTOCOL["SYSU-CD-256"]["photometric_none_p"] == 0.20
+    assert DATA_PROTOCOL["WHU-CD-256"]["target_crop_p"] == 0.20
+    assert DATA_PROTOCOL["WHU-CD-256"]["target_kind"] == "foreground_point"
+    assert DATA_PROTOCOL["WHU-CD-256"]["target_window"] == [192, 224]
+    assert DATA_PROTOCOL["WHU-CD-256"]["zoom_crop_p"] == 0.25
+    assert DATA_PROTOCOL["WHU-CD-256"]["original_crop_p"] == 0.55
+    assert DATA_PROTOCOL["WHU-CD-256"]["zoom_scale"] == [0.90, 1.00]
+    assert DATA_PROTOCOL["CDD-CD-256"]["target_crop_p"] == 0.15
+    assert DATA_PROTOCOL["CDD-CD-256"]["target_kind"] == "foreground_point"
+    assert DATA_PROTOCOL["CDD-CD-256"]["target_window"] == [192, 224]
+    assert DATA_PROTOCOL["CDD-CD-256"]["zoom_crop_p"] == 0.25
+    assert DATA_PROTOCOL["CDD-CD-256"]["original_crop_p"] == 0.60
+    assert DATA_PROTOCOL["CDD-CD-256"]["zoom_scale"] == [0.90, 1.00]
     assert T.CROP_BRANCH_KEYS == ("hit", "empty", "no_candidate", "zoom", "original")
     try:
-        T.get_augmentation_config("WHU-CD-256")
+        T.get_augmentation_config("UNKNOWN-CD-256")
     except ValueError:
         pass
     else:
         raise AssertionError("unknown dataset accepted by augmentation config")
     try:
-        T.CropBranch("WHU-CD-256")
+        T.CropBranch("UNKNOWN-CD-256")
     except ValueError:
         pass
     else:
@@ -522,11 +536,18 @@ def test_protocol_defaults_and_report():
         else:
             raise AssertionError("mismatched foreground sum accepted")
         try:
-            write_augmentation_report(path, counts, 6, "WHU-CD-256")
+            write_augmentation_report(path, counts, 6, "UNKNOWN-CD-256")
         except ValueError:
             pass
         else:
             raise AssertionError("unknown dataset accepted by report writer")
+        whu_path = Path(tmp) / "whu_report.json"
+        whu_report = write_augmentation_report(whu_path, counts, 6, "WHU-CD-256")
+        assert whu_report["dataset"] == "WHU-CD-256"
+        assert read_augmentation_report(whu_path, "WHU-CD-256")["samples"] == 6
+        cdd_path = Path(tmp) / "cdd_report.json"
+        write_augmentation_report(cdd_path, counts, 6, "CDD-CD-256")
+        assert read_augmentation_report(cdd_path, "CDD-CD-256")["samples"] == 6
 
 
 if __name__ == "__main__":
@@ -535,4 +556,4 @@ if __name__ == "__main__":
     test_crop_augmentations()
     test_raw_dataset_and_loader()
     test_protocol_defaults_and_report()
-print("CASA-DualStream Run6 data pipeline tests PASS")
+print("CASA-DualStream Run7 data pipeline tests PASS")

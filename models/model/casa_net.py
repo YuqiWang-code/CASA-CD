@@ -1,23 +1,28 @@
-"""MobileNetV2 encoder -> CASA-DualStream Run6 -> DCR network.
+"""MobileNetV2 encoder -> CASA-DualStream All Run7 / DCR network.
 
-Run6 keeps the MCCD-GP decomposition, DualStreamFusion and DCR decoder for
-all five arms.  Only the retrieval stage changes:
-  WO_ATTN   : no attention (main head decides)
-  R6_QNORM  : GHPA-R6 unit queries with bounded learned radii
-  R6_MATCH  : R6_QNORM + learned per-scale inverse temperature / bias
-  R6_SCALE  : R6_MATCH + learned per-scale evidence weights
-  ALL       : R6_SCALE parameters (training adds evidence auxiliary loss)
+Four arms are selected on the model side:
+  B: Run3 WO_ATTN-style backbone (four-scale MCCD-GP + fusion + DCR), no
+     temporal interaction.
+  L: adds two symmetric local temporal interactions (S2 and S3).
+  E: adds compressed-KV Euclidean retrieval inside the same interactions.
+  H: same E parameters with three-step Lorentz parallel transport (curvature -1)
+     instead of the Euclidean aggregate.
+
+The ranking loss R is a training objective switch, not a separate model arm.
 """
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from model.dual_tar import MultiScaleDualTAR
-from model.layers.hyperbolic_attention import HyperbolicJointAttention
 from model.mobilenet_v2 import mobilenet_v2
 from model.str_dcr import DCRDecoder
+from model.temporal_interaction import TemporalInteraction
 
-ARMS = ("WO_ATTN", "R6_QNORM", "R6_MATCH", "R6_SCALE", "ALL")
+ARMS = ("B", "L", "E", "H")
+ARM_INTERACTION_MODE = {"B": None, "L": "local", "E": "euclidean", "H": "hyperbolic"}
+ENCODER_INTERACTION_INDEX = {"2": 6, "3": 13}
+ENCODER_FEATURE_INDICES = (3, 6, 13, 17)
 
 
 class DualStreamFusion(nn.Module):
@@ -36,85 +41,63 @@ class DualStreamFusion(nn.Module):
 
 
 class CASANet(nn.Module):
-    def __init__(self, pretrained_path=None, arm="ALL", attention_seed=2333,
-                 collect_diag=False):
+    def __init__(self, pretrained_path=None, arm="B", interaction_seed=2333):
         super().__init__()
         if arm not in ARMS:
             raise ValueError(f"unknown arm: {arm}")
         self.arm = arm
-        self.use_mccd = True
-        self.use_attention = arm != "WO_ATTN"
-        self.use_joint_attention = self.use_attention
+        self.interaction_mode = ARM_INTERACTION_MODE[arm]
         self.encoder = mobilenet_v2(pretrained_path)
-
         self.dual_tar = MultiScaleDualTAR(
             (24, 32, 96, 320), dim=64, use_mccd=True)
-        self.attention = None
-        if self.use_attention:
+        self.interactions = nn.ModuleDict()
+        if self.interaction_mode is not None:
             devices = (list(range(torch.cuda.device_count()))
                        if torch.cuda.is_available() else [])
             with torch.random.fork_rng(devices=devices):
-                torch.manual_seed(attention_seed)
-                self.attention = HyperbolicJointAttention(
-                    channels=64, dim=16, groups=8, scales=4,
-                    arm=arm, collect_diag=collect_diag)
+                torch.manual_seed(interaction_seed)
+                self.interactions["s2"] = TemporalInteraction(
+                    32, mode=self.interaction_mode)
+                self.interactions["s3"] = TemporalInteraction(
+                    96, mode=self.interaction_mode)
         self.fuse = DualStreamFusion(channels=128, dim=64, scales=4)
         self.decoder = DCRDecoder(dim=64)
         self.head = nn.Conv2d(64, 1, 1)
 
-    def _decode_streams(self, a, b, return_aux):
-        features_a, features_b = self.encoder(a), self.encoder(b)
-        m_list, d_list, radii = self.dual_tar(
-            features_a[1:], features_b[1:])
-        evidence = None
-        auxiliary = {}
-        if self.attention is not None:
-            evidence, auxiliary = self.attention(
-                m_list, d_list, radii, return_aux=return_aux)
-        enhanced = self.fuse(m_list, d_list)
-        return enhanced, evidence, auxiliary
+    def _encode_dual(self, a, b):
+        features_a, features_b = [], []
+        for index, layer in enumerate(self.encoder.features):
+            a = layer(a)
+            b = layer(b)
+            if index == ENCODER_INTERACTION_INDEX["2"] and "s2" in self.interactions:
+                a, b = self.interactions["s2"](a, b)
+            elif index == ENCODER_INTERACTION_INDEX["3"] and "s3" in self.interactions:
+                a, b = self.interactions["s3"](a, b)
+            if index in ENCODER_FEATURE_INDICES:
+                features_a.append(a)
+                features_b.append(b)
+        return features_a, features_b
 
     @staticmethod
     def _resize(logits, size):
         return F.interpolate(logits, size=size, mode="bilinear",
                              align_corners=False)
 
-    @staticmethod
-    def _weighted_maps(maps, weights, size):
-        resized = torch.stack(
-            [CASANet._resize(item.float(), size) for item in maps], dim=0)
-        if weights is None:
-            return resized.mean(dim=0).float()
-        weight = weights.to(device=resized.device, dtype=torch.float32).reshape(-1)
-        if weight.numel() != len(maps):
-            raise ValueError("evidence weights must match the four scales")
-        # Evidence weights are produced by softmax (or fixed 1/4) on the
-        # device; avoid host-visible truth checks in every forward.  The
-        # validation/preflight tests cover finite non-negative weights.
-        view = weight.view(-1, 1, 1, 1, 1)
-        return (resized * view).sum(dim=0).float()
-
     def forward(self, a, b, return_aux=False):
-        """Return four probabilities, or raw logits and optional auxiliary data."""
-        enhanced, evidence, auxiliary = self._decode_streams(
-            a, b, return_aux)
+        """Return four input-resolution probabilities, or logits and metadata."""
+        features_a, features_b = self._encode_dual(a, b)
+        m_list, d_list = self.dual_tar(features_a, features_b)
+        enhanced = self.fuse(m_list, d_list)
         pyramid = self.decoder.forward_pyramid(enhanced)
-        z0 = self._resize(self.head(pyramid[0]), a.shape[-2:])
-        primary = z0
-        evidence_mean = None
-        if evidence is not None:
-            weights = auxiliary.get("evidence_weights")
-            evidence_mean = self._weighted_maps(
-                evidence, weights, a.shape[-2:])
-            primary = z0.float() + evidence_mean
-        logits = (primary, *(self._resize(self.head(feature), a.shape[-2:])
-                             for feature in pyramid[1:]))
+        logits = tuple(
+            self._resize(self.head(feature), a.shape[-2:])
+            for feature in pyramid)
         if return_aux:
-            extra = dict(auxiliary)
-            if evidence is not None:
-                extra["z0"] = z0
-                extra["evidence_mean"] = evidence_mean
-            return logits, extra
+            return logits, {
+                "arm": self.arm,
+                "interaction_mode": self.interaction_mode,
+                "interaction_stages": list(self.interactions.keys()),
+            }
         return tuple(logit.sigmoid() for logit in logits)
 
     def predict(self, a, b):
@@ -123,12 +106,14 @@ class CASANet(nn.Module):
 
     def switch_to_deploy(self):
         self.dual_tar.switch_to_deploy()
-        if self.attention is not None:
-            self.attention.switch_to_deploy()
+        for interaction in self.interactions.values():
+            interaction.switch_to_deploy()
         self.decoder.switch_to_deploy()
         return self
 
     def diagnostics(self):
-        if self.attention is not None:
-            return self.attention.diagnostics()
-        return {"arm": self.arm, "attention": "none"}
+        return {
+            "arm": self.arm,
+            "interaction_mode": self.interaction_mode,
+            "interaction_stages": list(self.interactions.keys()),
+        }
