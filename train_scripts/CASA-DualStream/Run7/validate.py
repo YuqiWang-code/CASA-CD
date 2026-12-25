@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 import config as C
+import compare as CMP
 import pipeline as P
 
 RUNTIME_MODELS = str(C.RUNTIME / "models")
@@ -471,6 +472,28 @@ def audit_pipeline_memory_regression():
     print("[VALIDATE] Run7 pipeline memory scheduling regression OK")
 
 
+def audit_comparison_rendering():
+    """Guard compare.py markdown rendering for formatted and missing diagnostics."""
+    numeric = {
+        "fixed_tp": 1, "fixed_fp": 2, "fixed_fn": 3,
+        "ap": 0.891234, "p_at_r80": 0.823456, "p_at_r90": 0.723456,
+        "peak_f1": 0.812345, "deep_interior_fn": 4,
+        "equal_fp_deep_interior_fn": 5.6789,
+        "small_component_miss_rate": 0.123456,
+        "boundary_net_tp": 6, "interior_net_tp": 7,
+    }
+    line = CMP.format_validation_row("B", "SYSU-CD-256", numeric)
+    assert line == (
+        "| B | SYSU-CD-256 | 1/2/3 | 0.8912 | 0.8235 | 0.7235 | "
+        "0.8123 | 4 | 5.679 | 0.1235 | 6 | 7 |"), line
+    missing = CMP.format_validation_row("B", "SYSU-CD-256", {"fixed_tp": 1})
+    assert missing == (
+        "| B | SYSU-CD-256 | 1/—/— | — | — | — | — | — | — | — | — | — |"), missing
+    blank = CMP.format_validation_row("B", "SYSU-CD-256", None)
+    assert blank.count("—") == 10, blank
+    print("[VALIDATE] Run7 comparison rendering regression OK")
+
+
 def main():
     torch.set_num_threads(4)
     audit_config()
@@ -479,6 +502,7 @@ def main():
     audit_models()
     audit_runtime_scripts()
     audit_pipeline_memory_regression()
+    audit_comparison_rendering()
     print("[VALIDATE] Run7 audit passed")
 
 

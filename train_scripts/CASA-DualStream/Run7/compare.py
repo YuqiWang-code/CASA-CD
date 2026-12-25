@@ -771,6 +771,38 @@ def delta(a, b):
     return round((a - b) * 100.0, 3)
 
 
+def _format_validation(value, spec):
+    return "—" if not _finite_number(value) else format(float(value), spec)
+
+
+def format_validation_row(job, dataset, validation):
+    """Render one full-val diagnostics markdown row without re-formatting strings."""
+    if not isinstance(validation, dict):
+        return f"| {job} | {dataset} | " + " | ".join(["—"] * 10) + " |"
+    return (
+        "| {job} | {ds} | {tp}/{fp}/{fn} | {ap} | {p80} | {p90} | "
+        "{peak} | {deep} | {eq} | {miss} | {bn} | {it} |".format(
+            job=job, ds=dataset,
+            tp="—" if validation.get("fixed_tp") is None else validation["fixed_tp"],
+            fp="—" if validation.get("fixed_fp") is None else validation["fixed_fp"],
+            fn="—" if validation.get("fixed_fn") is None else validation["fixed_fn"],
+            ap=_format_validation(validation.get("ap"), ".4f"),
+            p80=_format_validation(validation.get("p_at_r80"), ".4f"),
+            p90=_format_validation(validation.get("p_at_r90"), ".4f"),
+            peak=_format_validation(validation.get("peak_f1"), ".4f"),
+            deep=("—" if validation.get("deep_interior_fn") is None
+                  else validation["deep_interior_fn"]),
+            eq=("—" if validation.get("equal_fp_deep_interior_fn") is None
+                else f"{validation['equal_fp_deep_interior_fn']:.3f}"),
+            miss=("—" if validation.get("small_component_miss_rate") is None
+                  else f"{validation['small_component_miss_rate']:.4f}"),
+            bn=("—" if validation.get("boundary_net_tp") is None
+                else validation["boundary_net_tp"]),
+            it=("—" if validation.get("interior_net_tp") is None
+                else validation["interior_net_tp"]),
+        ))
+
+
 # Paired contrasts required by plan 6.1.  Each pair is resolved only on the
 # dataset where both job labels exist.
 PAIRS = (
@@ -886,33 +918,9 @@ def main():
               "| job | dataset | fixed TP/FP/FN | AP | P@R80 | P@R90 | peak F1 | deep interior FN | equal-FP deep interior FN | small miss | boundary net TP | interior net TP |",
               "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
 
-    def _fmt_validation(value, spec):
-        return "—" if not _finite_number(value) else format(float(value), spec)
-
     for row in rows:
         v = row.get("validation")
-        if not isinstance(v, dict):
-            lines.append(f"| {row['job']} | {row['dataset']} | — | — | — | — | — | — | — | — | — | — |")
-            continue
-        lines.append(
-            "| {job} | {ds} | {tp}/{fp}/{fn} | {ap:.4f} | {p80:.4f} | {p90:.4f} | "
-            "{peak:.4f} | {deep} | {eq} | {miss} | {bn} | {it} |".format(
-                job=row["job"], ds=row["dataset"],
-                tp="—" if v.get("fixed_tp") is None else v["fixed_tp"],
-                fp="—" if v.get("fixed_fp") is None else v["fixed_fp"],
-                fn="—" if v.get("fixed_fn") is None else v["fixed_fn"],
-                ap=_fmt_validation(v.get("ap"), ".4f"),
-                p80=_fmt_validation(v.get("p_at_r80"), ".4f"),
-                p90=_fmt_validation(v.get("p_at_r90"), ".4f"),
-                peak=_fmt_validation(v.get("peak_f1"), ".4f"),
-                deep=v.get("deep_interior_fn"),
-                eq=("—" if v.get("equal_fp_deep_interior_fn") is None
-                    else f"{v['equal_fp_deep_interior_fn']:.3f}"),
-                miss=("—" if v.get("small_component_miss_rate") is None
-                      else f"{v['small_component_miss_rate']:.4f}"),
-                bn=("—" if v.get("boundary_net_tp") is None else v["boundary_net_tp"]),
-                it=("—" if v.get("interior_net_tp") is None else v["interior_net_tp"]),
-            ))
+        lines.append(format_validation_row(row["job"], row["dataset"], v))
     lines += ["", "## Paired deltas (pp, left − right)", "",
               "| contrast | dataset | ΔTest F1 | ΔVal F1 |",
               "|---|---|---:|---:|"]
